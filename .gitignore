@@ -19,3 +19,6 @@ New Text Document.txt
 
 # Emulator install (holds keys, firmware, installed games, saves)
 ryujinx/
+
+# Personal Claude Code settings
+.claude/settings.local.json
