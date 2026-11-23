@@ -1,0 +1,21 @@
+# Never commit game files or keys
+dump/
+*.nsz
+*.nsp
+*.xci
+*.nca
+*.nso
+*.keys
+prod.keys
+title.keys
+
+# Generated analysis from the user's binary (may contain game code)
+analysis/
+ghidra/
+logs/
+
+# Local notes
+New Text Document.txt
+
+# Emulator install (holds keys, firmware, installed games, saves)
+ryujinx/
