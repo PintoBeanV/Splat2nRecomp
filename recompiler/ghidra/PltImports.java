@@ -9,6 +9,7 @@
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Library;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.*;
@@ -50,29 +51,43 @@ public class PltImports extends GhidraScript {
                 ext.putIfAbsent(l.getLabel(), l);
             }
         }
-        int stubs = 0, linked = 0, named = 0;
+        // Scan the raw .text bytes (not Ghidra's function list: some stubs are not functions yet).
+        MemoryBlock tb = mem.getBlock(".text");
+        byte[] tx = new byte[(int) tb.getSize()];
+        tb.getBytes(tb.getStart(), tx);
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(tx).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        long t0 = tb.getStart().getOffset();
+        int stubs = 0, linked = 0, created = 0, newFuncs = 0;
         try (PrintWriter w = new PrintWriter(getScriptArgs()[0], "UTF-8")) {
             w.println("#plt\tgot\tsymbol\tlinked_external");
-            for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
-                Address e = f.getEntryPoint();
-                int i0, i1, i3;
-                try { i0 = mem.getInt(e); i1 = mem.getInt(e.add(4)); i3 = mem.getInt(e.add(12)); } catch (Exception ex) { continue; }
+            for (int o = 0; o + 16 <= tx.length; o += 4) {
+                int i0 = bb.getInt(o), i1 = bb.getInt(o + 4), i3 = bb.getInt(o + 12);
                 if ((i0 & 0x9F00001F) != 0x90000010 || (i1 & 0xFFC003FF) != 0xF9400211 || i3 != 0xD61F0220) continue;
+                long pc = t0 + o;
                 long imm = (((long) (i0 >>> 5) & 0x7FFFF) << 2) | ((i0 >>> 29) & 3);
                 if ((imm & (1L << 20)) != 0) imm -= (1L << 21);
-                long page = (e.getOffset() & ~0xFFFL) + (imm << 12);
-                long got = page + (((i1 >>> 10) & 0xFFF) * 8L);
+                long got = (pc & ~0xFFFL) + (imm << 12) + (((i1 >>> 10) & 0xFFF) * 8L);
                 String sym = gotToSym.get(got);
                 if (sym == null) continue;
                 stubs++;
+                Address e = toAddr(pc);
+                Function f = getFunctionAt(e);
+                if (f == null) {
+                    Function in = getFunctionContaining(e);
+                    if (in == null) { f = createFunction(e, null); if (f != null) newFuncs++; }
+                }
                 ExternalLocation l = ext.get(sym);
-                Function ef = l != null ? l.getFunction() : null;
-                if (ef == null && l != null) ef = l.createFunction();
-                if (ef != null) { f.setThunkedFunction(ef); linked++; }
-                else { f.setThunkedFunction(null); f.setName(sym, SourceType.IMPORTED); named++; }
-                w.printf("%X\t%X\t%s\t%s%n", e.getOffset(), got, sym, ef != null ? ef.getName(true) : "-");
+                if (l == null) {
+                    l = em.addExtFunction(Library.UNKNOWN, sym, null, SourceType.IMPORTED);
+                    ext.put(sym, l); created++;
+                }
+                Function ef = l.getFunction() != null ? l.getFunction() : l.createFunction();
+                if (f != null && ef != null && f.getThunkedFunction(false) != ef) { f.setThunkedFunction(ef); }
+                if (f != null && ef != null) linked++;
+                w.printf("%X\t%X\t%s\t%s%n", pc, got, sym, ef != null ? ef.getName(true) : "-");
             }
         }
-        println("PltImports: " + gotToSym.size() + " JMPREL slots, " + stubs + " PLT stubs found, " + linked + " linked to externals, " + named + " named only");
+        println("PltImports: " + gotToSym.size() + " JMPREL slots, " + stubs + " PLT stubs, " + newFuncs + " stub functions created, "
+                + created + " externals created, " + linked + " stubs linked");
     }
 }

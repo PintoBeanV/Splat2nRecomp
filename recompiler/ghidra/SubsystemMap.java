@@ -43,17 +43,23 @@ public class SubsystemMap extends GhidraScript {
         FunctionManager fm = currentProgram.getFunctionManager();
         Map<String, Integer> importsPerNs = new TreeMap<>(), callersPerNs = new TreeMap<>();
         Map<Function, Set<String>> owner = new HashMap<>();
+        // Imports come from PltImports' TSV (plt address -> mangled symbol): independent of Ghidra's thunk state.
+        String pltTsv = args.length > 2 ? args[2] : out + "/plt_imports_main.tsv";
         try (PrintWriter w = new PrintWriter(out + "/map_import_callers.tsv", "UTF-8")) {
             w.println("#namespace\timport\tcaller_entry\tcaller");
-            for (Function f : fm.getFunctions(true)) {
+            for (String line : java.nio.file.Files.readAllLines(java.nio.file.Paths.get(pltTsv))) {
                 if (monitor.isCancelled()) return;
-                if (!f.isThunk()) continue;
-                Function t = f.getThunkedFunction(true);
-                if (t == null || !t.isExternal()) continue;
-                String name = t.getName(true), ns = nsOf(name);
+                if (line.startsWith("#") || line.isBlank()) continue;
+                String[] f = line.split("\t");
+                String name = f[2], ns = nsOf(name);
                 importsPerNs.merge(ns, 1, Integer::sum);
-                for (Function c : f.getCallingFunctions(monitor)) {
-                    if (c.isThunk()) continue;
+                Set<Function> callers = new HashSet<>();
+                for (Reference r : getReferencesTo(toAddr(Long.parseUnsignedLong(f[0], 16)))) {
+                    if (!r.getReferenceType().isCall() && !r.getReferenceType().isJump()) continue;
+                    Function c = fm.getFunctionContaining(r.getFromAddress());
+                    if (c != null && !c.isThunk()) callers.add(c);
+                }
+                for (Function c : callers) {
                     w.printf("%s\t%s\t%X\t%s%n", ns, name, c.getEntryPoint().getOffset(), c.getName(true));
                     callersPerNs.merge(ns, 1, Integer::sum);
                     owner.computeIfAbsent(c, k -> new TreeSet<>()).add(ns);
