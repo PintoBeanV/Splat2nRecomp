@@ -14,6 +14,19 @@ import java.util.*;
 
 public class SubsystemMap extends GhidraScript {
     static String nsOf(String full) {
+        while (full.startsWith("<EXTERNAL>::")) full = full.substring(12);
+        if (full.startsWith("_ZN")) {  // still mangled: read the first two nested names
+            StringBuilder ns = new StringBuilder(); int i = 3, parts = 0;
+            while (i < full.length() && (full.charAt(i) == 'K' || full.charAt(i) == 'V')) i++;
+            while (parts < 2 && i < full.length() && Character.isDigit(full.charAt(i))) {
+                int j = i; while (j < full.length() && Character.isDigit(full.charAt(j))) j++;
+                int len = Integer.parseInt(full.substring(i, j));
+                if (j + len > full.length()) break;
+                if (parts++ > 0) ns.append("::");
+                ns.append(full, j, j + len); i = j + len;
+            }
+            return parts == 0 ? "libc/other" : ns.toString();
+        }
         String[] p = full.split("::");
         if (p.length >= 3) return p[0] + "::" + p[1];
         if (p.length == 2) return p[0];
