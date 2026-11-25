@@ -1,0 +1,258 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * nn::fs (NintendoSDK 3.x; game-agnostic) on host folders. A mount name ("rom", "save", "aoc"...) maps to a host root
+ * from RtConfig; "name:/a/b" -> <root>\a\b. ".." is refused so nothing outside a root can be touched. The ROM and
+ * add-on content mounts are read-only; save data is writable (CommitSaveData is a no-op: writes go straight to disk).
+ * Handles are indices into a host table. Result values (module 2): PathNotFound 0x202, PathAlreadyExists 0x402,
+ * other failures use 0x7d402 (placeholder: "unsupported operation"); TODO check the exact values a caller tests. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include "hostrt.h"
+
+#define A0 (c->x[0])
+#define A1 (c->x[1])
+#define A2 (c->x[2])
+#define A3 (c->x[3])
+#define A4 (c->x[4])
+#define RET(v) (c->x[0] = (uint64_t)(v))
+#define R_NOT_FOUND 0x202
+#define R_EXISTS    0x402
+#define R_FAIL      0x7d402
+
+typedef struct { char name[32]; char root[MAX_PATH]; int writable; } Mount;
+static Mount g_mounts[16];
+static SRWLOCK g_lock = SRWLOCK_INIT;
+
+typedef struct { HANDLE h; int write; } FileSlot;
+#define MAX_FILES 1024
+static FileSlot g_files[MAX_FILES];
+typedef struct { int used, n, pos; struct { char name[0x301]; int dir; int64_t size; } *e; } DirSlot;
+#define MAX_DIRS 64
+static DirSlot g_dirs[MAX_DIRS];
+
+static void add_mount(const char *name, const char *root, int writable) {
+    AcquireSRWLockExclusive(&g_lock);
+    int free_i = -1;
+    for (int i = 0; i < 16; i++) {
+        if (g_mounts[i].name[0] && !strcmp(g_mounts[i].name, name)) { free_i = i; break; }
+        if (!g_mounts[i].name[0] && free_i < 0) free_i = i;
+    }
+    if (free_i >= 0) {
+        snprintf(g_mounts[free_i].name, sizeof g_mounts[free_i].name, "%s", name);
+        GetFullPathNameA(root, MAX_PATH, g_mounts[free_i].root, NULL);
+        g_mounts[free_i].writable = writable;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    rt_log("fs", "mount %s: -> %s%s", name, root, writable ? " (writable)" : "");
+}
+/* guest path -> host path; 0 on success, else a Result. *writable says whether the mount allows writes */
+static uint32_t host_path(const char *p, char *out, int *writable) {
+    const char *colon = strchr(p, ':');
+    if (!colon || colon - p >= 32) return R_NOT_FOUND;
+    char name[32];
+    memcpy(name, p, (size_t)(colon - p)); name[colon - p] = 0;
+    const char *rest = colon + 1;
+    while (*rest == '/' || *rest == '\\') rest++;
+    if (strstr(rest, "..")) { rt_warn("fs", "path with '..' refused: %s", p); return R_NOT_FOUND; }
+    for (int i = 0; i < 16; i++)
+        if (g_mounts[i].name[0] && !strcmp(g_mounts[i].name, name)) {
+            snprintf(out, MAX_PATH, "%s\\%s", g_mounts[i].root, rest);
+            for (char *q = out; *q; q++) if (*q == '/') *q = '\\';
+            size_t L = strlen(out); while (L > 3 && out[L - 1] == '\\') out[--L] = 0;
+            if (writable) *writable = g_mounts[i].writable;
+            return 0;
+        }
+    rt_warn("fs", "path on an unknown mount: %s", p);
+    return R_NOT_FOUND;
+}
+
+/* mounts */
+static void fs_rom_cache(Ctx *c) { wr64(A0, 0); RET(0); }                       /* QueryMountRomCacheSize(size_t *) */
+static void fs_mount_rom(Ctx *c) { add_mount((const char *)(uintptr_t)A0, g_cfg.romfs, 0); RET(0); }
+static void fs_aoc_cache(Ctx *c) { wr64(A0, 0); RET(0); }
+static void fs_mount_aoc(Ctx *c) {                                              /* (name, int index, cache, size) */
+    if (!g_cfg.dlc_romfs) { RET(R_NOT_FOUND); return; }
+    add_mount((const char *)(uintptr_t)A0, g_cfg.dlc_romfs, 0); RET(0);
+}
+static void fs_mount_save(Ctx *c) {                                             /* (name, const Uid &) */
+    CreateDirectoryA(g_cfg.save_dir, NULL);
+    add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 1); RET(0);
+}
+static void fs_mount_save_ro(Ctx *c) { CreateDirectoryA(g_cfg.save_dir, NULL); add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 0); RET(0); }
+static void fs_save_exists(Ctx *c) { RET(1); }        /* (ApplicationId, const Uid &) -> bool: the save folder is created on mount */
+static void fs_unmount(Ctx *c) {
+    AcquireSRWLockExclusive(&g_lock);
+    for (int i = 0; i < 16; i++) if (!strcmp(g_mounts[i].name, (const char *)(uintptr_t)A0)) g_mounts[i].name[0] = 0;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static void fs_commit(Ctx *c) { rt_log("fs", "CommitSaveData(%s)", (const char *)(uintptr_t)A0); RET(0); }
+
+/* files */
+static FileSlot *file(uint64_t h) { return h && h < MAX_FILES && g_files[h].h ? &g_files[h] : NULL; }
+static void fs_open(Ctx *c) {                                                   /* (FileHandle *out, path, int mode: 1 read, 2 write, 4 append) */
+    char p[MAX_PATH]; int w = 0;
+    const char *gp = (const char *)(uintptr_t)A1;
+    uint32_t r = host_path(gp, p, &w);
+    int mode = (int)A2;
+    if (r) { RET(r); return; }
+    if ((mode & 2) && !w) { rt_warn("fs", "write open on a read-only mount: %s", gp); RET(R_FAIL); return; }
+    HANDLE h = CreateFileA(p, GENERIC_READ | ((mode & 2) ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { rt_log("fs", "open %s: not found", gp); RET(R_NOT_FOUND); return; }
+    AcquireSRWLockExclusive(&g_lock);
+    int i;
+    for (i = 1; i < MAX_FILES && g_files[i].h; i++) {}
+    if (i < MAX_FILES) { g_files[i].h = h; g_files[i].write = (mode & 2) != 0; }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (i == MAX_FILES) { CloseHandle(h); rt_warn("fs", "too many open files"); RET(R_FAIL); return; }
+    rt_log("fs", "open %s -> %d", gp, i);
+    wr64(A0, (uint64_t)i);
+    RET(0);
+}
+static void fs_close(Ctx *c) {
+    FileSlot *f = file(A0);
+    if (f) { CloseHandle(f->h); AcquireSRWLockExclusive(&g_lock); f->h = NULL; ReleaseSRWLockExclusive(&g_lock); }
+}
+static void fs_read(Ctx *c) {                                                   /* (size_t *outRead, FileHandle, s64 offset, void *buf, size_t size[, option]) */
+    FileSlot *f = file(A1);
+    if (!f) { RET(R_FAIL); return; }
+    OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)A2; ov.OffsetHigh = (DWORD)(A2 >> 32);
+    uint64_t total = 0, want = A4;
+    uint8_t *buf = (uint8_t *)(uintptr_t)A3;
+    while (want) {
+        DWORD n = 0, chunk = want > 0x40000000 ? 0x40000000 : (DWORD)want;
+        uint64_t off = A2 + total;
+        ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)(off >> 32);
+        if (!ReadFile(f->h, buf + total, chunk, &n, &ov) || !n) break;
+        total += n; want -= n;
+    }
+    if (A0) wr64(A0, total);
+    RET(0);
+}
+static void fs_write(Ctx *c) {                                                  /* (FileHandle, s64 offset, const void *buf, size_t size, const WriteOption &) */
+    FileSlot *f = file(A0);
+    if (!f || !f->write) { RET(R_FAIL); return; }
+    OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)A1; ov.OffsetHigh = (DWORD)(A1 >> 32);
+    DWORD n = 0;
+    RET(WriteFile(f->h, (const void *)(uintptr_t)A2, (DWORD)A3, &n, &ov) && n == (DWORD)A3 ? 0 : R_FAIL);
+}
+static void fs_flush(Ctx *c) { FileSlot *f = file(A0); if (f && f->write) FlushFileBuffers(f->h); RET(0); }
+static void fs_size(Ctx *c) {                                                   /* (s64 *out, FileHandle) */
+    FileSlot *f = file(A1);
+    LARGE_INTEGER s;
+    if (!f || !GetFileSizeEx(f->h, &s)) { RET(R_FAIL); return; }
+    wr64(A0, (uint64_t)s.QuadPart);
+    RET(0);
+}
+static void fs_set_size(Ctx *c) {                                               /* (FileHandle, s64 size) */
+    FileSlot *f = file(A0);
+    FILE_END_OF_FILE_INFO e; e.EndOfFile.QuadPart = (LONGLONG)A1;
+    RET(f && f->write && SetFileInformationByHandle(f->h, FileEndOfFileInfo, &e, sizeof e) ? 0 : R_FAIL);
+}
+static void fs_create(Ctx *c) {                                                 /* (path, s64 size) */
+    char p[MAX_PATH]; int w = 0;
+    uint32_t r = host_path((const char *)(uintptr_t)A0, p, &w);
+    if (r || !w) { RET(r ? r : R_FAIL); return; }
+    HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { RET(GetLastError() == ERROR_FILE_EXISTS ? R_EXISTS : R_NOT_FOUND); return; }
+    FILE_END_OF_FILE_INFO e; e.EndOfFile.QuadPart = (LONGLONG)A1;
+    SetFileInformationByHandle(h, FileEndOfFileInfo, &e, sizeof e);
+    CloseHandle(h);
+    rt_log("fs", "create %s (%lld bytes)", (const char *)(uintptr_t)A0, (long long)A1);
+    RET(0);
+}
+static void fs_delete(Ctx *c) {
+    char p[MAX_PATH]; int w = 0;
+    uint32_t r = host_path((const char *)(uintptr_t)A0, p, &w);
+    if (r || !w) { RET(r ? r : R_FAIL); return; }
+    RET(DeleteFileA(p) ? 0 : R_NOT_FOUND);
+}
+static void fs_entry_type(Ctx *c) {                                             /* (DirectoryEntryType *out: 0 dir, 1 file, path) */
+    char p[MAX_PATH];
+    uint32_t r = host_path((const char *)(uintptr_t)A1, p, NULL);
+    DWORD a = r ? INVALID_FILE_ATTRIBUTES : GetFileAttributesA(p);
+    if (a == INVALID_FILE_ATTRIBUTES) { RET(R_NOT_FOUND); return; }
+    wr32(A0, (a & FILE_ATTRIBUTE_DIRECTORY) ? 0 : 1);
+    RET(0);
+}
+static void fs_mkdir(Ctx *c) {
+    char p[MAX_PATH]; int w = 0;
+    uint32_t r = host_path((const char *)(uintptr_t)A0, p, &w);
+    if (r || !w) { RET(r ? r : R_FAIL); return; }
+    RET(CreateDirectoryA(p, NULL) ? 0 : GetLastError() == ERROR_ALREADY_EXISTS ? R_EXISTS : R_NOT_FOUND);
+}
+
+/* directories: the listing is taken at open. DirectoryEntry: char name[0x301]; +0x304 s8 type; +0x308 s64 size (0x310 bytes) */
+static void fs_opendir(Ctx *c) {                                                /* (DirectoryHandle *out, path, int mode: 1 dirs, 2 files) */
+    char p[MAX_PATH], pat[MAX_PATH];
+    uint32_t r = host_path((const char *)(uintptr_t)A1, p, NULL);
+    if (r) { RET(r); return; }
+    snprintf(pat, sizeof pat, "%s\\*", p);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) { RET(R_NOT_FOUND); return; }
+    AcquireSRWLockExclusive(&g_lock);
+    int i;
+    for (i = 1; i < MAX_DIRS && g_dirs[i].used; i++) {}
+    if (i < MAX_DIRS) g_dirs[i].used = 1;
+    ReleaseSRWLockExclusive(&g_lock);
+    if (i == MAX_DIRS) { FindClose(h); RET(R_FAIL); return; }
+    DirSlot *d = &g_dirs[i];
+    d->n = d->pos = 0; d->e = NULL;
+    int cap = 0, mode = (int)A2;
+    do {
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        int dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if ((dir && !(mode & 1)) || (!dir && !(mode & 2))) continue;
+        if (d->n == cap) { cap = cap ? cap * 2 : 64; d->e = realloc(d->e, (size_t)cap * sizeof *d->e); }
+        snprintf(d->e[d->n].name, sizeof d->e[d->n].name, "%s", fd.cFileName);
+        d->e[d->n].dir = dir;
+        d->e[d->n].size = dir ? 0 : (int64_t)(((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
+        d->n++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    wr64(A0, (uint64_t)i);
+    RET(0);
+}
+static void fs_readdir(Ctx *c) {                                                /* (s64 *outCount, DirectoryEntry *entries, DirectoryHandle, s64 max) */
+    uint64_t h = A2;
+    if (!h || h >= MAX_DIRS || !g_dirs[h].used) { RET(R_FAIL); return; }
+    DirSlot *d = &g_dirs[h];
+    int64_t k = 0;
+    for (; k < (int64_t)A3 && d->pos < d->n; k++, d->pos++) {
+        uint64_t e = A1 + (uint64_t)k * 0x310;
+        memset((void *)(uintptr_t)e, 0, 0x310);
+        memcpy((void *)(uintptr_t)e, d->e[d->pos].name, strlen(d->e[d->pos].name));
+        wr8(e + 0x304, d->e[d->pos].dir ? 0 : 1);
+        wr64(e + 0x308, (uint64_t)d->e[d->pos].size);
+    }
+    wr64(A0, (uint64_t)k);
+    RET(0);
+}
+static void fs_closedir(Ctx *c) {
+    uint64_t h = A0;
+    if (!h || h >= MAX_DIRS) return;
+    free(g_dirs[h].e); g_dirs[h].e = NULL;
+    AcquireSRWLockExclusive(&g_lock); g_dirs[h].used = 0; ReleaseSRWLockExclusive(&g_lock);
+}
+
+static const ImportDef defs[] = {
+    {"_ZN2nn2fs22QueryMountRomCacheSizeEPm", fs_rom_cache}, {"_ZN2nn2fs8MountRomEPKcPvm", fs_mount_rom},
+    {"_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", fs_aoc_cache}, {"_ZN2nn2fs17MountAddOnContentEPKciPvm", fs_mount_aoc},
+    {"_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", fs_mount_save},
+    {"_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE", fs_mount_save_ro},
+    {"_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE", fs_save_exists},
+    {"_ZN2nn2fs7UnmountEPKc", fs_unmount}, {"_ZN2nn2fs14CommitSaveDataEPKc", fs_commit},
+    {"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", fs_open}, {"_ZN2nn2fs9CloseFileENS0_10FileHandleE", fs_close},
+    {"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", fs_read}, {"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE", fs_read},
+    {"_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", fs_write}, {"_ZN2nn2fs9FlushFileENS0_10FileHandleE", fs_flush},
+    {"_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", fs_size}, {"_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", fs_set_size},
+    {"_ZN2nn2fs10CreateFileEPKcl", fs_create}, {"_ZN2nn2fs10DeleteFileEPKc", fs_delete},
+    {"_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", fs_entry_type}, {"_ZN2nn2fs15CreateDirectoryEPKc", fs_mkdir},
+    {"_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", fs_opendir},
+    {"_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", fs_readdir},
+    {"_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", fs_closedir},
+};
+void hle_fs_register(void) { register_imports(defs, (int)(sizeof defs / sizeof defs[0])); }

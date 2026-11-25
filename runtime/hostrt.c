@@ -1,0 +1,456 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Host runtime (game-agnostic): image loader + relocation, indirect-call dispatch, import dispatch with an
+ * unimplemented tracker, traps and the crash report. Ported and trimmed from OpenSmash-Ultimate/ssbu-recomp
+ * runtime/hostrt.c (GPL-3.0). The main layout comes from the ELF (program headers + dynamic section). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <windows.h>
+#include <psapi.h>
+#include "runtime.h"
+#include "hostrt.h"
+
+MainLayout g_main;
+RtConfig g_cfg;
+
+/* ---------------------------------------------------------------- logging */
+static FILE *g_summary, *g_implog;
+static CRITICAL_SECTION g_log_lock;
+#define MAX_CHAN 16
+static struct { char name[16]; FILE *f; } g_chan[MAX_CHAN];
+static int g_nchan;
+
+static FILE *open_log(const char *name) {
+    char p[MAX_PATH];
+    snprintf(p, sizeof p, "%s\\%s", g_cfg.log_dir, name);
+    FILE *f = fopen(p, "w");
+    if (!f) { fprintf(stderr, "cannot write %s\n", p); exit(1); }
+    return f;
+}
+static FILE *chan_file(const char *chan) {
+    for (int i = 0; i < g_nchan; i++) if (!strcmp(g_chan[i].name, chan)) return g_chan[i].f;
+    if (g_nchan == MAX_CHAN) return g_summary;
+    char n[32];
+    snprintf(n, sizeof n, "%s.log", chan);
+    strncpy(g_chan[g_nchan].name, chan, 15);
+    return g_chan[g_nchan++].f = open_log(n);
+}
+static void vlog(int warn, const char *chan, const char *fmt, va_list ap) {
+    char line[1024];
+    vsnprintf(line, sizeof line, fmt, ap);
+    Ctx *c = current_ctx();
+    EnterCriticalSection(&g_log_lock);
+    FILE *f = chan_file(chan);
+    if (c) fprintf(f, "[%llx] %s\n", (unsigned long long)c->fn, line); else fprintf(f, "%s\n", line);
+    fflush(f);
+    if (warn) {
+        if (c) fprintf(g_summary, "%s: %s  (guest fn %llx, lr %llx)\n", chan, line, (unsigned long long)c->fn, (unsigned long long)c->x[30]);
+        else fprintf(g_summary, "%s: %s\n", chan, line);
+        fflush(g_summary);
+        fprintf(stderr, "%s: %s\n", chan, line);
+    }
+    LeaveCriticalSection(&g_log_lock);
+}
+void rt_log(const char *chan, const char *fmt, ...) { va_list ap; va_start(ap, fmt); vlog(0, chan, fmt, ap); va_end(ap); }
+void rt_warn(const char *chan, const char *fmt, ...) { va_list ap; va_start(ap, fmt); vlog(1, chan, fmt, ap); va_end(ap); }
+
+static __declspec(thread) Ctx *t_ctx;
+Ctx *current_ctx(void) { return t_ctx; }
+void set_current_ctx(Ctx *c) { t_ctx = c; }
+
+/* ---------------------------------------------------------------- function lookup */
+static struct { uint64_t addr; void (*fn)(Ctx *); } *g_fn_hash;
+static unsigned g_fn_mask;
+static FnEntry *g_by_host;
+static inline unsigned fn_hash(uint64_t a) { return (unsigned)(((a >> 2) * 0x9E3779B97F4A7C15ULL) >> 40); }
+static void fn_hash_build(void) {
+    unsigned size = 1024;
+    while (size < (unsigned)fn_table_count * 2u) size <<= 1;
+    g_fn_hash = calloc(size, sizeof *g_fn_hash);
+    for (int i = 0; i < fn_table_count; i++) {
+        unsigned h = fn_hash(fn_table[i].addr) & (size - 1);
+        while (g_fn_hash[h].addr) h = (h + 1) & (size - 1);
+        g_fn_hash[h].addr = fn_table[i].addr;
+        g_fn_hash[h].fn = fn_table[i].fn;
+    }
+    g_fn_mask = size - 1;
+}
+static void (*lookup_guest(uint64_t addr))(Ctx *) {
+    for (unsigned h = fn_hash(addr) & g_fn_mask;; h = (h + 1) & g_fn_mask) {
+        if (g_fn_hash[h].addr == addr) return g_fn_hash[h].fn;
+        if (!g_fn_hash[h].addr) return NULL;
+    }
+}
+static int cmp_host(const void *a, const void *b) {
+    uintptr_t x = (uintptr_t)((const FnEntry *)a)->fn, y = (uintptr_t)((const FnEntry *)b)->fn;
+    return x < y ? -1 : x > y;
+}
+uint64_t guest_function_of(uint64_t rip) {
+    if (rip < (uintptr_t)g_by_host[0].fn || rip > (uintptr_t)g_by_host[fn_table_count - 1].fn + 0x100000) return 0;   /* not lifted code (CRT, OS, host) */
+    int lo = 0, hi = fn_table_count - 1, best = -1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if ((uintptr_t)g_by_host[mid].fn <= rip) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (best < 0 || rip - (uintptr_t)g_by_host[best].fn > 0x400000) return 0;
+    return g_by_host[best].addr;
+}
+
+/* ---------------------------------------------------------------- host functions handed to the guest */
+typedef struct { char name[72]; ImportFn fn; volatile LONG64 calls; } HostFn;
+#define MAX_HOSTFN 16384
+static HostFn g_hostfn[MAX_HOSTFN];
+static volatile LONG g_hostfn_count;
+static __declspec(thread) HostFn *t_hostfn;            /* the host function running on this thread (NVN names for logs) */
+const char *hostfn_current_name(void) { return t_hostfn ? t_hostfn->name : "?"; }
+unsigned long long hostfn_current_calls(void) { return t_hostfn ? (unsigned long long)t_hostfn->calls : 0; }
+static SRWLOCK g_hostfn_lock = SRWLOCK_INIT;
+uint64_t hostfn_address(const char *name, ImportFn fn) {
+    AcquireSRWLockExclusive(&g_hostfn_lock);
+    int i;
+    for (i = 0; i < g_hostfn_count; i++) if (g_hostfn[i].fn == fn && !strcmp(g_hostfn[i].name, name)) break;
+    if (i == g_hostfn_count) {
+        if (i == MAX_HOSTFN) { ReleaseSRWLockExclusive(&g_hostfn_lock); guest_trap("too many host functions", 0); }
+        strncpy(g_hostfn[i].name, name, sizeof g_hostfn[i].name - 1);
+        g_hostfn[i].fn = fn;
+        g_hostfn_count = i + 1;
+    }
+    ReleaseSRWLockExclusive(&g_hostfn_lock);
+    return HOSTFN_BASE + (uint64_t)i * 16;
+}
+
+/* ---------------------------------------------------------------- imports */
+static ImportFn *g_handlers;
+static volatile LONG64 *g_import_calls;
+static uint64_t *g_import_first_from;
+#define RING 64
+static struct { int sym; uint64_t from; } g_ring[RING];
+static volatile LONG g_ring_pos;
+
+void register_imports(const ImportDef *defs, int count) {
+    for (int k = 0; k < count; k++) {
+        int found = 0;
+        for (int i = 0; i < dyn_sym_count; i++)
+            if (!dyn_syms[i].defined && !strcmp(dyn_syms[i].name, defs[k].name)) { g_handlers[i] = defs[k].fn; found = 1; }
+        if (!found) rt_log("rt", "handler for %s: main does not import it", defs[k].name);
+    }
+}
+/* Data imports (variables the SDK would export) resolve to a zeroed IMPORT_SLOT-byte placeholder; this returns it so a
+ * handler can give the variable its value. NULL when the game does not import that name. */
+void *rt_import_data(const char *name) {
+    for (int i = 0; i < dyn_sym_count; i++)
+        if (!dyn_syms[i].defined && !strcmp(dyn_syms[i].name, name)) return (void *)(uintptr_t)(IMPORT_BASE + (uint64_t)i * IMPORT_SLOT);
+    return NULL;
+}
+uint64_t main_export(const char *name) {
+    for (int i = 0; i < dyn_sym_count; i++)
+        if (dyn_syms[i].defined && !strcmp(dyn_syms[i].name, name)) return GUEST_BASE + dyn_syms[i].value;
+    return 0;
+}
+
+void host_import(Ctx *c, int sym) {
+    uint64_t from = c->x[30] - 4;
+    LONG64 n = InterlockedIncrement64(&g_import_calls[sym]);
+    LONG p = InterlockedIncrement(&g_ring_pos) % RING;
+    g_ring[p].sym = sym; g_ring[p].from = from;
+    ImportFn fn = g_handlers[sym];
+    if (n == 1) {
+        g_import_first_from[sym] = from;
+        EnterCriticalSection(&g_log_lock);
+        fprintf(g_implog, "%s %s  x0=%llx x1=%llx x2=%llx  from=%llx\n", fn ? "call" : "STUB", dyn_syms[sym].name,
+                (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)from);
+        fflush(g_implog);
+        LeaveCriticalSection(&g_log_lock);
+    }
+    const char *saved_name = c->in_import;
+    uint64_t saved_from = c->import_from;
+    c->in_import = dyn_syms[sym].name;
+    c->import_from = from;
+    if (fn) fn(c);
+    else {
+        if (n == 1) rt_warn("import", "no handler: %s (from %llx)", dyn_syms[sym].name, (unsigned long long)from);
+        if (g_cfg.strict) { guest_trap("call to an import without a handler (strict mode)", from); }
+        c->x[0] = 0;
+    }
+    c->in_import = saved_name;
+    c->import_from = saved_from;
+}
+
+/* ---------------------------------------------------------------- dispatch */
+/* Diagnostic: SPLAT_TRACE_LR=<hex guest address> logs (rt.log) the first 400 indirect calls whose return address is that
+ * value: target, x0..x2 before, x0 after. Costs one compare per indirect call when unset. */
+static uint64_t g_trace_lr = ~0ULL;
+static volatile LONG g_trace_n;
+static int g_trace_reg = -1; static uint64_t g_trace_off;
+static uint64_t g_trace_probe;                              /* SPLAT_TRACE_PROBE=<guest fn>: log fn(guest sp) at each traced call */   /* SPLAT_TRACE_MEM=xN+off: also log the u64 at xN+off (before the call) */
+static int readable(uint64_t a) {
+    MEMORY_BASIC_INFORMATION mi;
+    return a && VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) && mi.State == MEM_COMMIT &&
+           !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && a + 8 <= (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize;
+}
+void call_indirect(Ctx *c, uint64_t addr) {
+    if (addr - GUEST_BASE < g_main.image_size) {
+        void (*fn)(Ctx *) = lookup_guest(addr);
+        if (!fn) guest_trap("indirect call to an address that is not a known function", addr);
+        if (c->x[30] == g_trace_lr && InterlockedIncrement(&g_trace_n) <= 400) {
+            uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], m = 0, ma = g_trace_reg >= 0 ? c->x[g_trace_reg] + g_trace_off : 0;
+            if (g_trace_reg >= 0 && readable(ma)) m = rd64(ma);
+            if (g_trace_probe) {
+                uint64_t save[32]; memcpy(save, c->x, sizeof save);
+                uint64_t sp = c->x[31];
+                c->x[0] = sp; call_guest(c, g_trace_probe);
+                uint64_t pr = c->x[0];
+                memcpy(c->x, save, sizeof save);
+                rt_log("rt", "trace probe %llx(sp %llx) -> %llx", (unsigned long long)g_trace_probe, (unsigned long long)sp, (unsigned long long)pr);
+                static volatile LONG once;
+                if (getenv("SPLAT_TRACE_HEAPS") && !InterlockedExchange(&once, 1)) {
+                    /* the walk of Splatoon 2's 0x7101aa7e60 (sead heap containment): root = [[0x7102cfe000 + 0xe08]],
+                     * heap h: start [[h+224]+80], size s32 [h+136]; first [root+128], then the list at root+40 (next at +8, heap at +16) */
+                    uint64_t root = rd64(rd64(0x7102cfe000ULL + 3592));
+                    uint64_t h = root ? rd64(root + 128) : 0;
+                    if (h) rt_log("rt", "heap first %llx: start %llx size %d", (unsigned long long)h, (unsigned long long)rd64(rd64(h + 224) + 80), (int32_t)rd32(h + 136));
+                    for (uint64_t it = root ? rd64(root + 48) : 0; it && it != root + 40; it = rd64(it + 8)) {
+                        uint64_t hh = rd64(it + 16);
+                        rt_log("rt", "heap %llx: start %llx size %d (%#x)", (unsigned long long)hh, (unsigned long long)rd64(rd64(hh + 224) + 80), (int32_t)rd32(hh + 136), rd32(hh + 136));
+                    }
+                }
+            }
+            fn(c);
+            rt_log("rt", "trace lr %llx: call %llx(%llx, %llx, %llx) -> %llx mem %016llx", (unsigned long long)g_trace_lr, (unsigned long long)addr,
+                   (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)c->x[0], (unsigned long long)m);
+            return;
+        }
+        fn(c);
+        return;
+    }
+    if (addr >= IMPORT_BASE && addr < IMPORT_BASE + (uint64_t)dyn_sym_count * IMPORT_SLOT && (addr & (IMPORT_SLOT - 1)) == 0) {
+        host_import(c, (int)((addr - IMPORT_BASE) / IMPORT_SLOT));
+        return;
+    }
+    if (addr >= HOSTFN_BASE && addr < HOSTFN_BASE + (uint64_t)g_hostfn_count * 16) {
+        HostFn *h = &g_hostfn[(addr - HOSTFN_BASE) / 16];
+        InterlockedIncrement64(&h->calls);
+        const char *saved = c->in_import;
+        HostFn *saved_h = t_hostfn;
+        c->in_import = h->name; t_hostfn = h;
+        h->fn(c);
+        c->in_import = saved; t_hostfn = saved_h;
+        return;
+    }
+    guest_trap("indirect call outside every known module", addr);
+}
+void call_guest(Ctx *c, uint64_t addr) {
+    Ctx *saved = t_ctx;
+    t_ctx = c;
+    call_indirect(c, addr);
+    t_ctx = saved;
+}
+
+/* ---------------------------------------------------------------- reports */
+static int cmp_calls(const void *a, const void *b) {
+    LONG64 x = g_import_calls[*(const int *)a], y = g_import_calls[*(const int *)b];
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static void write_import_reports(void) {
+    int *idx = malloc(sizeof(int) * (size_t)dyn_sym_count), n = 0;
+    for (int i = 0; i < dyn_sym_count; i++) if (g_import_calls[i]) idx[n++] = i;
+    qsort(idx, (size_t)n, sizeof(int), cmp_calls);
+    FILE *u = open_log("unimplemented.txt"), *a = open_log("import_counts.txt");
+    int unimpl = 0;
+    for (int k = 0; k < n; k++) {
+        int i = idx[k];
+        fprintf(a, "%12lld %s %s\n", (long long)g_import_calls[i], g_handlers[i] ? "    " : "STUB", dyn_syms[i].name);
+        if (!g_handlers[i]) { fprintf(u, "%12lld %s  (first from %llx)\n", (long long)g_import_calls[i], dyn_syms[i].name, (unsigned long long)g_import_first_from[i]); unimpl++; }
+    }
+    fclose(u); fclose(a);
+    fprintf(g_summary, "imports called: %d distinct, %d without a handler (unimplemented.txt)\n", n, unimpl);
+    printf("imports called: %d distinct, %d without a handler\n", n, unimpl);
+    free(idx);
+}
+static void (*g_exit_fns[8])(const char *);
+static int g_nexit;
+void rt_at_exit(void (*fn)(const char *)) { if (g_nexit < 8) g_exit_fns[g_nexit++] = fn; }
+void report_and_exit(int code) {
+    static volatile LONG once;
+    if (InterlockedExchange(&once, 1)) ExitProcess((UINT)code);
+    write_import_reports();
+    for (int i = 0; i < g_nexit; i++) g_exit_fns[i](g_cfg.log_dir);
+    fprintf(g_summary, "exit code %d\n", code);
+    fflush(NULL);
+    ExitProcess((UINT)code);
+}
+static void write_crash(const char *what, uint64_t addr, const CONTEXT *hc) {
+    FILE *f = open_log("crash.txt");
+    Ctx *c = t_ctx;
+    fprintf(f, "%s (0x%llx)\n", what, (unsigned long long)addr);
+    if (hc) {
+        uint64_t g = guest_function_of(hc->Rip);
+        if (g) fprintf(f, "host rip %llx is in lifted function %llx\n", (unsigned long long)hc->Rip, (unsigned long long)g);
+        HMODULE mod = NULL;                                 /* for llvm-objdump: the rip as an offset inside its module image */
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(uintptr_t)hc->Rip, &mod) && mod) {
+            char mn[MAX_PATH] = ""; GetModuleFileNameA(mod, mn, sizeof mn);
+            fprintf(f, "rip rva %llx in %s\n", (unsigned long long)(hc->Rip - (uintptr_t)mod), mn);
+            /* the fault may be in a small shared helper (rd32 ...): host stack words that point into the same module are
+             * candidate return addresses into the real caller */
+            fprintf(f, "host stack code pointers (rva: lifted function):");
+            const uint64_t *sp = (const uint64_t *)(uintptr_t)hc->Rsp;
+            MODULEINFO mi; int shown = 0;
+            if (GetModuleInformation(GetCurrentProcess(), mod, &mi, sizeof mi))
+                for (int i = 0; i < 64 && shown < 8; i++)
+                    if (sp[i] >= (uintptr_t)mod && sp[i] < (uintptr_t)mod + mi.SizeOfImage) {
+                        fprintf(f, " %llx:%llx", (unsigned long long)(sp[i] - (uintptr_t)mod), (unsigned long long)guest_function_of(sp[i]));
+                        shown++;
+                    }
+            fprintf(f, "\n");
+        }
+        if (!g) fprintf(f, "host rip %llx is outside the lifted code (CRT/OS/host: an inline memory access or an import handler)\n", (unsigned long long)hc->Rip);
+    }
+    /* SPLAT_PEEK=addr,off1,off2,...:len (hex addr): p = addr; for each off: p = [p] + off; dump len bytes at p.
+     * The same chain as tools/15_gdb_probe.py --chain, for comparing a structure with the Ryujinx run. */
+    const char *pk = getenv("SPLAT_PEEK");
+    if (pk) {
+        char *e; uint64_t p = strtoull(pk, &e, 16);
+        while (*e == ',') { uint64_t off = strtoull(e + 1, &e, 0); p = (readable(p) ? rd64(p) : 0) + off; fprintf(f, "peek -> %llx\n", (unsigned long long)p); }
+        size_t n = *e == ':' ? (size_t)strtoull(e + 1, NULL, 0) : 0x20;
+        fprintf(f, "peek %llx:", (unsigned long long)p);
+        for (size_t i = 0; i < n && readable(p + (i & ~7u)); i++) fprintf(f, " %02x", rd8(p + i));
+        fprintf(f, "\n");
+    }
+    if (c) {
+        fprintf(f, "last guest function ENTERED: %llx (may have returned already: the live caller contains lr)\nin import: %s (called from %llx)\n", (unsigned long long)c->fn,
+                c->in_import ? c->in_import : "-", (unsigned long long)c->import_from);
+        for (int i = 0; i < 32; i++) fprintf(f, "%s%2d=%016llx%s", i == 31 ? "sp" : " x", i, (unsigned long long)c->x[i], i % 4 == 3 ? "\n" : "  ");
+        fprintf(f, "NZCV=%u%u%u%u\n", c->N, c->Z, c->C, c->V);
+    }
+    os_dump_threads(f);
+    fprintf(f, "last %d import calls (newest last):\n", RING);
+    for (int k = 1; k <= RING; k++) {
+        int p = (int)((g_ring_pos + k) % RING);
+        if (g_ring[p].from) fprintf(f, "  %llx  %s\n", (unsigned long long)g_ring[p].from, dyn_syms[g_ring[p].sym].name);
+    }
+    fclose(f);
+    fprintf(g_summary, "CRASH: %s (0x%llx), guest fn %llx (crash.txt)\n", what, (unsigned long long)addr, c ? (unsigned long long)c->fn : 0ULL);
+    fprintf(stderr, "CRASH: %s (0x%llx), guest fn %llx (crash.txt)\n", what, (unsigned long long)addr, c ? (unsigned long long)c->fn : 0ULL);
+}
+/* Watchdog report for a run that neither crashes nor exits: three thread samples one second apart (a thread whose
+ * entry changes between samples is busy; one stuck on the same import is waiting), then the import ring. */
+void rt_write_hang(void) {
+    FILE *f = open_log("hang.txt");
+    for (int s = 0; s < 3; s++) { fprintf(f, "-- sample %d\n", s + 1); os_dump_threads(f); fflush(f); if (s < 2) Sleep(1000); }
+    fprintf(f, "last %d import calls (newest last):\n", RING);
+    for (int k = 1; k <= RING; k++) {
+        int p = (int)((g_ring_pos + k) % RING);
+        if (g_ring[p].from) fprintf(f, "  %llx  %s\n", (unsigned long long)g_ring[p].from, dyn_syms[g_ring[p].sym].name);
+    }
+    fclose(f);
+    fprintf(g_summary, "WATCHDOG: no exit before the deadline (hang.txt)\n");
+    printf("WATCHDOG: no exit before the deadline (hang.txt)\n");
+}
+void guest_trap(const char *what, uint64_t addr) { write_crash(what, addr, NULL); report_and_exit(2); }
+void guest_unimpl(uint64_t pc, uint32_t insn, const char *what) {
+    char m[128];
+    snprintf(m, sizeof m, "unimplemented instruction %08x (%s)", insn, what);
+    write_crash(m, pc, NULL);
+    report_and_exit(3);
+}
+void guest_svc(Ctx *c, uint32_t number) { (void)c; guest_trap("svc in main (main has none; expected only in sdk)", number); }
+void stx_diag(Ctx *c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, int bits) {
+    (void)expected; (void)seen; (void)v;
+    if (++c->ex_fail == 1000000) rt_warn("cpu", "STXR%d at %llx failed 1,000,000 times in a row", bits, (unsigned long long)a);
+}
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
+    char m[96];
+    const EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+        snprintf(m, sizeof m, "access violation (%s) at", r->ExceptionInformation[0] == 1 ? "write" : r->ExceptionInformation[0] == 8 ? "execute" : "read");
+    else snprintf(m, sizeof m, "exception %08lx at", (unsigned long)r->ExceptionCode);
+    write_crash(m, r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ? (uint64_t)r->ExceptionInformation[1] : (uint64_t)(uintptr_t)r->ExceptionAddress, ep->ContextRecord);
+    report_and_exit(4);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+/* ---------------------------------------------------------------- loader */
+static void load_image(void) {
+    FILE *f = fopen(g_cfg.elf, "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", g_cfg.elf); exit(1); }
+    uint8_t eh[64];
+    if (fread(eh, 1, 64, f) != 64 || memcmp(eh, "\x7f" "ELF", 4)) { fprintf(stderr, "%s is not an ELF file\n", g_cfg.elf); exit(1); }
+    uint64_t phoff, load[8][4], dyn = 0;      /* offset, vaddr, filesz, memsz */
+    uint16_t phnum;
+    int n = 0;
+    memcpy(&phoff, eh + 0x20, 8); memcpy(&phnum, eh + 0x38, 2);
+    for (int i = 0; i < phnum; i++) {
+        uint8_t ph[56]; uint32_t type;
+        fseek(f, (long)(phoff + (uint64_t)i * 56), SEEK_SET);
+        if (fread(ph, 1, 56, f) != 56) break;
+        memcpy(&type, ph, 4);
+        if (type == 1 && n < 8) { memcpy(&load[n][0], ph + 8, 8); memcpy(&load[n][1], ph + 16, 8); memcpy(&load[n][2], ph + 32, 8); memcpy(&load[n][3], ph + 40, 8); n++; }
+        if (type == 2) memcpy(&dyn, ph + 16, 8);
+    }
+    if (n != 3 || !dyn) { fprintf(stderr, "%s: %d PT_LOAD segments and %s dynamic section (3 + 1 expected)\n", g_cfg.elf, n, dyn ? "a" : "no"); exit(1); }
+    g_main.text_size = load[0][2]; g_main.ro_start = load[1][1]; g_main.data_start = load[2][1];
+    g_main.image_size = (load[2][1] + load[2][3] + 0xffff) & ~0xffffULL;
+    void *mem = VirtualAlloc((void *)GUEST_BASE, g_main.image_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (mem != (void *)GUEST_BASE) { fprintf(stderr, "cannot map the guest image at 0x%llx (error %lu)\n", GUEST_BASE, GetLastError()); exit(1); }
+    for (int i = 0; i < n; i++) {
+        fseek(f, (long)load[i][0], SEEK_SET);
+        if (fread((void *)(uintptr_t)(GUEST_BASE + load[i][1]), 1, load[i][2], f) != load[i][2]) { fprintf(stderr, "short read on segment %d\n", i); exit(1); }
+    }
+    fclose(f);
+    for (uint64_t d = GUEST_BASE + dyn;; d += 16) {
+        int64_t tag = (int64_t)rd64(d); uint64_t v = rd64(d + 8);
+        if (tag == 0) break;
+        if (tag == 7) g_main.rela = v; else if (tag == 8) g_main.relasz = v; else if (tag == 23) g_main.jmprel = v; else if (tag == 2) g_main.pltrelsz = v;
+        else if (tag == 6) g_main.symtab = v; else if (tag == 5) g_main.strtab = v; else if (tag == 25) g_main.init_array = v; else if (tag == 27) g_main.init_arraysz = v;
+    }
+    void *imp = VirtualAlloc((void *)IMPORT_BASE, (SIZE_T)dyn_sym_count * IMPORT_SLOT, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (imp != (void *)IMPORT_BASE) { fprintf(stderr, "cannot map the import area\n"); exit(1); }
+
+    unsigned long long rel = 0, own = 0, ext = 0, weak = 0, other = 0;
+    const uint64_t tabs[2][2] = {{g_main.rela, g_main.relasz}, {g_main.jmprel, g_main.pltrelsz}};
+    for (int t = 0; t < 2; t++)
+        for (uint64_t i = 0; i < tabs[t][1] / 24; i++) {
+            uint64_t e = GUEST_BASE + tabs[t][0] + i * 24, off = rd64(e), info = rd64(e + 8);
+            int64_t add = (int64_t)rd64(e + 16);
+            uint32_t type = (uint32_t)info, sym = (uint32_t)(info >> 32);
+            if (type == 0x403) { wr64(GUEST_BASE + off, GUEST_BASE + (uint64_t)add); rel++; }          /* RELATIVE */
+            else if (type == 0x101 || type == 0x401 || type == 0x402) {                                 /* ABS64, GLOB_DAT, JUMP_SLOT */
+                uint64_t s;
+                if ((int)sym < dyn_sym_count && dyn_syms[sym].defined) { s = GUEST_BASE + dyn_syms[sym].value; own++; }
+                else if ((rd8(GUEST_BASE + g_main.symtab + (uint64_t)sym * 24 + 4) >> 4) == 2) { s = 0; weak++; }  /* undefined weak: null */
+                else { s = IMPORT_BASE + (uint64_t)sym * IMPORT_SLOT; ext++; }
+                wr64(GUEST_BASE + off, s + (type == 0x101 ? (uint64_t)add : 0));
+            } else other++;
+        }
+    DWORD old;
+    if (!VirtualProtect((void *)GUEST_BASE, g_main.data_start, PAGE_READONLY, &old)) { fprintf(stderr, "cannot protect text/rodata\n"); exit(1); }
+    rt_log("rt", "image %#llx bytes at %#llx: text %#llx, rodata %#llx, data %#llx; RELA %#llx/%#llx JMPREL %#llx/%#llx INIT_ARRAY %#llx/%#llx",
+           (unsigned long long)g_main.image_size, GUEST_BASE, (unsigned long long)g_main.text_size, (unsigned long long)g_main.ro_start,
+           (unsigned long long)g_main.data_start, (unsigned long long)g_main.rela, (unsigned long long)g_main.relasz,
+           (unsigned long long)g_main.jmprel, (unsigned long long)g_main.pltrelsz, (unsigned long long)g_main.init_array, (unsigned long long)g_main.init_arraysz);
+    printf("image mapped: %llu relative, %llu own-symbol, %llu import, %llu weak-null, %llu unhandled relocations\n", rel, own, ext, weak, other);
+    if (other) rt_warn("rt", "%llu relocations of an unhandled type", other);
+}
+
+void runtime_init(const RtConfig *cfg) {
+    g_cfg = *cfg;
+    InitializeCriticalSection(&g_log_lock);
+    if (getenv("SPLAT_TRACE_LR")) g_trace_lr = strtoull(getenv("SPLAT_TRACE_LR"), NULL, 16);
+    if (getenv("SPLAT_TRACE_PROBE")) g_trace_probe = strtoull(getenv("SPLAT_TRACE_PROBE"), NULL, 16);
+    const char *tm = getenv("SPLAT_TRACE_MEM");                     /* "x2+0x28" */
+    if (tm && tm[0] == 'x') { char *e; g_trace_reg = (int)strtol(tm + 1, &e, 10); g_trace_off = *e == '+' ? strtoull(e + 1, NULL, 0) : 0; }
+    CreateDirectoryA(g_cfg.log_dir, NULL);
+    g_summary = open_log("summary.log");
+    g_implog = open_log("imports.log");
+    SetUnhandledExceptionFilter(crash_filter);
+    g_handlers = calloc((size_t)dyn_sym_count, sizeof *g_handlers);
+    g_import_calls = calloc((size_t)dyn_sym_count, sizeof *g_import_calls);
+    g_import_first_from = calloc((size_t)dyn_sym_count, sizeof *g_import_first_from);
+    g_by_host = malloc((size_t)fn_table_count * sizeof *g_by_host);
+    memcpy(g_by_host, fn_table, (size_t)fn_table_count * sizeof *g_by_host);
+    qsort(g_by_host, (size_t)fn_table_count, sizeof *g_by_host, cmp_host);
+    fn_hash_build();
+    printf("lifted functions: %d, dynamic symbols: %d\n", fn_table_count, dyn_sym_count);
+    load_image();
+}

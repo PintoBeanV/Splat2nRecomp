@@ -1,0 +1,55 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * nn::oe (application applet) and nn::nifm (network) for an offline PC build (game-agnostic).
+ * The PC is a docked console that always has focus; no notifications arrive; the network is never available.
+ * nifm Result for "no network": placeholder 0x10c6e (module 110); TODO confirm what the game tests. */
+#include <stdio.h>
+#include <string.h>
+#include "hostrt.h"
+
+#define A0 (c->x[0])
+#define A1 (c->x[1])
+#define RET(v) (c->x[0] = (uint64_t)(v))
+#define R_NIFM_NO_NETWORK 0x10c6eULL
+
+static void ret0(Ctx *c) { RET(0); }
+static void nop(Ctx *c) { (void)c; }
+static void oe_operation_mode(Ctx *c) { RET(1); }                 /* OperationMode: 0 handheld, 1 console (docked) */
+static void oe_perf_config(Ctx *c) { RET(0x00020003); }           /* docked default configuration */
+static void oe_focus(Ctx *c) { RET(1); }                          /* FocusState_InFocus */
+static void oe_pop_notification(Ctx *c) { RET(0); }               /* (u32 *) -> false: none */
+static void oe_pop_launch_param(Ctx *c) { RET(0); }               /* (size_t *, buf, size) -> false: none */
+static void oe_language(Ctx *c) {                                 /* returns settings::LanguageCode (char[8]) in x0 */
+    uint64_t v = 0;
+    const char *l = g_cfg.language ? g_cfg.language : "en-US";
+    memcpy(&v, l, strlen(l) < 8 ? strlen(l) : 8);
+    RET(v);
+}
+static void oe_display_version(Ctx *c) { memset((void *)(uintptr_t)A0, 0, 16); }     /* (DisplayVersion *): empty string */
+static void oe_device_id(Ctx *c) { static const uint8_t id[16] = "Splat2PC-device"; memcpy((void *)(uintptr_t)A0, id, 16); }
+static void oe_get_volume(Ctx *c) { float one = 1.0f; memcpy((void *)(uintptr_t)A0, &one, 4); memcpy((void *)(uintptr_t)A1, &one, 4); }
+static void nifm_available(Ctx *c) { RET(0); }
+static void nifm_no_network(Ctx *c) { RET(R_NIFM_NO_NETWORK); }
+
+static const ImportDef defs[] = {
+    {"_ZN2nn2oe10InitializeEv", nop}, {"_ZN2nn2oe17FinishStartupLogoEv", nop},
+    {"_ZN2nn2oe16GetOperationModeEv", oe_operation_mode},
+    {"_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE", oe_perf_config},
+    {"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi", nop},
+    {"_ZN2nn2oe20GetCurrentFocusStateEv", oe_focus}, {"_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", nop},
+    {"_ZN2nn2oe25TryPopNotificationMessageEPj", oe_pop_notification},
+    {"_ZN2nn2oe21TryPopLaunchParameterEPmPvm", oe_pop_launch_param},
+    {"_ZN2nn2oe18GetDesiredLanguageEv", oe_language}, {"_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE", oe_display_version},
+    {"_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", oe_device_id},
+    {"_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_", oe_get_volume}, {"_ZN2nn2oe24SetExpectedVolumeBalanceEff", nop},
+    {"_ZN2nn2oe23EnableGamePlayRecordingEPvm", nop}, {"_ZN2nn2oe28SetResumeNotificationEnabledEb", nop},
+    {"_ZN2nn2oe31EnterExitRequestHandlingSectionEv", nop}, {"_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", nop},
+    {"_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb", nop},
+    {"_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb", nop},
+    {"_ZN2nn4nifm10InitializeEv", ret0}, {"_ZN2nn4nifm18IsNetworkAvailableEv", nifm_available},
+    {"_ZN2nn4nifm19SetLocalNetworkModeEb", nop}, {"_ZN2nn4nifm27SubmitNetworkRequestAndWaitEv", nop},
+    {"_ZN2nn4nifm26HandleNetworkRequestResultEv", nifm_no_network},
+    {"_ZN2nn4nifm26GetCurrentPrimaryIpAddressEP7in_addr", nifm_no_network},
+    {"_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", nifm_no_network},
+    {"_ZN2nn4nifm22GetCurrentIpConfigInfoEP7in_addrS2_S2_S2_S2_", nifm_no_network},
+};
+void hle_applet_register(void) { register_imports(defs, (int)(sizeof defs / sizeof defs[0])); }

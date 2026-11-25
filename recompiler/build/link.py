@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Link step (game-agnostic): lifted objects + runtime/game_shim.c -> <game>_game.dll, host sources -> <game>pc.exe.
+# Port of the link part of ssbu-recomp tools/lifter/build.py (GPL-3.0), trimmed: MSVC link through clang, no nocrt,
+# no SDL/Vulkan yet. The exe loads the DLL at run time (runtime/gamedll.c), so the two link independently.
+#   python link.py --game splat2 --obj build/splat2/obj_O1 --gen build/splat2/gen --out build/splat2/bin
+#                  --clang C:/llvm-9.0.0/bin/clang.exe [--host-only] [--compile-only]
+import argparse, concurrent.futures, os, subprocess, sys, time
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+RUNTIME = os.path.join(ROOT, 'runtime')
+HOST_RUNTIME = ['hostrt.c', 'gamedll.c', 'boot.c', 'hle_libc.c', 'hle_os.c', 'hle_time.c', 'os_threads.c', 'hle_fs.c', 'hle_applet.c', 'hle_misc.c', 'hle_audio.c', 'hle_pl.c', 'hle_fontll.c', 'hle_hid.c',
+                # NVN on Vulkan, ported from ssbu-recomp (runtime/nvn/README.md); the nvn_vk_*.c parts are #included by nvn_vk.c
+                'nvn/nvn_gl.c', 'nvn/nvn_c4.c', 'nvn/nvn_c5.c', 'nvn/mx_translate.c', 'nvn/tex_decode.c', 'nvn/gfx_options.c',
+                'nvn/nvn_vk.c', 'nvn/display.c', 'nvn/menu_stub.c', 'nvn/nvn_port.c', 'nvn/nvn_stub.c']
+TABLE_MACROS = ['-Dfn_table=(*game_fn_table_p)', '-Dfn_table_count=(*game_fn_table_count_p)',
+                '-Ddyn_syms=(*game_dyn_syms_p)', '-Ddyn_sym_count=(*game_dyn_sym_count_p)']
+
+
+def newer(out, deps):
+    return not os.path.exists(out) or os.path.getmtime(out) < max(os.path.getmtime(d) for d in deps)
+
+
+def run(argv):
+    r = subprocess.run(argv, capture_output=True, text=True, errors='replace')
+    return r.returncode, (r.stdout + r.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--game', required=True)
+    ap.add_argument('--obj', required=True)
+    ap.add_argument('--gen', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--clang', required=True)
+    ap.add_argument('--host-only', action='store_true')
+    ap.add_argument('--compile-only', action='store_true', help='compile shim + host files, link nothing (quick check)')
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    hobj = os.path.join(a.out, 'obj_host')
+    os.makedirs(hobj, exist_ok=True)
+    NVN = os.path.join(RUNTIME, 'nvn')
+    headers = [os.path.join(RUNTIME, h) for h in os.listdir(RUNTIME) if h.endswith('.h')] + [os.path.abspath(__file__)]
+    nvn_inc = [os.path.join(NVN, h) for h in os.listdir(NVN) if h.endswith('.h') or h.startswith('nvn_vk_') or h == 'loading_anim.c']
+    dll = os.path.join(a.out, a.game + '_game.dll')
+    exe = os.path.join(a.out, a.game + 'pc.exe')
+    rc = 0
+
+    # 1. shim
+    shim_obj = os.path.join(hobj, '_shim.obj')
+    shim_src = os.path.join(RUNTIME, 'game_shim.c')
+    if newer(shim_obj, [shim_src] + headers):
+        code, out = run([a.clang, '-c', '-O1', '-w', '-fno-strict-aliasing', '-I', RUNTIME, '-I', a.gen, shim_src, '-o', shim_obj])
+        if code:
+            print('FAILED game_shim.c\n' + out[-3000:]); return 1
+
+    # 2. host objects
+    game_dir = os.path.join(ROOT, 'games', a.game)
+    srcs = [os.path.join(RUNTIME, n) for n in HOST_RUNTIME] + sorted(os.path.join(game_dir, n) for n in os.listdir(game_dir) if n.endswith('.c'))
+    flags = ['-c', '-O1', '-g', '-Wall', '-fno-strict-aliasing', '-D_CRT_SECURE_NO_WARNINGS', '-I', RUNTIME, '-I', os.path.join(RUNTIME, 'nvn')] + TABLE_MACROS
+    vkh = os.path.join(os.path.dirname(RUNTIME), 'deps', 'Vulkan-Headers', 'include')   # tools/16_fetch_gfx_deps.ps1
+    if os.path.isdir(vkh): flags += ['-I', vkh]
+    jobs, objs = [], []
+    for s in srcs:
+        o = os.path.join(hobj, os.path.basename(s)[:-2] + '.obj')
+        objs.append(o)
+        if newer(o, [s] + headers + (nvn_inc if os.path.basename(os.path.dirname(os.path.normpath(s))) == 'nvn' else [])):
+            jobs.append((s, o))
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for (s, o), (code, out) in zip(jobs, pool.map(lambda j: run([a.clang] + flags + [j[0], '-o', j[1]]), jobs)):
+            warn = [l for l in out.splitlines() if 'warning:' in l or 'error:' in l]
+            if code:
+                failed += 1
+                print('FAILED %s\n%s' % (os.path.basename(s), out[-3000:]))
+            elif warn:
+                print('%s: %d warnings, first: %s' % (os.path.basename(s), len(warn), warn[0]))
+    print('host files: %d compiled, %d failed' % (len(jobs), failed))
+    if failed:
+        return 1
+    if a.compile_only:
+        return 0
+
+    # 3. game DLL
+    if not a.host_only:
+        gobjs = sorted(os.path.join(a.obj, n) for n in os.listdir(a.obj) if n.endswith('.obj')) + [shim_obj]
+        if newer(dll, gobjs):
+            rsp = os.path.join(hobj, 'dll.rsp')
+            with open(rsp, 'w') as f:
+                f.write('\n'.join('"%s"' % o.replace('\\', '/') for o in gobjs))
+            print('linking %s from %d objects (%.0f MB)...' % (os.path.basename(dll), len(gobjs), sum(os.path.getsize(o) for o in gobjs) / 1048576.0))
+            sys.stdout.flush()
+            t0 = time.time()
+            code, out = run([a.clang, '-shared', '@' + rsp, '-o', dll, '-Wl,/INCREMENTAL:NO', '-Wl,/OPT:REF'])
+            if code:
+                print('FAILED to link the game DLL\n' + out[-4000:]); return 1
+            print('linked %s: %.0f MB in %.0f s' % (os.path.basename(dll), os.path.getsize(dll) / 1048576.0, time.time() - t0))
+        else:
+            print('%s is up to date' % os.path.basename(dll))
+
+    # 4. host exe
+    if newer(exe, objs):
+        base = os.path.splitext(exe)[0]
+        code, out = run([a.clang] + objs + ['-o', exe, '-Wl,/DEBUG', '-Wl,/PDB:' + base + '.pdb', '-Wl,/PDBALTPATH:%_PDB%', '-Wl,/MAP:' + base + '.map',
+                                            '-Wl,/OPT:REF', '-Wl,/INCREMENTAL:NO', '-luser32', '-lbcrypt', '-lgdi32', '-lpsapi', '-lopengl32', '-lwinmm', '-lshell32', '-lole32'])
+        if code:
+            print('FAILED to link the exe\n' + out[-4000:]); return 1
+        print('linked %s' % os.path.basename(exe))
+    else:
+        print('%s is up to date' % os.path.basename(exe))
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

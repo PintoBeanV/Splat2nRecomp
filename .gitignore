@@ -34,3 +34,13 @@ refs/
 
 # Python bytecode
 __pycache__/
+
+# Save data written by the PC build (the user's own, never commit)
+saves/
+sysdata/
+
+# Third-party libraries (tools/16_fetch_gfx_deps.ps1)
+deps/
+
+# Shader / pipeline caches made by the runtime (per PC)
+cache/
