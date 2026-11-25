@@ -25,3 +25,6 @@ ryujinx/
 
 # Downloaded third-party binaries
 tools/bin/
+
+# Third-party reference repos (cloned by tools/03_fetch_refs.ps1)
+refs/
