@@ -28,3 +28,9 @@ tools/bin/
 
 # Third-party reference repos (cloned by tools/03_fetch_refs.ps1)
 refs/
+
+# Lifted C output (derived from the game binary)
+/build/
+
+# Python bytecode
+__pycache__/
