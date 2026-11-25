@@ -22,3 +22,6 @@ ryujinx/
 
 # Personal Claude Code settings
 .claude/settings.local.json
+
+# Downloaded third-party binaries
+tools/bin/
