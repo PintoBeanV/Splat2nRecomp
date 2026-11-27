@@ -33,6 +33,7 @@ $Run = Join-Path $Root 'logs\run'
 if (Test-Path $Run) { Remove-Item -Recurse -Force $Run }
 New-Item -ItemType Directory -Force $Run | Out-Null
 $runArgs = @('--phase', "$Phase", '--logs', 'logs\run') + @(if ($Strict) { '--strict' })
+$env:SPLAT_HIDE = '1'      # test runs keep the window off-screen (tools/20 shows it)
 $env:SPLAT_WATCHDOG = [string]([Math]::Max(5, $Timeout - $Grace))   # the exe writes hang.txt, the exit reports (graphics: pipeline cache save) and exits (7) before the kill
 Write-Host "Boot run (phase limit $Phase, timeout $Timeout s)..."
 $p = Start-Process -FilePath 'build\splat2\bin\splat2pc.exe' -ArgumentList $runArgs -NoNewWindow -PassThru `

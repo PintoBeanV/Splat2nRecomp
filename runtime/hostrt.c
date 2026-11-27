@@ -138,9 +138,10 @@ void register_imports(const ImportDef *defs, int count) {
 }
 /* Data imports (variables the SDK would export) resolve to a zeroed IMPORT_SLOT-byte placeholder; this returns it so a
  * handler can give the variable its value. NULL when the game does not import that name. */
+static uint64_t *g_data_imp;                     /* load_sdk_data: sdk copies of data imports */
 void *rt_import_data(const char *name) {
     for (int i = 0; i < dyn_sym_count; i++)
-        if (!dyn_syms[i].defined && !strcmp(dyn_syms[i].name, name)) return (void *)(uintptr_t)(IMPORT_BASE + (uint64_t)i * IMPORT_SLOT);
+        if (!dyn_syms[i].defined && !strcmp(dyn_syms[i].name, name)) return (void *)(uintptr_t)(g_data_imp && g_data_imp[i] ? g_data_imp[i] : IMPORT_BASE + (uint64_t)i * IMPORT_SLOT);
     return NULL;
 }
 uint64_t main_export(const char *name) {
@@ -149,7 +150,10 @@ uint64_t main_export(const char *name) {
     return 0;
 }
 
+static uint64_t g_probe_lr = ~0ULL; static void (*g_probe_fn)(Ctx *c);
+void rt_set_import_probe(uint64_t lr, void (*fn)(Ctx *c)) { g_probe_fn = fn; g_probe_lr = lr; }
 void host_import(Ctx *c, int sym) {
+    if (c->x[30] == g_probe_lr && g_probe_fn) g_probe_fn(c);
     uint64_t from = c->x[30] - 4;
     LONG64 n = InterlockedIncrement64(&g_import_calls[sym]);
     LONG p = InterlockedIncrement(&g_ring_pos) % RING;
@@ -324,6 +328,7 @@ static void write_crash(const char *what, uint64_t addr, const CONTEXT *hc) {
         fprintf(f, "NZCV=%u%u%u%u\n", c->N, c->Z, c->C, c->V);
     }
     os_dump_threads(f);
+    os_dump_regs(f);
     fprintf(f, "last %d import calls (newest last):\n", RING);
     for (int k = 1; k <= RING; k++) {
         int p = (int)((g_ring_pos + k) % RING);
@@ -338,6 +343,7 @@ static void write_crash(const char *what, uint64_t addr, const CONTEXT *hc) {
 void rt_write_hang(void) {
     FILE *f = open_log("hang.txt");
     for (int s = 0; s < 3; s++) { fprintf(f, "-- sample %d\n", s + 1); os_dump_threads(f); fflush(f); if (s < 2) Sleep(1000); }
+    os_dump_regs(f);
     fprintf(f, "last %d import calls (newest last):\n", RING);
     for (int k = 1; k <= RING; k++) {
         int p = (int)((g_ring_pos + k) % RING);
@@ -371,6 +377,53 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
 }
 
 /* ---------------------------------------------------------------- loader */
+/* Data imports from the sdk module: an undefined OBJECT symbol of main named nn::... that the sdk ELF (RtConfig.sdk_elf)
+ * defines with a size gets a copy of the sdk's initial bytes (constant tables such as nn::util's SinCosSampleTable and
+ * FloatPi; with a zeroed placeholder every rotation came out as sin = cos = 0). Only nn:: names: those are plain
+ * constants (no pointers to relocate). g_data_imp[sym] = the copy's address, 0 = the usual placeholder. */
+static void load_sdk_data(void) {
+    if (!g_cfg.sdk_elf) return;
+    FILE *f = fopen(g_cfg.sdk_elf, "rb");
+    if (!f) { rt_warn("rt", "sdk data imports: cannot open %s (nn:: data imports stay zero)", g_cfg.sdk_elf); return; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *d = malloc((size_t)n);
+    if (!d || fread(d, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(d); return; }
+    fclose(f);
+    uint64_t shoff, phoff; uint16_t shes, shn, phn;
+    memcpy(&phoff, d + 0x20, 8); memcpy(&shoff, d + 0x28, 8); memcpy(&phn, d + 0x38, 2); memcpy(&shes, d + 0x3a, 2); memcpy(&shn, d + 0x3c, 2);
+    uint64_t sym_off = 0, sym_size = 0, str_off = 0;
+    for (int i = 0; i < shn; i++) {
+        const uint8_t *s = d + shoff + (uint64_t)i * shes; uint32_t type, link; memcpy(&type, s + 4, 4);
+        if (type != 11) continue;                                   /* SHT_DYNSYM */
+        memcpy(&sym_off, s + 0x18, 8); memcpy(&sym_size, s + 0x20, 8); memcpy(&link, s + 0x28, 4);
+        memcpy(&str_off, d + shoff + (uint64_t)link * shes + 0x18, 8);
+    }
+    if (!sym_off) { rt_warn("rt", "sdk data imports: %s has no .dynsym", g_cfg.sdk_elf); free(d); return; }
+    g_data_imp = calloc((size_t)dyn_sym_count, sizeof *g_data_imp);
+    uint8_t *pool = VirtualAlloc(NULL, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    size_t used = 0; int got = 0;
+    for (uint64_t k = 0; k < sym_size / 24; k++) {
+        const uint8_t *e = d + sym_off + k * 24; uint32_t nm; uint16_t sec; uint64_t val, sz;
+        memcpy(&nm, e, 4); memcpy(&sec, e + 6, 2); memcpy(&val, e + 8, 8); memcpy(&sz, e + 16, 8);
+        const char *name = (const char *)d + str_off + nm;
+        if ((e[4] & 15) != 1 || !sec || !sz || strncmp(name, "_ZN2nn", 6)) continue;      /* defined OBJECT, nn:: */
+        int i;
+        for (i = 0; i < dyn_sym_count; i++) if (!dyn_syms[i].defined && !strcmp(dyn_syms[i].name, name)) break;
+        if (i == dyn_sym_count) continue;
+        uint64_t fo = 0;                                            /* vaddr -> file offset through the PT_LOADs */
+        for (int p = 0; p < phn; p++) {
+            const uint8_t *ph = d + phoff + (uint64_t)p * 56; uint32_t pt; uint64_t off, va, fsz;
+            memcpy(&pt, ph, 4); memcpy(&off, ph + 8, 8); memcpy(&va, ph + 16, 8); memcpy(&fsz, ph + 32, 8);
+            if (pt == 1 && val >= va && val + sz <= va + fsz) fo = off + (val - va);
+        }
+        if (!fo || used + ((sz + 15) & ~15ULL) > (1 << 20)) { rt_warn("rt", "sdk data import %s: not in a loaded segment of the sdk", name); continue; }
+        memcpy(pool + used, d + fo, (size_t)sz);
+        g_data_imp[i] = (uint64_t)(uintptr_t)(pool + used); used += (sz + 15) & ~15ULL; got++;
+        rt_log("rt", "sdk data import %s: %llu bytes from sdk +%#llx", name, (unsigned long long)sz, (unsigned long long)val);
+    }
+    printf("sdk data imports: %d nn:: objects copied from %s (%zu bytes)\n", got, g_cfg.sdk_elf, used);
+    free(d);
+}
 static void load_image(void) {
     FILE *f = fopen(g_cfg.elf, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", g_cfg.elf); exit(1); }
@@ -406,6 +459,7 @@ static void load_image(void) {
     }
     void *imp = VirtualAlloc((void *)IMPORT_BASE, (SIZE_T)dyn_sym_count * IMPORT_SLOT, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (imp != (void *)IMPORT_BASE) { fprintf(stderr, "cannot map the import area\n"); exit(1); }
+    load_sdk_data();
 
     unsigned long long rel = 0, own = 0, ext = 0, weak = 0, other = 0;
     const uint64_t tabs[2][2] = {{g_main.rela, g_main.relasz}, {g_main.jmprel, g_main.pltrelsz}};
@@ -419,6 +473,7 @@ static void load_image(void) {
                 uint64_t s;
                 if ((int)sym < dyn_sym_count && dyn_syms[sym].defined) { s = GUEST_BASE + dyn_syms[sym].value; own++; }
                 else if ((rd8(GUEST_BASE + g_main.symtab + (uint64_t)sym * 24 + 4) >> 4) == 2) { s = 0; weak++; }  /* undefined weak: null */
+                else if (g_data_imp && (int)sym < dyn_sym_count && g_data_imp[sym]) { s = g_data_imp[sym]; ext++; }   /* sdk constant */
                 else { s = IMPORT_BASE + (uint64_t)sym * IMPORT_SLOT; ext++; }
                 wr64(GUEST_BASE + off, s + (type == 0x101 ? (uint64_t)add : 0));
             } else other++;
@@ -431,6 +486,63 @@ static void load_image(void) {
            (unsigned long long)g_main.jmprel, (unsigned long long)g_main.pltrelsz, (unsigned long long)g_main.init_array, (unsigned long long)g_main.init_arraysz);
     printf("image mapped: %llu relative, %llu own-symbol, %llu import, %llu weak-null, %llu unhandled relocations\n", rel, own, ext, weak, other);
     if (other) rt_warn("rt", "%llu relocations of an unhandled type", other);
+}
+
+/* Diagnostic write watchpoint (rt_watch_arm): the pages holding [addr, addr+len) become read-only; a write into the
+ * range is logged (rt.log, channel "watch": guest function of the writing host code, guest functions found on the host
+ * stack, the u32/float now at the written word), then single-stepped and the pages protected again, up to `hits` logs.
+ * Writes elsewhere on those pages are let through the same way, unlogged. Other threads may slip past while a write
+ * steps (diagnostic only). */
+static volatile uint64_t g_w_lo, g_w_hi, g_w_plo, g_w_phi;
+static volatile LONG g_w_left;
+static __declspec(thread) uint64_t t_w_addr;      /* 0: no step pending; 1: unlogged write; else the logged address */
+static __declspec(thread) char t_w_msg[400];
+static int g_w_nz;                                 /* SPLAT_WATCH_NZ=1: log only writes that leave a non-zero word */
+static void watch_protect(DWORD prot) { DWORD old; VirtualProtect((void *)(uintptr_t)g_w_plo, (size_t)(g_w_phi - g_w_plo), prot, &old); }
+static LONG WINAPI watch_veh(EXCEPTION_POINTERS *ep) {
+    const EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->ExceptionInformation[0] == 1 && g_w_phi) {
+        uint64_t a = (uint64_t)r->ExceptionInformation[1];
+        if (a < g_w_plo || a >= g_w_phi) return EXCEPTION_CONTINUE_SEARCH;
+        watch_protect(PAGE_READWRITE);
+        if (a >= g_w_lo && a < g_w_hi && g_w_left > 0) {
+            uint64_t rip = (uint64_t)ep->ContextRecord->Rip, *sp = (uint64_t *)(uintptr_t)ep->ContextRecord->Rsp, seen[8]; int ns = 0;
+            char st[256]; int o = 0;
+            for (int i = 0; i < 4096 && ns < 8; i++) {
+                uint64_t g = guest_function_of(sp[i]); int dup = 0;
+                if (!g) continue;
+                for (int k = 0; k < ns; k++) dup |= seen[k] == g;
+                if (!dup) { seen[ns++] = g; o += snprintf(st + o, sizeof st - (size_t)o, " %llx", (unsigned long long)g); }
+            }
+            snprintf(t_w_msg, sizeof t_w_msg, "write +0x%llx by guest fn %llx (host rip %llx), stack fns:%s", (unsigned long long)(a - g_w_lo),
+                   (unsigned long long)guest_function_of(rip), (unsigned long long)rip, ns ? st : " -");
+            t_w_addr = a;
+        } else t_w_addr = 1;
+        ep->ContextRecord->EFlags |= 0x100;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_w_addr) {
+        if (t_w_addr > 1) {
+            uint32_t v = *(volatile uint32_t *)(uintptr_t)(t_w_addr & ~3ULL); float f; memcpy(&f, &v, 4);
+            if (g_w_nz && !v) { t_w_addr = 0; watch_protect(PAGE_READONLY); return EXCEPTION_CONTINUE_EXECUTION; }
+            rt_log("watch", "%s", t_w_msg);
+            rt_log("watch", "  -> word +0x%llx now %08x (%g)", (unsigned long long)((t_w_addr & ~3ULL) - g_w_lo), v, f);
+            if (InterlockedDecrement(&g_w_left) <= 0) { g_w_phi = 0; rt_log("watch", "watch done"); t_w_addr = 0; return EXCEPTION_CONTINUE_EXECUTION; }
+        }
+        t_w_addr = 0;
+        watch_protect(PAGE_READONLY);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void rt_watch_arm(uint64_t addr, uint64_t len, int hits) {
+    static int added;
+    if (g_w_phi || !addr || !len) return;
+    if (!added) { AddVectoredExceptionHandler(1, watch_veh); added = 1; g_w_nz = getenv("SPLAT_WATCH_NZ") && atoi(getenv("SPLAT_WATCH_NZ")); }
+    g_w_lo = addr; g_w_hi = addr + len; g_w_left = hits;
+    g_w_plo = addr & ~0xfffULL; g_w_phi = (addr + len + 0xfff) & ~0xfffULL;
+    rt_log("watch", "armed: %llx + 0x%llx, %d hits", (unsigned long long)addr, (unsigned long long)len, hits);
+    watch_protect(PAGE_READONLY);
 }
 
 void runtime_init(const RtConfig *cfg) {

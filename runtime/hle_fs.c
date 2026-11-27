@@ -47,6 +47,13 @@ static void add_mount(const char *name, const char *root, int writable) {
     rt_log("fs", "mount %s: -> %s%s", name, root, writable ? " (writable)" : "");
 }
 /* guest path -> host path; 0 on success, else a Result. *writable says whether the mount allows writes */
+/* 2026-11-26: CreateDirectoryA makes one level only; with "saves" missing, "saves\splat2" was never made and every
+ * save write failed (the game started at character creation every run). Makes each missing parent. */
+static void mkdir_all(const char *d) {
+    char b[MAX_PATH]; snprintf(b, sizeof b, "%s", d);
+    for (char *q = b + 1; *q; q++) if (*q == '\\' || *q == '/') { char k = *q; *q = 0; CreateDirectoryA(b, NULL); *q = k; }
+    CreateDirectoryA(b, NULL);
+}
 static uint32_t host_path(const char *p, char *out, int *writable) {
     const char *colon = strchr(p, ':');
     if (!colon || colon - p >= 32) return R_NOT_FOUND;
@@ -76,10 +83,10 @@ static void fs_mount_aoc(Ctx *c) {                                              
     add_mount((const char *)(uintptr_t)A0, g_cfg.dlc_romfs, 0); RET(0);
 }
 static void fs_mount_save(Ctx *c) {                                             /* (name, const Uid &) */
-    CreateDirectoryA(g_cfg.save_dir, NULL);
+    mkdir_all(g_cfg.save_dir);
     add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 1); RET(0);
 }
-static void fs_mount_save_ro(Ctx *c) { CreateDirectoryA(g_cfg.save_dir, NULL); add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 0); RET(0); }
+static void fs_mount_save_ro(Ctx *c) { mkdir_all(g_cfg.save_dir); add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 0); RET(0); }
 static void fs_save_exists(Ctx *c) { RET(1); }        /* (ApplicationId, const Uid &) -> bool: the save folder is created on mount */
 static void fs_unmount(Ctx *c) {
     AcquireSRWLockExclusive(&g_lock);

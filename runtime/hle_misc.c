@@ -210,6 +210,7 @@ static const ImportDef defs[] = {
     {"_ZN2nn6crypto6detail7AesImplILm16EE10InitializeEPKvmb", c_aesimpl_init},
     {"_ZNK2nn6crypto6detail7AesImplILm16EE12EncryptBlockEPvmPKvm", c_aesimpl_enc},
     /* offline: services that only report or talk to the network do nothing */
+    {"_ZN2nn7friends29DeclareOpenOnlinePlaySessionERKNS_7account3UidE", ret0}, {"_ZN2nn7friends29DeclareCloseOnlinePlaySessionERKNS_7account3UidE", ret0},
     {"_ZN2nn7friends6FriendC1Ev", nop}, {"_ZN2nn7friends10InitializeEv", nop}, {"_ZN2nn7friends12SetAllocatorEPFPvmEPFvS1_mE", nop},
     {"_ZN2nn5prepo10PlayReportC1Ev", nop}, {"_ZN2nn5prepo10PlayReport9SetBufferEPvm", nop}, {"_ZN2nn5prepo10PlayReport10SetEventIdEPKc", ret0},
     {"_ZN2nn5prepo10PlayReport5ClearEv", nop}, {"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE", ret0}, {"_ZN2nn5prepo10PlayReport4SaveEv", ret0},

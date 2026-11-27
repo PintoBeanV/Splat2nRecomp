@@ -25,6 +25,7 @@ typedef struct {
     const char *save_dir;      /* host folder behind nn::fs::MountSaveData (created on demand) */
     const char *language;      /* nn::oe::GetDesiredLanguage, e.g. "en-US" */
     int pl_font_header;           /* nn::pl: font address = 8-byte shared-memory header (older SDKs skip it), else plain TTF */
+    const char *sdk_elf;       /* the game's sdk module as ELF (NULL: none): nn:: data imports (constant tables) get its bytes */
 } RtConfig;
 
 typedef struct {
@@ -44,6 +45,7 @@ uint64_t ga(uint64_t addr_13_0_4);                           /* ported ssbu-reco
 #define GA(a) ga(a)     /* guest-callable address for a host function */
 void call_guest(Ctx *c, uint64_t addr);
 uint64_t guest_function_of(uint64_t host_rip);
+void rt_watch_arm(uint64_t host_addr, uint64_t len, int hits);   /* diagnostic write watchpoint, logs to rt.log "watch" */
 Ctx *current_ctx(void);
 void set_current_ctx(Ctx *c);
 
@@ -54,6 +56,10 @@ void report_and_exit(int code);                             /* writes unimplemen
 void rt_at_exit(void (*fn)(const char *log_dir));            /* called by report_and_exit, in order */
 void *rt_import_data(const char *name);                     /* placeholder memory of a data import, to fill */
 void rt_write_hang(void);                                   /* hang.txt: thread samples + import ring */
+extern Ctx *g_main_ctx;                                     /* boot.c: the guest main thread's context */
+/* Diagnostic: call fn(c) before the import handler whenever an import is called with return address lr (one probe) */
+void rt_set_import_probe(uint64_t lr, void (*fn)(Ctx *c));
+void os_dump_regs(FILE *f);                                 /* os_threads.c: E018 registers + list probe */
 void os_dump_threads(FILE *f);                              /* os_threads.c */
 
 #endif

@@ -90,6 +90,7 @@ typedef struct {
 
 /* Returns 1 on success. out->glsl must be freed by the caller. */
 int mx_translate(const MxIn *in, MxOut *out);
+unsigned mx_translate_variant(void);      /* switches that change the emitted text (part of the stage cache hashes) */
 /* Name of the Maxwell opcode of an instruction word (suyu's opcode table). */
 const char *mx_opcode_name(uint64_t insn);
 

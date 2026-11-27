@@ -176,9 +176,13 @@ static void setcc_int(Mx *e, const char *res) { e->uses_cc = 1; emit(e, " cz = %
 
 /* ---------------------------------------------------------------- results */
 /* float result with optional saturation and condition code */
+/* E016 speckles (2026-11-26): SPLAT_MX_NAN (default 1) gives NaN the Maxwell results: .SAT turns NaN into 0, FFMA keeps
+ * FMZ (0 * x = 0) when it also saturates, FMNMX returns the operand that is not NaN. Part of mx_translate_variant(). */
+static int mx_nan(void) { static int v = -1; if (v < 0) { const char *e = getenv("SPLAT_MX_NAN"); v = e ? atoi(e) != 0 : 1; } return v; }
+static const char *sat_f(void) { return mx_nan() ? " f = isnan(f) ? 0.0 : clamp(f, 0.0, 1.0);" : " f = clamp(f, 0.0, 1.0);"; }
 static void fres(Mx *e, uint64_t i, const char *expr, int sat, int cc) {
     emit(e, "float f = %s;", expr);
-    if (sat) emit(e, " f = clamp(f, 0.0, 1.0);");
+    if (sat) emit(e, "%s", sat_f());
     emit(e, " %s = U(f);", DST);
     if (cc) { e->uses_cc = 1; emit(e, " cz = f == 0.0 || isnan(f); cs = f < 0.0 || isnan(f); ccf = false; cov = false;"); }
 }
@@ -354,6 +358,19 @@ static void op_tex(Mx *e, uint64_t i) {
         else call = off ? S(e, "textureOffset(%s, %s, %s%s%s)", smp, p, off, bias ? ", " : "", bias ? lod : "") : S(e, "texture(%s, %s%s%s)", smp, p, bias ? ", " : "", bias ? lod : "");
         emit(e, "float sv = %s; vec4 tv = vec4(sv, sv, sv, 1.0);", call);
     } else {
+        if (off && t <= 4) {
+            /* Splat2PC: the offset comes from a register, and GLSL wants a constant for textureOffset / textureLodOffset
+             * (glslang: "texel offset: argument must be compile-time constant"): sample at coordinates moved by offset / size */
+            const char *L = explicit_lod ? S(e, "int(%s)", lodv) : "0", *ts = S(e, "textureSize(%s, %s)", smp, L);
+            switch (t) {
+            case 0: coords = S(e, "((%s) + float(%s) / float(%s))", coords, off, ts); break;
+            case 1: coords = S(e, "vec2((%s).x + float(%s) / float((%s).x), (%s).y)", coords, off, ts, coords); break;
+            case 2: coords = S(e, "((%s) + vec2(%s) / vec2(%s))", coords, off, ts); break;
+            case 3: coords = S(e, "vec3((%s).xy + vec2(%s) / vec2((%s).xy), (%s).z)", coords, off, ts, coords); break;
+            default: coords = S(e, "((%s) + vec3(%s) / vec3(%s))", coords, off, ts); break;
+            }
+            off = NULL;
+        }
         if (explicit_lod) call = off ? S(e, "textureLodOffset(%s, %s, %s, %s)", smp, coords, lodv, off) : S(e, "textureLod(%s, %s, %s)", smp, coords, lodv);
         else call = off ? S(e, "textureOffset(%s, %s, %s%s%s)", smp, coords, off, bias ? ", " : "", bias ? lod : "") : S(e, "texture(%s, %s%s%s)", smp, coords, bias ? ", " : "", bias ? lod : "");
         emit(e, "%s%s;", tv_decl(is_int, e->in->sint_tex >> unit & 1), call);
@@ -596,7 +613,7 @@ static const char *HX(Mx *e, const char *r, unsigned sw, int absv, int neg) {
 static void hres(Mx *e, uint64_t i, const char *expr, int sat, unsigned merge, int fmz_zero, const char *za, const char *zb, const char *zc) {
     emit(e, "vec2 h = %s;", expr);
     if (fmz_zero && !sat) emit(e, " h = mix(h, %s, bvec2(%s.x == 0.0 || %s.x == 0.0, %s.y == 0.0 || %s.y == 0.0));", zc, za, zb, za, zb);
-    if (sat) emit(e, " h = clamp(h, 0.0, 1.0);");
+    if (sat) emit(e, mx_nan() ? " h = clamp(mix(h, vec2(0.0), isnan(h)), 0.0, 1.0);" : " h = clamp(h, 0.0, 1.0);");
     unsigned rd = MXB(i, 0, 8);
     emit(e, " %s = HM(%s, h, %uu);", D(e, rd), X(e, rd), merge);
 }
@@ -749,14 +766,15 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         default: b = I32(e, i); c = X(e, MXB(i, 0, 8)); break;
         }
         const char *a = FN(e, A8, 0, is32 ? (int)MXB(i, 56, 1) : 0), *bb = FN(e, b, 0, is32 ? 0 : (int)MXB(i, 48, 1)), *cc = FN(e, c, 0, (int)(is32 ? MXB(i, 57, 1) : MXB(i, 49, 1)));
-        const char *expr = fmz && !sat ? S(e, "((%s == 0.0 || %s == 0.0) ? %s : fma(%s, %s, %s))", a, bb, cc, a, bb, cc) : S(e, "fma(%s, %s, %s)", a, bb, cc);
+        const char *expr = fmz && (!sat || mx_nan()) ? S(e, "((%s == 0.0 || %s == 0.0) ? %s : fma(%s, %s, %s))", a, bb, cc, a, bb, cc) : S(e, "fma(%s, %s, %s)", a, bb, cc);
         fres(e, i, expr, sat, (int)(is32 ? MXB(i, 52, 1) : MXB(i, 47, 1)));
         break;
     }
     case MXOP_FMNMX_reg: case MXOP_FMNMX_cbuf: case MXOP_FMNMX_imm: {
         b = op == MXOP_FMNMX_reg ? R20 : op == MXOP_FMNMX_cbuf ? CB(e, i) : F20(e, i);
         const char *fa = FN(e, A8, MXB(i, 46, 1), MXB(i, 48, 1)), *fb = FN(e, b, MXB(i, 49, 1), MXB(i, 45, 1));
-        fres(e, i, S(e, "%s ? min(%s, %s) : max(%s, %s)", PR(e, MXB(i, 39, 3), (int)MXB(i, 42, 1)), fa, fb, fa, fb), 0, MXB(i, 47, 1));
+        if (mx_nan()) fres(e, i, S(e, "isnan(%s) ? %s : isnan(%s) ? %s : %s ? min(%s, %s) : max(%s, %s)", fa, fb, fb, fa, PR(e, MXB(i, 39, 3), (int)MXB(i, 42, 1)), fa, fb, fa, fb), 0, MXB(i, 47, 1));
+        else fres(e, i, S(e, "%s ? min(%s, %s) : max(%s, %s)", PR(e, MXB(i, 39, 3), (int)MXB(i, 42, 1)), fa, fb, fa, fb), 0, MXB(i, 47, 1));
         break;
     }
     case MXOP_FSET_reg: case MXOP_FSET_cbuf: case MXOP_FSET_imm: {
@@ -808,7 +826,7 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         if (MXB(i, 45, 1)) src = S(e, "(-%s)", src);
         emit(e, "float f = %s;", src);
         if (ssz == dsz && rop >= 8) emit(e, " f = %s(f);", rnd[rop & 3]);
-        if (MXB(i, 50, 1)) emit(e, " f = clamp(f, 0.0, 1.0);");
+        if (MXB(i, 50, 1)) emit(e, "%s", sat_f());
         if (dsz == 1) emit(e, " %s = packHalf2x16(vec2(f, 0.0));", DST); else emit(e, " %s = U(f);", DST);
         if (MXB(i, 47, 1)) { e->uses_cc = 1; emit(e, " cz = f == 0.0 || isnan(f); cs = f < 0.0 || isnan(f); ccf = false; cov = false;"); }
         break;
@@ -1101,7 +1119,7 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
             if (eff == 2 || eff == 0) emit(e, " f *= gl_FragCoord.w;");      /* hardware IPA returns attribute / w; the shader multiplies by w */
         }
         if (mode == 1) emit(e, " f *= F(%s);", R20);
-        if (MXB(i, 51, 1)) emit(e, " f = clamp(f, 0.0, 1.0);");
+        if (MXB(i, 51, 1)) emit(e, "%s", sat_f());
         emit(e, " %s = U(f);", DST);
         break;
     }
@@ -1231,6 +1249,10 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
     case MXOP_TLD4: op_tld4(e, i); break;
     case MXOP_TLD4S: op_tld4s(e, i); break;
     case MXOP_TMML: op_tmml(e, i); break;
+    case MXOP_TMML_b: {      /* Splat2PC: bindless LOD query (handle in a register, no bindless here): report LOD 0 */
+        unsigned mask = MXB(i, 31, 4), r = MXB(i, 0, 8);
+        for (unsigned k = 0; k < 4; k++) { if (!(mask >> k & 1)) continue; if (r != 255) { emit(e, " %s = 0u;", D(e, r)); r++; } }
+        break; }
     case MXOP_TXD: op_txd(e, i); break;
     case MXOP_TXQ: op_txq(e, i); break;
 
@@ -1479,6 +1501,11 @@ static const char *const k_prelude =
     "  if (kind == 3u) return uint(int(clamp(f, -32768.0, 32767.0)));\n"
     "  return uint(clamp(f, 0.0, 65535.0)); }\n";
 
+/* Splat2PC (E016, 2026-11-26): SPLAT_FRAG_FINITE (default 1): fragment outputs with NaN become 0 and +-Inf become +-65504
+ * (assumed Maxwell behaviour when writing small float formats; AMD keeps them: NaN/Inf specks in the R11G11B10F scene
+ * smeared by bloom over the whole picture). =0: the old text (and its cached stages). */
+static int frag_finite(void) { static int v = -1; if (v < 0) { const char *e = getenv("SPLAT_FRAG_FINITE"); v = e ? atoi(e) != 0 : 1; } return v; }
+unsigned mx_translate_variant(void) { return (unsigned)frag_finite() | (unsigned)mx_nan() << 1; }
 int mx_translate(const MxIn *in, MxOut *out) {
     Mx *e = calloc(1, sizeof *e);
     char *res = NULL;
@@ -1519,6 +1546,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
                 else n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "0.0%s", k < 3 ? ", " : "");
             }
             n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "); ");
+            if (frag_finite()) n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "frag%u = clamp(mix(frag%u, vec4(0.0), isnan(frag%u)), vec4(-65504.0), vec4(65504.0)); ", rt, rt, rt);
             if (rt == 0) { e->uses_alpha = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "if (!mx_alpha_ok(frag0.a)) discard; "); }
         }
         if (flags & 1) { e->regs[reg] = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "gl_SampleMask[0] = int(r%u); ", reg); }

@@ -105,6 +105,7 @@ static void wd_addr(uint64_t pc, char *out, size_t n) {
     } else wd_export(m, rva, sym, sizeof sym);
     snprintf(out, n, "%s+0x%x%s%s%s", bn, (unsigned)rva, sym[0] ? " [" : "", sym, sym[0] ? "]" : "");
 }
+void nvn_vk_wd_addr(uint64_t pc, char *out, size_t n) { wd_addr(pc, out, n); }
 /* The return addresses of another thread (suspended by the caller). Unwind data that cannot be read ends the walk. */
 static int wd_walk(CONTEXT *ctx, uint64_t *pcs, int max) {
     int n = 0;
@@ -363,6 +364,11 @@ static DWORD WINAPI wd_main(void *arg) {
             continue;
         }
         double s = (double)(tk() - b) / (double)fq.QuadPart;
+        {   /* Splat2PC (E018, 2026-11-26): SPLAT_HANG_S=<seconds>: no frame for that long ends the run (hang.txt, exit 7) */
+            static double hang = -1; if (hang < 0) { const char *h = getenv("SPLAT_HANG_S"); hang = h ? atof(h) : 0; }
+            if (hang > 0 && s >= hang && !IsIconic((HWND)nvn_front_hwnd())) { extern void rt_write_hang(void); extern void report_and_exit(int);
+                printf("nvn_vk_watchdog: SPLAT_HANG_S: no frame for %.0f s: ending the run (hang.txt)%s", s, "\n"); fflush(stdout); rt_write_hang(); report_and_exit(7); }
+        }
         if (stall_on && !sampled && s > 0.150) {
             sampled = 1;
             if (IsIconic((HWND)nvn_front_hwnd())) sampled = 0, seen = 0;      /* minimised: no frames by design */

@@ -174,7 +174,7 @@ static int vk_ok(const char *what, VkResult r) {
 void nvn_vk_missing(const char *what) {
     static const char *seen[64];
     static int nseen;
-    if (g_vk_missing_warn < 0) { const char *e = getenv("SSBU_VK_MISSING"); g_vk_missing_warn = e && !strcmp(e, "warn"); }
+    if (g_vk_missing_warn < 0) { const char *e = getenv("SSBU_VK_MISSING"); g_vk_missing_warn = !(e && !strcmp(e, "stop")); }      /* Splat2PC: skip by default; =stop halts */
     InterlockedIncrement64(&g_vk_missing_calls);
     if (!g_vk_missing_warn) {
         printf("nvn_vk: NOT IMPLEMENTED in the Vulkan back end: %s. The game stops here (plan\\phases\\V1_vulkan.md; SSBU_RENDERER=gl is the working renderer).\n", what);

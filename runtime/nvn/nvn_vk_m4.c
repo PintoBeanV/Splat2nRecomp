@@ -22,6 +22,7 @@ typedef struct VStage {
     uint32_t local[3];
     VSmp smp[64];
     VkShaderModule mod; struct VStage *next, *next_h;
+    uint64_t spvh;                                 /* Splat2PC: hash of its SPIR-V = name of the GLSL dump / spv file */
     VkPipeline lib, lib2; volatile LONG lib_state, lib2_state;      /* session 9 (SSBU_VK_GPL=2): the stage's pipeline library; lib2: a vertex stage with the empty fragment shader state */
 } VStage;
 #define MX_VK_VERSION 6u                        /* part of every hash: change it when mx_translate's Vulkan text or these records change */
@@ -112,7 +113,7 @@ static int ssrc_of(SSrc *o, const Prog *p, int s) {
     return 1;
 }
 static uint64_t ssrc_hb(const SSrc *o) {
-    uint32_t ver = MX_VK_VERSION;
+    uint32_t ver = MX_VK_VERSION + 1000u * mx_translate_variant();
     uint64_t h = fnv(0xcbf29ce484222325ULL ^ (uint64_t)o->stage, o->code, (size_t)o->code_len);
     if (o->stage == 5) { h = fnv(h, o->local, sizeof o->local); h = fnv(h, &o->smem, 4); h = fnv(h, &o->lmem, 4); }
     if (o->cdata) h = fnv(h ^ o->cdata_size, o->cdata, o->cdata_size);
@@ -173,6 +174,7 @@ static int stage_rec_read(int s, uint64_t vh, StageRec *r) {
     return got == sizeof *r && r->magic == STAGEREC_MAGIC && r->stage == s && r->nsmp >= 0 && r->nsmp <= 64;
 }
 static void vstage_from_rec(VStage *v, const StageRec *r, uint64_t vh, VkShaderModule mod) {
+    v->spvh = r->spv;
     v->h = vh; v->hb = r->hb; v->code_len = r->code_len; memcpy(v->key, r->key, 16); v->fo = r->fo;
     v->cbufs = r->cbufs; v->ssbos = r->ssbos; v->ssbo_w = r->ssbo_w; v->images = r->images; v->dep = r->dep; v->tex_units = r->tex_units; v->in_attr = r->in_attr; v->out_attr = r->out_attr;
     v->uses_alpha = r->uses_alpha; v->nsmp = r->nsmp; memcpy(v->smp, r->smp, sizeof v->smp);
@@ -235,7 +237,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
         else {
             uint64_t spv_hash = 0;
             if (in.screen_scale) { InterlockedIncrement64(&g_rs_stages); if (strstr(out.glsl, "mx_fcs)")) InterlockedIncrement64(&g_rs_fcs); if (strstr(out.glsl, "mx_tf(")) InterlockedIncrement64(&g_rs_tf); }
-            v->mod = module_from_glsl(s, out.glsl, what, &spv_hash);
+            v->mod = module_from_glsl(s, out.glsl, what, &spv_hash); v->spvh = spv_hash;
             v->cbufs = out.cbufs; v->ssbos = out.ssbos; v->ssbo_w = out.ssbo_written; v->images = out.images; v->in_attr = out.in_attr; v->out_attr = out.out_attr;
             v->dep = s == 0 ? out.int_dep : 0; v->tex_units = out.tex_units; v->uses_alpha = out.uses_alpha; v->nsmp = out.nsmp;
             for (int i = 0; i < out.nsmp && i < 64; i++) {
@@ -298,7 +300,11 @@ static VStage *stage_ensure(const SSrc *src, uint64_t hb, const uint32_t *key, u
  * default: the picture is wrong for the frames in which something is left out. */
 static int skip_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_NOHOLD"); on = e ? atoi(e) != 0 : gfx_options()->shader_skip; } return on; }
 static int fight_recent(void);
-static int skip_active(void) { return skip_on() && fight_recent(); }
+/* Splat2PC: no "fight" here. SPLAT_ASYNC_SHADERS=1: always leave out a draw whose stage or pipeline is not made yet (a
+ * worker makes it) instead of waiting. Off by default (the owner's call, 2026-11-25: wait once, with the counter in the
+ * window title, rather than play with missing draws; skipping left the tutorial level blue) */
+static int async_shaders(void) { static int a = -1; if (a < 0) { const char *e = getenv("SPLAT_ASYNC_SHADERS"); a = e ? atoi(e) != 0 : 0; } return a; }
+static int skip_active(void) { return async_shaders() || (skip_on() && fight_recent()); }
 static LONG64 g_skip_n, g_skip_frames, g_skip_fr_n, g_skip_stage, g_skip_pipe;
 static int g_skip_flag;                            /* set by vstage_get when it returned NULL because the stage is being made */
 static void skip_queue_stage(const SSrc *src, const uint32_t *key, uint32_t fo);
@@ -626,7 +632,10 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     FbRec fb_all = {0, 0}, fb_st = {0, 0};
     FbInfo fbi = {(VkStructureType)1000192000, NULL, &fb_all, 1, &fb_st};
     ri.pNext = &fbi;
+    static int slog = -1; if (slog < 0) slog = getenv("SPLAT_STAGELOG") != NULL;      /* Splat2PC: a start without a "done" = the stage the driver hangs on */
+    if (slog) { printf("splat_stagelib: start %s spv %016llx%s\n", isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone ? " alone" : ""); fflush(stdout); }
     VkResult r = pw_graphics(g_pcache, &gi, lib);
+    if (slog) { printf("splat_stagelib: done spv %016llx (%.0f ms)\n", (unsigned long long)v->spvh, (double)(tk() - t0) * 1000.0 / (double)({ LARGE_INTEGER f_; QueryPerformanceFrequency(&f_); f_.QuadPart; })); }
     /* (2026-10-21, tester: AMD RX 6750 XT, VK_ERROR_INITIALIZATION_FAILED during the first-run preparation) tried again, then
      * without the pipeline cache; if the driver still refuses, the next start uses whole pipelines (no stage libraries):
      * the marker file ../cache/vk/no_stage_libraries.txt (vk_gpl_mode), deleted by hand to try the libraries again */
@@ -696,7 +705,17 @@ static void gpl_optimise(Pipe *p) {                /* a worker */
 }
 /* Makes the pipeline of p->k (any thread, no lock: the device calls are thread-safe, the pipeline cache is synchronised by
  * the driver), then marks it made. Returns the milliseconds it took. */
+static double pipe_build_inner(Pipe *p);
+/* Splat2PC: pipe_build timed; a build over 2 s (AMD's compiler took 323 s on one, E015) is reported with its stages'
+ * SPIR-V hashes (= names of the SPLAT_GLSL_DUMP files) */
 static double pipe_build(Pipe *p) {
+    VStage *vs = p->vs, *fs = p->fs;
+    uint64_t hv = vs ? vs->spvh : 0, hf = fs ? fs->spvh : 0;
+    double ms = pipe_build_inner(p);
+    if (ms > 2000.0) { printf("splat_slowpipe: %.0f ms, vertex %016llx fragment %016llx (thread %lu)\n", ms, (unsigned long long)hv, (unsigned long long)hf, GetCurrentThreadId()); fflush(stdout); }
+    return ms;
+}
+static double pipe_build_inner(Pipe *p) {
     const PKey *k = &p->k;
     VStage *vs = p->vs, *fs = p->fs;
     LONG64 t0 = tk();
@@ -1188,7 +1207,7 @@ static void spawn_stage_fo(const SSrc *src, const uint32_t *key) {      /* as sp
 static LONG64 g_bar_n, g_bar_tk, g_bar_max, g_bar_timeout;
 static void m4_barrier(LONG64 frame, LONG64 draws) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("SSBU_VK_BARRIER"); on = e ? atoi(e) != 0 : D.has_gpl; }
+    if (on < 0) { const char *e = getenv("SSBU_VK_BARRIER"); on = e ? atoi(e) != 0 : 0; }      /* Splat2PC: off by default (it held loading frames to ~5 fps) */
     if (!on || draws > 60 || !g_pw_nthread) return;
     int save = 0;
     EnterCriticalSection(&g_sh_lock);
@@ -1610,6 +1629,10 @@ void nvn_vk_program_set(void *prog) {
     /* session 6: outside a fight (no compute dispatch in the last frame) the caller is also held while the container scan
      * still has work: loading ends when everything the container holds is ready */
     int fr = fight_recent();
+    {   static int hold = -1;      /* Splat2PC: the hold is off by default (SSBU_VK_SETHOLD=1 on): it kept Splatoon 2's scene load at ~1.4 s per program */
+        if (hold < 0) hold = getenv("SSBU_VK_SETHOLD") && atoi(getenv("SSBU_VK_SETHOLD"));
+        if (!hold) fr = 1;
+    }
     /* session 7: in a fight the caller (the game's main thread) is not held at all: a draw that needs the program waits for it
      * on the render thread, a program not drawn in this frame costs nothing */
     if (!fr && (g_jq_queued - g_jq_done > g_pw_nthread || g_bq_queued > g_bq_done)) {
@@ -1622,8 +1645,16 @@ void nvn_vk_program_set(void *prog) {
     LeaveCriticalSection(&g_sh_lock);
 }
 static int piperec_cmp(const void *a, const void *b) { return memcmp(a, b, sizeof(PipeRec)); }
+static DWORD WINAPI pcache_periodic(void *arg) {      /* Splat2PC: the pipeline cache written every 90 s (SPLAT_PCSAVE_S=<s>, 0 = off), so a
+                                                      * killed or crashed run keeps what the driver compiled */
+    (void)arg;
+    int s = getenv("SPLAT_PCSAVE_S") ? atoi(getenv("SPLAT_PCSAVE_S")) : 90;
+    if (s <= 0) return 0;
+    for (;;) { Sleep((DWORD)s * 1000u); pcache_save_at(2, 0); }
+}
 static void prewarm_start(void) {
     InitializeCriticalSection(&g_sh_lock); InitializeCriticalSection(&g_gpl_lock);
+    { HANDLE h = CreateThread(NULL, 0, pcache_periodic, NULL, 0, NULL); if (h) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(h); } }
     InitializeConditionVariable(&g_sh_cv); InitializeConditionVariable(&g_jq_cv);
     CreateDirectoryA(vkc_dir(), NULL); CreateDirectoryA(vkc_file("spv"), NULL); CreateDirectoryA(vkc_file("stage"), NULL);
     if (getenv("SSBU_VK_CACHE")) printf("nvn_vk: cache folder %s (SSBU_VK_CACHE)\n", vkc_dir());
@@ -1783,11 +1814,24 @@ static void scan_list(uint64_t handle, int depth, Scan *s) {
         off += m->size;
     }
 }
+/* Splat2PC: shader jobs done / queued so far (stages + pipelines, the startup list included), for the window title (display.c) */
+void nvn_vk_shader_progress(long long *done, long long *queued) {
+    int pw_over = !g_pw_gate || WaitForSingleObject(g_pw_gate, 0) == WAIT_OBJECT_0;
+    *done = (long long)(g_jq_done + g_pw_pipes);
+    *queued = (long long)(g_jq_queued + (pw_over ? g_pw_pipes : g_pw_n));
+}
 static void prewarm_wait(void) {                   /* render thread, before its first batch */
     if (g_pw_waited) return;
     g_pw_waited = 1;
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     LONG64 t0 = tk();
+    if (async_shaders() && WaitForSingleObject(g_pw_gate, 2000) == WAIT_TIMEOUT) {
+        /* Splat2PC: AMD takes ~20 s per whole pipeline on a cold cache; do not hold the first frame for all of them. The
+         * workers go on (their records stay allocated); a draw whose pipeline is not made yet is left out (skip_active) */
+        printf("nvn_vk: pipelines made ahead: not finished after 2 s (%lld of %d): the game starts, the rest are made in the background\n", (long long)g_pw_pipes, g_pw_n);
+        fflush(stdout);
+        return;
+    }
     WaitForSingleObject(g_pw_gate, INFINITE);
     printf("nvn_vk: pipelines made ahead: %lld of %d listed (%lld stages from their records, %lld entries without their stage files) in %.0f ms on %d threads; the first batch waited %.0f ms for them\n",
            (long long)g_pw_pipes, g_pw_n, (long long)g_pw_stages, (long long)g_pw_failed, (double)(g_pw_t1 - g_pw_t0) * 1000.0 / (double)fq.QuadPart, g_pw_nthread, (double)(tk() - t0) * 1000.0 / (double)fq.QuadPart);

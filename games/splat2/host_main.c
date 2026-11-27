@@ -29,6 +29,7 @@ int main(int argc, char **argv) {
     const char *dll = "build\\splat2\\bin\\splat2_game.dll";
     RtConfig cfg = {0};
     cfg.elf = "dump\\elf\\main.elf";
+    cfg.sdk_elf = "dump\\elf\\sdk.elf";          /* nn::util sin/cos tables and float constants (data imports) */
     cfg.log_dir = "logs\\run";
     cfg.main_stack_size = 0x100000;              /* main.npdm: main thread stack */
     cfg.romfs = "dump\\romfs";
@@ -65,5 +66,6 @@ int main(int argc, char **argv) {
     hle_fontll_register();
     hle_hid_register();
     display_init();
+    { void splat2_diag_models_init(void); splat2_diag_models_init(); }   /* SPLAT_MODELDUMP=1 (test only, diag_models.c) */
     return boot_run(phase);
 }

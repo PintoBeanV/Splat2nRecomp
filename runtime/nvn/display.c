@@ -363,8 +363,40 @@ static DWORD WINAPI close_watchdog(LPVOID arg) {
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
+/* Splat2PC: "compiling shaders 3/253" in the window title (and beside the loading animation before the first frame) while
+ * shader jobs are pending; a window timer (SHADER_TIMER), so it moves while the game waits for a shader */
+#define SHADER_TIMER 0x5A17
+static char g_title[96];                                 /* (defined below; a tentative definition)*/
+void nvn_vk_shader_progress(long long *done, long long *queued);      /* nvn_vk_m4.c */
+static char g_shader_note[64], g_base_title[200];
+static SRWLOCK g_title_lock = SRWLOCK_INIT;
+static void title_apply(const char *base) {      /* any thread: base (g_title + frame/fps) + the shader note */
+    char t[300];
+    AcquireSRWLockExclusive(&g_title_lock);
+    if (base != g_base_title) snprintf(g_base_title, sizeof g_base_title, "%s", base);
+    if (g_shader_note[0]) snprintf(t, sizeof t, "%s - %s", g_base_title, g_shader_note); else snprintf(t, sizeof t, "%s", g_base_title);
+    ReleaseSRWLockExclusive(&g_title_lock);
+    if (g_hwnd) SetWindowTextA(g_hwnd, t);
+}
+static void shader_timer(void) {
+    static long long base_done, base_q;
+    long long d = 0, q = 0;
+    char note[64] = "";
+    nvn_vk_shader_progress(&d, &q);
+    if (d >= q) { base_done = d; base_q = q; }        /* nothing pending: the next count starts from here */
+    else snprintf(note, sizeof note, "Compiling shaders %lld/%lld", d - base_done, q - base_q);
+    if (strcmp(note, g_shader_note)) {
+        AcquireSRWLockExclusive(&g_title_lock);
+        snprintf(g_shader_note, sizeof g_shader_note, "%s", note);
+        if (!g_base_title[0]) snprintf(g_base_title, sizeof g_base_title, "%s", g_title);
+        ReleaseSRWLockExclusive(&g_title_lock);
+        title_apply(g_base_title);
+        la_note(note[0] ? note : NULL);
+    }
+}
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (la_wndproc(h, m, w)) return 0;
+    if (m == WM_TIMER && w == SHADER_TIMER) { shader_timer(); return 0; }
     if (m == WM_CLOSE) {                             /* the exit request: nn::oe decides (nnmisc.c oe_exit_request) whether the game ends now or after its exit-request handling section */
         { static LONG once; if (!InterlockedExchange(&once, 1)) CloseHandle(CreateThread(NULL, 0, close_watchdog, NULL, 0, NULL)); }
         printf("\nwindow closed by the user after %lld frames\n", (long long)g_frames);
@@ -440,8 +472,10 @@ static DWORD WINAPI window_thread(LPVOID arg) {
     char exe[MAX_PATH] = "";
     GetModuleFileNameA(NULL, exe, sizeof exe);
     const char *base = strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe, *show = getenv("SSBU_SHOW");
-    int visible = show ? atoi(show) != 0 : (!_stricmp(base, "ssbu_native.exe") || !_stricmp(base, "ssbu_user.exe") || !_stricmp(base, "ssbu_native_rb.exe"));      /* (_rb: the rollback pair a player starts) */
-    snprintf(g_title, sizeof g_title, "%s", getenv("SSBU_TITLE") ? getenv("SSBU_TITLE") : "SSBU native (study build)");
+    /* Splat2PC: on screen by default; SPLAT_HIDE=1 (tools/11 test runs) keeps it off-screen and out of the taskbar */
+    (void)base;
+    int visible = show ? atoi(show) != 0 : !(getenv("SPLAT_HIDE") && atoi(getenv("SPLAT_HIDE")));
+    snprintf(g_title, sizeof g_title, "%s", getenv("SSBU_TITLE") ? getenv("SSBU_TITLE") : "Splat2PC");
     if (visible) {
         g_hwnd = CreateWindowExA(go->window_mode == 2 ? WS_EX_TOPMOST : 0, wc.lpszClassName, g_title, style | WS_VISIBLE, px, py, r.right - r.left,
                                  r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
@@ -452,6 +486,7 @@ static DWORD WINAPI window_thread(LPVOID arg) {
                                  r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
         ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
     }
+    SetTimer(g_hwnd, SHADER_TIMER, 500, NULL);
     g_hwnd_menu = g_hwnd; g_topmost = go->window_mode == 2;      /* U1 (settings menu) */
     la_start(g_hwnd, visible);                                   /* U3: the loading animation (loading_anim.c) */
     InterlockedExchange(&g_ready, 1);
@@ -726,7 +761,7 @@ static void frame_queued(void) {
             snprintf(title, sizeof title, "%s - frame %lld - %lld fps - %.2f ms per frame", g_title, (long long)n, (long long)second_frames, ms);
         } else
         snprintf(title, sizeof title, "%s - frame %lld - %lld fps", g_title, (long long)n, (long long)second_frames);
-        SetWindowTextA(g_hwnd, title);
+        title_apply(title);
         second_frames = 0;
         second_start = now;
     }
@@ -1132,7 +1167,7 @@ void display_pace(void) {
         if (gfx_options()->overlay && second_frames) snprintf(title, sizeof title, "%s - frame %lld - %lld fps - %.2f ms per frame", g_title, (long long)n, (long long)second_frames, (double)(now.QuadPart - second_start.QuadPart) * 1000.0 / (double)g_freq.QuadPart / (double)second_frames);
         else
         snprintf(title, sizeof title, "%s - frame %lld - %lld fps", g_title, (long long)n, (long long)second_frames);
-        SetWindowTextA(g_hwnd, title);
+        title_apply(title);
         second_frames = 0;
         second_start = now;
     }

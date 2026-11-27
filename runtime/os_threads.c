@@ -29,6 +29,7 @@ typedef struct Obj {
     uint64_t fn, arg, stack, stack_size;
     char name[32];
     int priority, finished;
+    int core;                            /* E018: ideal core (CreateThread idealCore / SetThreadCoreMask); 0 = the default */
     Ctx *ctx;
 } Obj;
 
@@ -169,7 +170,23 @@ static void th_sleep(Ctx *c) {
     WaitForSingleObject(timer, INFINITE);
 }
 static void th_yield(Ctx *c) { (void)c; SwitchToThread(); }
-static void th_core(Ctx *c) { RET(GetCurrentProcessorNumber() % 3); }
+/* E018 (2026-11-26): GetCurrentCoreNumber is the calling thread's ideal core, as on the console where a thread pinned with
+ * SetThreadCoreMask stays on its core. Engines index per-core data with it and expect two threads pinned to different
+ * cores to get different numbers (agl's layer renderer on WorkerMgr workers: host CPU % 3 made two workers share one slot,
+ * corrupting its lists: hang / crash after scene loads). SPLAT_CORE_HOST=1: the old answer (host CPU % 3). */
+static void th_core(Ctx *c) {
+    static int host = -1; if (host < 0) host = getenv("SPLAT_CORE_HOST") && atoi(getenv("SPLAT_CORE_HOST"));
+    RET(host ? GetCurrentProcessorNumber() % 3 : (unsigned)obj(cur_thread())->core);
+}
+static void set_core(uint64_t t, int ideal, uint64_t mask, const char *how) {   /* ideal: -1 keep, -2 default (0), -3 no update */
+    Obj *o = obj(t); int old = o->core;
+    if (ideal >= 0 && ideal < 3) o->core = ideal;
+    else if (ideal == -2) o->core = 0;
+    if (mask && mask < 8 && !(mask >> o->core & 1)) { for (int k = 0; k < 3; k++) if (mask >> k & 1) { o->core = k; break; } }
+    rt_log("os", "%s(%llx %s) ideal %d mask %#llx -> core %d (was %d)", how, (unsigned long long)t, o->name, ideal, (unsigned long long)mask, o->core, old);
+}
+static void th_set_core_mask(Ctx *c) { set_core(A0, (int)c->x[1], c->x[2], "SetThreadCoreMask"); }
+static void th_create_core(Ctx *c) { int ideal = (int)c->x[6]; uint64_t t = A0; th_create(c); set_core(t, ideal, 0, "CreateThread"); }
 static void th_cores(Ctx *c) { RET(7); }
 static void th_nop(Ctx *c) { (void)c; }
 static void th_stack_info(Ctx *c) {                     /* (uintptr_t *stack, size_t *size) */
@@ -312,9 +329,51 @@ void os_dump_threads(FILE *f) {
         fputc('\n', f);
     }
 }
+/* E018 (2026-11-26): registers of every guest thread that is in guest code (not waiting in an import), plus a short
+ * probe of what its x0-x3 / x19-x23 point at: the first word (a vtable for objects) and a walk of next pointers at +8 / +16
+ * that says whether the chain comes back on itself (a corrupted intrusive list). Reads are checked with VirtualQuery. */
+static int readable(uint64_t a, size_t n) {
+    MEMORY_BASIC_INFORMATION mi;
+    if (a < 0x10000 || !VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) || mi.State != MEM_COMMIT) return 0;
+    if (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
+    return a + n <= (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize;
+}
+static void walk(FILE *f, uint64_t p, int off) {
+    uint64_t seen[64]; int n = 0;
+    fprintf(f, "  +%d:", off);
+    for (int k = 0; k < 64; k++) {
+        if (!readable(p + off, 8)) { fprintf(f, " %llx(unreadable)", (unsigned long long)p); return; }
+        for (int j = 0; j < n; j++) if (seen[j] == p) { fprintf(f, " %llx -> CYCLE back to step %d", (unsigned long long)p, j); return; }
+        seen[n++] = p;
+        if (k < 6) fprintf(f, " %llx", (unsigned long long)p);
+        uint64_t q; memcpy(&q, (void *)(uintptr_t)(p + off), 8); p = q;
+        if (!p) { fprintf(f, " -> null after %d", k + 1); return; }
+    }
+    fprintf(f, " ... 64+ steps");
+}
+void os_dump_regs(FILE *f) {
+    static const int probe[] = {0, 1, 2, 3, 19, 20, 21, 22, 23};
+    fprintf(f, "guest threads in guest code: registers (racy snapshot; lifted code may keep some in host registers)\n");
+    for (LONG i = -1; i < g_nthreads && i < 256; i++) {           /* -1: the guest main thread (not made by StartThread) */
+        Obj *o = i >= 0 ? g_threads[i] : NULL; Ctx *c = o ? o->ctx : g_main_ctx;
+        if (!c || (o && o->finished) || c->in_import) continue;
+        fprintf(f, "  %s  f_%llx\n", o ? o->name : "MainThread", (unsigned long long)c->fn);
+        for (int r = 0; r < 31; r++) {
+            fprintf(f, "%s x%-2d=%016llx", r % 4 ? "" : "    ", r, (unsigned long long)c->x[r]);
+            if (r % 4 == 3 || r == 30) fputc('\n', f);
+        }
+        for (int k = 0; k < 9; k++) {
+            uint64_t a = c->x[probe[k]], w0;
+            if (!readable(a, 8)) continue;
+            memcpy(&w0, (void *)(uintptr_t)a, 8);
+            fprintf(f, "    x%d -> [0]=%llx", probe[k], (unsigned long long)w0);
+            walk(f, a, 8); walk(f, a, 16); fputc('\n', f);
+        }
+    }
+}
 
 static const ImportDef defs[] = {
-    {"_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi", th_create}, {"_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mii", th_create},
+    {"_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi", th_create}, {"_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mii", th_create_core},
     {"_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE", th_start}, {"_ZN2nn2os10WaitThreadEPNS0_10ThreadTypeE", th_wait},
     {"_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE", th_destroy}, {"_ZN2nn2os16GetCurrentThreadEv", th_current},
     {"_ZN2nn2os13SetThreadNameEPNS0_10ThreadTypeEPKc", th_set_name}, {"_ZN2nn2os20SetThreadNamePointerEPNS0_10ThreadTypeEPKc", th_set_name},
@@ -322,7 +381,7 @@ static const ImportDef defs[] = {
     {"_ZN2nn2os17GetThreadPriorityEPKNS0_10ThreadTypeE", th_get_prio}, {"_ZN2nn2os20ChangeThreadPriorityEPNS0_10ThreadTypeEi", th_change_prio},
     {"_ZN2nn2os11GetThreadIdEPKNS0_10ThreadTypeE", th_id}, {"_ZN2nn2os11SleepThreadENS_8TimeSpanE", th_sleep},
     {"_ZN2nn2os11YieldThreadEv", th_yield}, {"_ZN2nn2os20GetCurrentCoreNumberEv", th_core},
-    {"_ZN2nn2os26GetThreadAvailableCoreMaskEv", th_cores}, {"_ZN2nn2os17SetThreadCoreMaskEPNS0_10ThreadTypeEim", th_nop},
+    {"_ZN2nn2os26GetThreadAvailableCoreMaskEv", th_cores}, {"_ZN2nn2os17SetThreadCoreMaskEPNS0_10ThreadTypeEim", th_set_core_mask},
     {"_ZN2nn2os19GetCurrentStackInfoEPmS1_", th_stack_info},
     {"_ZN2nn2os15AllocateTlsSlotEPNS0_7TlsSlotEPFvmE", tls_alloc}, {"_ZN2nn2os18SdkAllocateTlsSlotEPNS0_7TlsSlotEPFvmE", tls_alloc},
     {"_ZN2nn2os11FreeTlsSlotENS0_7TlsSlotE", th_nop}, {"_ZN2nn2os11GetTlsValueENS0_7TlsSlotE", tls_get}, {"_ZN2nn2os11SetTlsValueENS0_7TlsSlotEm", tls_set},

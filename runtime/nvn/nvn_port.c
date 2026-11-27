@@ -132,7 +132,7 @@ void hitch_init(void) {}
 void hitch_pacing(int on) { (void)on; }
 void hitch_wait_render(int on) { (void)on; }
 void hitch_report(FILE *out) { (void)out; }
-int oe_exit_request(void) { return 1; }                  /* the window's close button ends the game */
+int oe_exit_request(void) { return 0; }                  /* 0: the close button ends the game now, through report_and_exit (logs + caches written) */
 void os_event_init(uint64_t key, int autoclear);          /* os_threads.c */
 void os_event_signal(uint64_t key);
 void os_init_event(uint64_t key, int autoclear) { os_event_init(key, autoclear); }

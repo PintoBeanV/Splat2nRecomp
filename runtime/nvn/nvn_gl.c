@@ -489,6 +489,7 @@ static void *hnew(uint64_t g, uint32_t kind, size_t size) {
  * nvn_front.h (seam step S1) */
 
 static SRWLOCK g_pool_lock = SRWLOCK_INIT;
+static volatile LONG64 g_tex_made;          /* Splat2PC (E016): textures initialized so far (a pool entry's failed search is redone after a new one) */
 static Tex *volatile g_all_tex;            /* every texture, newest first (never unlinked: host records of textures are not freed) */
 /* PR #30 (v1Ta44): flush notifications query only live texture ranges. History remains intact for renderer references and
  * prewarming. Sorted starts plus prefix maxima include overlapping/aliased textures without scanning every historical record. */
@@ -4276,6 +4277,9 @@ static void texb_get_depth(Ctx *c) { RET(TB->depth); }
 static void texb_get_levels(Ctx *c) { RET(TB->levels); }
 static void texb_get_samples(Ctx *c) { RET(TB->samples); }
 
+static volatile LONG64 g_zombies_freed;
+static Tex **g_zomb; static int g_zomb_n, g_zomb_cap;      /* Splat2PC: finalized textures still alive (tex_finalize adds, tex_initialize ends them) */
+static SRWLOCK g_zomb_lock = SRWLOCK_INIT;
 static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
     Tex *t = hnew(A0, K_TEX, sizeof *t);
     uint64_t mem = 0, size = 0;
@@ -4288,19 +4292,44 @@ static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
                                t->b.width, t->b.height, t->b.format, (unsigned long long)t->b.packaged, (unsigned long long)t->data_size);
     }
     t->guest = A0;
+    if (t->mem) {      /* Splat2PC: a texture made over memory that finalized ("zombie") textures still occupy replaces them */
+        uint8_t *lo = t->mem, *hi = t->mem + (t->storage ? t->storage : 1);
+        int killed = 0;
+        AcquireSRWLockExclusive(&g_zomb_lock);
+        for (int k = 0; k < g_zomb_n; k++) {
+            Tex *q = g_zomb[k];
+            if (q->dead) { g_zomb[k--] = g_zomb[--g_zomb_n]; continue; }
+            if (q->mem && q->mem < hi && q->mem + (q->storage ? q->storage : 1) > lo) {
+                if (q->mem != t->mem || q->b.format != t->b.format) { static LONG nk; if (InterlockedIncrement(&nk) <= 30) printf("splat_kill: new %dx%dx%d format 0x%x target %d mem %p+%zx kills finalized %dx%dx%d format 0x%x target %d mem %p+%zx\n", t->b.width, t->b.height, t->b.depth, t->b.format, t->b.target, (void *)t->mem, t->storage, q->b.width, q->b.height, q->b.depth, q->b.format, q->b.target, (void *)q->mem, q->storage); }
+                tex_range_remove(q); InterlockedExchange(&q->dead, 1); defer_free(K_TEX, q); killed++; g_zomb[k--] = g_zomb[--g_zomb_n]; }
+        }
+        ReleaseSRWLockExclusive(&g_zomb_lock);
+        if (killed) InterlockedAdd64(&g_zombies_freed, killed);
+    }
+    if (getenv("SPLAT_TEXLOG") && t->b.width >= 960) {      /* Splat2PC: big textures made (render targets), with the frame */
+        static LONG n; if (InterlockedIncrement(&n) <= 200) printf("splat_tex: frame %lld init %llx %dx%d format 0x%x flags 0x%x mem %p (from %llx)\n", nvn_front_frame_next(), (unsigned long long)A0, t->b.width, t->b.height, t->b.format, t->b.flags, (void *)t->mem, (unsigned long long)c->x[30]);
+    }
     tex_range_add(t);
     do { t->all_next = g_all_tex; } while (InterlockedCompareExchangePointer((void *volatile *)&g_all_tex, t, t->all_next) != t->all_next);
+    InterlockedIncrement64(&g_tex_made);
     RET(1);
 }
 static void tex_finalize(Ctx *c) {
     gl_barrier();
     Tex *t = hobj(A0, K_TEX);
     if (!t) return;
-    if (!t->dead) tex_range_remove(t);
-    InterlockedExchange(&t->dead, 1);
+    if (getenv("SPLAT_TEXLOG") && t->b.width >= 960) { static LONG n; if (InterlockedIncrement(&n) <= 200) printf("splat_tex: frame %lld finalize %llx %dx%d (from %llx)\n", nvn_front_frame_next(), (unsigned long long)A0, t->b.width, t->b.height, (unsigned long long)c->x[30]); }
+    /* Splat2PC: a descriptor in a texture pool reads memory, not the object, so the game may finalize a texture (or a copy
+     * of its NVNtexture struct, which agl makes) and keep sampling it. Finalize only marks it a zombie: it is destroyed when
+     * a new texture is made over its memory (tex_initialize) */
     wr32(A0 + 8, 0);
-    nvn_label_drop(A0);
-    defer_free(K_TEX, t);
+    if (A0 == t->guest) nvn_label_drop(A0);
+    if (!InterlockedExchange(&t->zombie, 1) && !t->dead) {
+        AcquireSRWLockExclusive(&g_zomb_lock);
+        if (g_zomb_n == g_zomb_cap) { g_zomb_cap = g_zomb_cap ? g_zomb_cap * 2 : 256; g_zomb = realloc(g_zomb, sizeof *g_zomb * (size_t)g_zomb_cap); }
+        g_zomb[g_zomb_n++] = t;
+        ReleaseSRWLockExclusive(&g_zomb_lock);
+    }
 }
 #define TEXGET(name, expr) static void name(Ctx *c) { Tex *t = hobj(A0, K_TEX); RET(t ? (expr) : 0); }
 TEXGET(tex_get_flags, t->b.flags)
@@ -4369,9 +4398,11 @@ static void tpool_register(Ctx *c) {                   /* (pool, id, texture, vi
     gl_barrier();
     TexPool *tp = hobj(A0, K_TPOOL);
     TexPoolEnt e;
-    if (!tp || (uint32_t)A1 >= (uint32_t)tp->count) return;
+    static int nbad;      /* Splat2PC: registrations that are dropped or name no known texture */
+    if (!tp || (uint32_t)A1 >= (uint32_t)tp->count) { logf_limited(&nbad, 20, "nvn_gl: RegisterTexture id %u dropped (%s, pool count %d)\n", (unsigned)A1, tp ? "id past the pool" : "unknown pool", tp ? tp->count : 0); return; }
     memset(&e, 0, sizeof e);
     e.tex = hobj(A2, K_TEX);
+    if (!e.tex) logf_limited(&nbad, 20, "nvn_gl: RegisterTexture id %u: texture object %llx unknown (not initialized through nvnTextureInitialize?)\n", (unsigned)A1, (unsigned long long)A2);
     if (A3) memcpy(&e.view, P(A3), sizeof e.view);
     AcquireSRWLockExclusive(&g_pool_lock);
     tp->e[(uint32_t)A1] = e;
@@ -4531,11 +4562,33 @@ static void cmd_prim_restart(Ctx *c) { rec(c, OP_PRIMRESTART, 0); }
 static void cmd_patch_size(Ctx *c) { rec(c, OP_PATCHSIZE, 0); }
 static void cmd_clear_color(Ctx *c) { uint64_t src = A2; Cmd *m = rec(c, OP_CLEARCOLOR, 16); if (src) memcpy(BLOB(m), P(src), 16); else memset(BLOB(m), 0, 16); }   /* (cmdbuf, index, rgba, mask) */
 static void cmd_clear_ds(Ctx *c) { float d = F0; Cmd *m = rec(c, OP_CLEARDS, 0); m->a[3] = 0; memcpy(&m->a[3], &d, 4); }   /* (cmdbuf, depth [v0], depthMask, stencilValue, stencilMask) */
-static void cmd_draw_arrays(Ctx *c) { Cmd *m = rec(c, OP_DRAW_ARRAYS, 0); m->a[3] = 0; m->a[4] = 1; }              /* (cmdbuf, mode, first, count) */
-static void cmd_draw_arrays_inst(Ctx *c) { rec(c, OP_DRAW_ARRAYS, 0); }                                            /* (cmdbuf, mode, first, count, baseInstance, instanceCount) */
-static void cmd_draw_elements(Ctx *c) { Cmd *m = rec(c, OP_DRAW_ELEMENTS, 0); m->a[4] = 0; m->a[5] = 0; m->a[6] = 1; }   /* (cmdbuf, mode, type, count, indexBuffer) */
-static void cmd_draw_elements_bv(Ctx *c) { Cmd *m = rec(c, OP_DRAW_ELEMENTS, 0); m->a[5] = 0; m->a[6] = 1; }             /* (.., baseVertex) */
-static void cmd_draw_elements_inst(Ctx *c) {            /* (cmdbuf, mode, type, count, indexBuffer, baseVertex, baseInstance, instanceCount) */
+/* Splat2PC TEST ONLY (2026-11-26, E020 Inkling body never drawn): SPLAT_DRAWSTACK=1: the guest call stack of every draw the
+ * game records, each distinct stack printed once (at most 400): every code path that leads to a draw. */
+void nvn_vk_wd_addr(uint64_t pc, char *out, size_t n);
+static void draw_stack(Ctx *c) {
+    static int on = -1; static uint64_t seen[400]; static LONG nseen; static SRWLOCK lk = SRWLOCK_INIT;
+    if (on < 0) on = getenv("SPLAT_DRAWSTACK") && atoi(getenv("SPLAT_DRAWSTACK"));
+    if (!on || nseen >= 400) return;
+    void *fr[40]; USHORT n = RtlCaptureStackBackTrace(2, 40, fr, NULL);
+    uint64_t h = 1469598103934665603ULL ^ c->x[30];
+    for (int i = 0; i < n; i++) h = (h ^ (uint64_t)(uintptr_t)fr[i]) * 1099511628211ULL;
+    AcquireSRWLockExclusive(&lk);
+    for (LONG i = 0; i < nseen; i++) if (seen[i] == h) { ReleaseSRWLockExclusive(&lk); return; }
+    seen[nseen++] = h;
+    char line[4096]; int k = snprintf(line, sizeof line, "splat_drawstack %ld: frame %lld count %llu lr %llx:", (long)nseen, (long long)nvn_front_frame_next(), (unsigned long long)c->x[3], (unsigned long long)c->x[30]);
+    for (int i = 0; i < n && k < (int)sizeof line - 80; i++) {
+        char s[160]; nvn_vk_wd_addr((uint64_t)(uintptr_t)fr[i], s, sizeof s);
+        const char *g = strstr(s, "guest f_"); if (!g) continue;
+        const char *f = g + 8, *e = strchr(f, ' '); k += snprintf(line + k, sizeof line - k, " %.*s", (int)(e ? e - f : (long long)strlen(f)), f);
+    }
+    ReleaseSRWLockExclusive(&lk);
+    printf("%s\n", line); fflush(stdout);
+}
+static void cmd_draw_arrays(Ctx *c) { draw_stack(c); Cmd *m = rec(c, OP_DRAW_ARRAYS, 0); m->a[3] = 0; m->a[4] = 1; }              /* (cmdbuf, mode, first, count) */
+static void cmd_draw_arrays_inst(Ctx *c) { draw_stack(c); rec(c, OP_DRAW_ARRAYS, 0); }                                            /* (cmdbuf, mode, first, count, baseInstance, instanceCount) */
+static void cmd_draw_elements(Ctx *c) { draw_stack(c); Cmd *m = rec(c, OP_DRAW_ELEMENTS, 0); m->a[4] = 0; m->a[5] = 0; m->a[6] = 1; }   /* (cmdbuf, mode, type, count, indexBuffer) */
+static void cmd_draw_elements_bv(Ctx *c) { draw_stack(c); Cmd *m = rec(c, OP_DRAW_ELEMENTS, 0); m->a[5] = 0; m->a[6] = 1; }             /* (.., baseVertex) */
+static void cmd_draw_elements_inst(Ctx *c) { draw_stack(c);            /* (cmdbuf, mode, type, count, indexBuffer, baseVertex, baseInstance, instanceCount) */
     static int nlog;
     logf_limited(&nlog, 6, "nvn_gl: DrawElementsInstanced mode %d type %d count %d index %llx x5=%d x6=%d x7=%d\n", (int)A1, (int)A2, (int)A3, (unsigned long long)A4, (int)A5, (int)A6, (int)A7);
     rec(c, OP_DRAW_ELEMENTS, 0);
@@ -4959,7 +5012,9 @@ static void dev_debugger_attached(Ctx *c) { RET(0); }   /* no external NVN debug
  * the table nvnDeviceGetProcAddress reads, [0x41d6a0] -> table [0xc28398]): nothing is stored, nothing can ever be reported.
  * Bound to n_nop in the table below. */
 static void job_housekeeping(void *arg) { (void)arg; gl_housekeeping(); }
-static void dev_apply_deferred(Ctx *c) { gl_run(g_rb->housekeeping, NULL); }      /* (device, age): objects finalized so far are released now */
+static volatile LONG64 g_apply_deferred_n;      /* Splat2PC: nvnDeviceApplyDeferredFinalizes calls (the back end's idle drop waits for these when the game makes them) */
+long long nvn_front_apply_deferred_count(void) { return g_apply_deferred_n; }
+static void dev_apply_deferred(Ctx *c) { InterlockedIncrement64(&g_apply_deferred_n); gl_run(g_rb->housekeeping, NULL); }      /* (device, age): objects finalized so far are released now */
 static void any_get_device(Ctx *c) { RET(g_nvn_device); }                       /* nvn<Builder>GetDevice: there is one device */
 static void any_set_device(Ctx *c) { if (A1) g_nvn_device = A1; }               /* nvn<Builder>SetDevice(builder, device) */
 
@@ -5555,17 +5610,115 @@ int nvn_front_tex_read(Tex *t, int decode, nvn_front_put_fn *put) {
     tex_release_packaged(t);
     return 1;
 }
+/* Splat2PC: Vulkan keeps a finalized ("dead") texture usable until its image is dropped. The drop is a housekeeping job,
+ * so it happens in command order: commands the game recorded before it freed the texture still find it (render thread
+ * behind the game). SPLAT_KEEP_DEAD=0: the old rule (dead = gone at once). */
+int nvn_front_tex_alive(const Tex *t) {
+    static int keep = -1;
+    if (keep < 0) keep = !(getenv("SPLAT_KEEP_DEAD") && !atoi(getenv("SPLAT_KEEP_DEAD")));
+    return t && (!t->dead || (keep && g_rb == &rb_vk && !t->vk_dropped));
+}
+/* Splat2PC (E016): the game binds render targets through NVNtexture objects it finalized long ago (agl re-creates its targets
+ * over the same memory and keeps the old objects). Like the pool entries in nvn_front_handle: take the live texture over the
+ * same memory, same format (same size first, then any size: dynamic resolution). Cached in t->alias. */
+/* Splat2PC (E016, 2026-11-26): the game keeps using a texture object it finalized while another texture of the same size
+ * but ANOTHER format lives at the same memory (1920x1080 RGBA8 0x25 over RGB10A2 0x3d: written as a target, sampled on
+ * fragment unit 17 of every lit draw). No same-format texture exists, so the old fallbacks left target and sampler out.
+ * Revive it: clear vk_dropped so the back end makes its image again (or shares one). SPLAT_REVIVE=0: off. */
+static volatile LONG64 g_revived;
+static Tex *tex_revive(Tex *d) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("SPLAT_REVIVE") && !atoi(getenv("SPLAT_REVIVE")));
+    if (!on || !d || !d->mem || g_rb != &rb_vk) return NULL;
+    for (Tex *q = g_all_tex; q; q = q->all_next)
+        if (!q->dead && q->mem == d->mem && q->b.width == d->b.width && q->b.height == d->b.height && q->b.target == d->b.target) {
+            InterlockedExchange(&d->vk_dropped, 0);
+            LONG64 n = InterlockedIncrement64(&g_revived);
+            if (n <= 10) printf("nvn_gl: revived finalized %dx%d format 0x%x (live format 0x%x over the same memory %p)%s", d->b.width, d->b.height, d->b.format, q->b.format, (void *)d->mem, "\n");
+            return d;
+        }
+    return NULL;
+}
+static volatile LONG64 g_alias_found, g_alias_none;
+Tex *nvn_front_tex_live(Tex *d) {
+    if (!d) return NULL;
+    if (nvn_front_tex_alive(d)) return d;
+    if (!d->mem) return NULL;
+    Tex *a = d->alias;
+    if (a && !a->dead && a->mem == d->mem && a->b.format == d->b.format) return a;
+    Tex *same = NULL, *any = NULL;
+    for (Tex *q = g_all_tex; q; q = q->all_next) {
+        if (q->dead || q->mem != d->mem || q->b.format != d->b.format) continue;
+        if (q->b.width == d->b.width && q->b.height == d->b.height) { same = q; break; }
+        if (!any) any = q;
+    }
+    a = same ? same : any;
+    if (!a && (a = tex_revive(d)) != NULL) return a;      /* not cached in alias: it is the record itself */
+    d->alias = a;
+    if (a) { LONG64 n = InterlockedIncrement64(&g_alias_found); if (n <= 10) printf("nvn_gl: finalized %dx%d format 0x%x render target: the live %dx%d texture over the same memory used instead\n", d->b.width, d->b.height, d->b.format, a->b.width, a->b.height); }
+    else {
+        LONG64 n = InterlockedIncrement64(&g_alias_none);
+        if (n <= 6) {
+            printf("nvn_gl: finalized %dx%dx%d format 0x%x target %d render target mem %p+%zx: no live texture over its memory; live ones overlapping:", d->b.width, d->b.height, d->b.depth, d->b.format, d->b.target, (void *)d->mem, d->storage);
+            int k = 0; uint8_t *lo = d->mem, *hi = d->mem + (d->storage ? d->storage : 1);
+            for (Tex *q = g_all_tex; q && k < 6; q = q->all_next) if (!q->dead && q->mem && q->mem < hi && q->mem + (q->storage ? q->storage : 1) > lo) { printf(" [%dx%dx%d f0x%x t%d mem %p+%zx]", q->b.width, q->b.height, q->b.depth, q->b.format, q->b.target, (void *)q->mem, q->storage); k++; }
+            printf(k ? "\n" : " none\n");
+        }
+    }
+    return a;
+}
 int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v, SamplerParams *p) {
     uint32_t tid = (uint32_t)nh & 0xfffff, sid = (uint32_t)(nh >> 20) & 0xfff;
     int r = 0;
     *t = NULL;
     if (!nh || !tp) return 0;
     AcquireSRWLockShared(&g_pool_lock);
-    if (tid < (uint32_t)tp->count) { *t = tp->e[tid].tex; *v = tp->e[tid].view; }
+    long long miss = 0;
+    if (tid < (uint32_t)tp->count) { *t = tp->e[tid].tex; *v = tp->e[tid].view; miss = tp->e[tid].miss_gen; }
     if (sp && sid < (uint32_t)sp->count && sp->used[sid]) { *p = sp->e[sid]; r |= 2; }
     ReleaseSRWLockShared(&g_pool_lock);
-    if (*t && !(*t)->dead) r |= 1; else *t = NULL;
+    static int keep_ent = -1;
+    if (keep_ent < 0) keep_ent = !(getenv("SPLAT_POOL_FORGET") && atoi(getenv("SPLAT_POOL_FORGET")));
+    long long made = g_tex_made;
+    if (*t && !nvn_front_tex_alive(*t) && keep_ent && miss == made + 1) { *t = NULL; }      /* searched since the last new texture: nothing yet */
+    else if (*t && !nvn_front_tex_alive(*t) && (*t)->mem) {
+        /* Splat2PC: a descriptor only names memory. A game that finalizes a texture object and makes a new one over the same
+         * memory (render targets rebuilt at a scene change) keeps sampling through the old pool entry without registering
+         * again; take the live texture with the same memory, size and format, and put it into the entry */
+        Tex *d = *t, *live = NULL, *anysz = NULL;
+        for (Tex *q = g_all_tex; q; q = q->all_next) {
+            if (q->dead || q->mem != d->mem || q->b.format != d->b.format) continue;
+            if (q->b.width == d->b.width && q->b.height == d->b.height) { live = q; break; }
+            if (!anysz && q->b.target == d->b.target && q->b.depth == d->b.depth) anysz = q;      /* 2026-11-26: any size (dynamic resolution), same kind */
+        }
+        if (!live && keep_ent) live = anysz;
+        if (!live && tex_revive(d)) { *t = d; if (nvn_front_tex_alive(d)) r |= 1; return r; }
+        if (live) {
+            static int said;
+            if (said++ < 10) printf("nvn_gl: pool entry %u: finalized %dx%d format 0x%x texture replaced by the live one over the same memory\n", tid, d->b.width, d->b.height, d->b.format);
+            AcquireSRWLockExclusive(&g_pool_lock);
+            if (tid < (uint32_t)tp->count && tp->e[tid].tex == d) tp->e[tid].tex = live;
+            ReleaseSRWLockExclusive(&g_pool_lock);
+            *t = live;
+        } else {      /* nothing over that memory now. 2026-11-26 (E016): KEEP the entry (the game re-makes some textures over
+                       * the same memory every frame; forgetting it here made the entry 'never registered' for good: unit 17 of
+                       * every lit tutorial draw); remember the search and look again once a texture was made.
+                       * SPLAT_POOL_FORGET=1: the old rule */
+            AcquireSRWLockExclusive(&g_pool_lock);
+            if (tid < (uint32_t)tp->count && tp->e[tid].tex == d) { if (keep_ent) tp->e[tid].miss_gen = made + 1; else tp->e[tid].tex = NULL; }
+            ReleaseSRWLockExclusive(&g_pool_lock);
+            static volatile LONG nmiss; if (keep_ent && InterlockedIncrement(&nmiss) <= 12) printf("nvn_gl: pool entry %u: finalized %dx%dx%d format 0x%x mem %p: no live texture over its memory yet (kept, searched again after the next texture is made)\n", tid, d->b.width, d->b.height, d->b.depth, d->b.format, (void *)d->mem);
+        }
+    }
+    if (nvn_front_tex_alive(*t)) r |= 1; else *t = NULL;
     return r;
+}
+void nvn_front_handle_why(TexPool *tp, uint64_t nh, char *o, size_t n) {      /* Splat2PC: why a handle gives no texture */
+    uint32_t tid = (uint32_t)nh & 0xfffff;
+    if (!tp) { snprintf(o, n, "no texture pool bound"); return; }
+    if (tid >= (uint32_t)tp->count) { snprintf(o, n, "id %u past the pool (count %d)", tid, tp->count); return; }
+    Tex *t = tp->e[tid].tex;
+    snprintf(o, n, "id %u of %d: %s", tid, tp->count, !t ? "never registered (or registered with an unknown texture)" : t->dead ? (tp->e[tid].miss_gen ? "texture finalized, no live texture over its memory (entry kept)" : "texture finalized") : "ok");
 }
 long long nvn_front_frame_next(void) { return (long long)g_st.frames + 1; }
 /* V1 session 5: compute outputs of the two back ends compared OFFLINE (tests/vk5_ccmp.py). SSBU_COMPUTE_CMP=<folder>: every

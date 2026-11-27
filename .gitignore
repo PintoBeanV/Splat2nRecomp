@@ -44,3 +44,5 @@ deps/
 
 # Shader / pipeline caches made by the runtime (per PC)
 cache/
+bluescreenimage.png
+passlog_*.bmp

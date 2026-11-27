@@ -8,7 +8,7 @@ import argparse, concurrent.futures, os, subprocess, sys, time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 RUNTIME = os.path.join(ROOT, 'runtime')
-HOST_RUNTIME = ['hostrt.c', 'gamedll.c', 'boot.c', 'hle_libc.c', 'hle_os.c', 'hle_time.c', 'os_threads.c', 'hle_fs.c', 'hle_applet.c', 'hle_misc.c', 'hle_audio.c', 'hle_pl.c', 'hle_fontll.c', 'hle_hid.c',
+HOST_RUNTIME = ['hostrt.c', 'gamedll.c', 'boot.c', 'hle_libc.c', 'hle_os.c', 'hle_time.c', 'os_threads.c', 'hle_fs.c', 'hle_applet.c', 'hle_misc.c', 'hle_audio.c', 'hle_pl.c', 'hle_fontll.c', 'hle_hid.c', 'input_host.c',
                 # NVN on Vulkan, ported from ssbu-recomp (runtime/nvn/README.md); the nvn_vk_*.c parts are #included by nvn_vk.c
                 'nvn/nvn_gl.c', 'nvn/nvn_c4.c', 'nvn/nvn_c5.c', 'nvn/mx_translate.c', 'nvn/tex_decode.c', 'nvn/gfx_options.c',
                 'nvn/nvn_vk.c', 'nvn/display.c', 'nvn/menu_stub.c', 'nvn/nvn_port.c', 'nvn/nvn_stub.c']
@@ -107,6 +107,12 @@ def main():
         print('linked %s' % os.path.basename(exe))
     else:
         print('%s is up to date' % os.path.basename(exe))
+    # 5. SDL3.dll next to the exe (input_host.c loads it at run time for gamepads; deps from tools/16)
+    sdl = os.path.join(ROOT, 'deps', 'SDL3', 'lib', 'x64', 'SDL3.dll')
+    if os.path.isfile(sdl) and newer(os.path.join(os.path.dirname(exe), 'SDL3.dll'), [sdl]):
+        import shutil
+        shutil.copy2(sdl, os.path.dirname(exe))
+        print('copied SDL3.dll')
     return rc
 
 

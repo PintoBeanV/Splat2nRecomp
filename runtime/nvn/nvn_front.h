@@ -35,6 +35,9 @@ typedef struct VNode { EView e; TexObj o; struct VNode *next; } VNode;
 typedef struct Tex {
     TexBuilder b;
     volatile LONG dead;
+    struct Tex *alias;                     /* Splat2PC: the live texture over the same memory found for this dead one (nvn_front_tex_live) */
+    volatile LONG vk_dropped;              /* Splat2PC: the Vulkan back end has dropped its image (vk_drop); until then a dead texture stays usable */
+    volatile LONG zombie;                  /* Splat2PC: finalized, but its memory still holds it (pool descriptors keep sampling it) until a new texture is made over that memory */
     uint8_t *mem, *limit;                  /* storage in the memory pool and the end of that pool */
     uint64_t guest;                        /* the NVNtexture */
     size_t storage, data_size;
@@ -50,7 +53,7 @@ typedef struct Tex {
     long long ahead_seen;                  /* session 8 (nvn_vk_draw.c tex_ahead): 1 + the frame the render thread first saw this record; -1 = looked at, not taken */
 } Tex;
 Tex *nvn_front_tex_first(void);            /* the newest texture record; ->all_next = the one made before it (records are never freed) */
-typedef struct { Tex *tex; View view; } TexPoolEnt;
+typedef struct { Tex *tex; View view; long long miss_gen; } TexPoolEnt;      /* miss_gen: 1 + g_tex_made at the last failed live-texture search (E016) */
 typedef struct { int count; TexPoolEnt *e; uint64_t mempool, offset; } TexPool;
 typedef struct { int count; SamplerParams *e; uint8_t *used; uint64_t mempool, offset; } SamplerPool;
 typedef struct { char *text; int len, state, nbuf; GLuint gl; uint8_t map[16]; uint32_t storage, storage_w, glsl_ssbo_w, local[3], smem_bytes, lmem_bytes, glsl_images, glsl_images_w, glsl_images_r; uint16_t glsl_img_key[8], glsl_img_fmt[8]; const uint8_t *code; int code_len, dumped, glsl_state, glsl_alpha; GLuint glsl; uint32_t glsl_cbufs, glsl_ssbos, glsl_dep, glsl_tex, glsl_key[4], ctl[8]; void *vk; } Stage;   /* state: 0 none, 1 text ready, 2 compiled, 3 rejected, 4 machine code only; vk: the Vulkan back end's last variant of this stage */
@@ -138,6 +141,9 @@ int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v
 /* Present bookkeeping shared by the back ends: counts the frame, prints the frame-rate line, feeds the scripted input,
  * collects old command lists. Returns the number of the frame just presented. */
 long long nvn_front_frame_end(long long draws, long long skipped, long long clears);
+Tex *nvn_front_tex_live(Tex *t);                                          /* Splat2PC: t if alive, else the live texture over its memory (or NULL) */
+long long nvn_front_apply_deferred_count(void);                           /* Splat2PC: nvnDeviceApplyDeferredFinalizes calls so far */
+int nvn_front_tex_alive(const Tex *t);                                    /* Splat2PC: not dead, or dead but its Vulkan image not dropped yet */
 long long nvn_front_frame_next(void);                                       /* number the frame being presented will get */
 /* SSBU_COMPUTE_CMP=<folder> (V1 session 5): a dispatch named by the hash of its inputs; its written ranges saved once landed. */
 void nvn_front_ccmp_dispatch(const Range *ubo, const Range *ssbo, uint32_t written, const uint8_t *code, int code_len, unsigned gx, unsigned gy, unsigned gz);

@@ -4,9 +4,10 @@
  * +0x10 stick L {s32 x, y}, +0x18 stick R, +0x20 u32 attributes (bit 0 IsConnected, 1 IsWired).
  * DebugPadState 0x20, MouseState 0x28, KeyboardState 0x30 (u64, u32 modifiers, u32 pad, 256-bit keys).
  * ControllerSupportResultInfo: +0 s8 playerCount, +4 s32 selectedId, +8 s32 result.
- * TODO(input): feed buttons / sticks / motion from the SDL3 input layer through hid_set_pad(). */
+ * Buttons and sticks come from input_host.c (SDL3 gamepad + keyboard/mouse) through hid_set_pad(). Motion: at rest. */
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <windows.h>
 #include "hostrt.h"
 
@@ -21,8 +22,8 @@
 #define ATTR_CONNECTED_WIRED 3u
 
 static volatile LONG64 g_sampling;
-static uint64_t g_buttons;                       /* set by the input layer (none yet) */
-static int32_t g_stick[4];
+static volatile uint64_t g_buttons;              /* set by the input layer (input_host.c) */
+static volatile int32_t g_stick[4];
 void hid_set_pad(uint64_t buttons, int lx, int ly, int rx, int ry) {
     g_buttons = buttons; g_stick[0] = lx; g_stick[1] = ly; g_stick[2] = rx; g_stick[3] = ry;
 }
@@ -39,9 +40,36 @@ static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, in
         wr64(p, (uint64_t)(s - i > 0 ? s - i : 0));
         if (on) {
             uint64_t btn = g_buttons;
-            static int autopress = -1;                    /* SPLAT_AUTOPRESS=1: test aid, A held 0.2 s every 2 s */
-            if (autopress < 0) autopress = getenv("SPLAT_AUTOPRESS") != NULL;
-            if (autopress && GetTickCount64() % 2000 < 200) btn |= 1;
+            static int autopress = -1;                    /* SPLAT_AUTOPRESS=1: test aid, A held 0.2 s every 2 s; =<ms>: that period */
+            if (autopress < 0) { const char *e = getenv("SPLAT_AUTOPRESS"); autopress = e ? atoi(e) : 0; if (autopress == 1) autopress = 2000; if (autopress && autopress < 400) autopress = 400; }
+            /* SPLAT_AUTOPRESS_SEQ=Right,A (2026-11-26): each period presses the next button of the list, round and round
+             * (default A only). Right then A says "yes" to "Are you totally cool with this?" (A alone answers no = loop).
+             * Names: A B X Y L R ZL ZR Plus Minus Left Up Right Down (nn::hid bits) */
+            static uint64_t seq[16]; static int nseq = -1;
+            if (nseq < 0) {
+                static const char *nm[16] = {"A", "B", "X", "Y", "LS", "RS", "L", "R", "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down"};
+                const char *e = getenv("SPLAT_AUTOPRESS_SEQ"); nseq = 0;
+                while (e && *e && nseq < 16) {
+                    char w[16]; int k = 0; while (*e && *e != ',' && k < 15) w[k++] = *e++; w[k] = 0; if (*e == ',') e++;
+                    for (int b = 0; b < 16; b++) if (!_stricmp(w, nm[b])) { seq[nseq++] = 1ull << b; break; }
+                }
+                if (!nseq) seq[nseq++] = 1;
+            }
+            /* 2026-11-26: counted in the game's reads, not only in time: a press is held for at least 3 reads and 200 ms,
+             * then released for at least 3 reads and the rest of the period (at ~1 fps during a shader rebuild, a 200 ms
+             * time window was missed by most reads: the run stuck at skin colour) */
+            if (autopress) {      /* the state advances once per GetNpadStates call (i == 0); every history entry gets it */
+                static uint64_t next_t, press_t, cur; static int held, rel = 3, idx;
+                if (i == 0) {
+                    uint64_t t = GetTickCount64();
+                    if (!held && rel >= 3 && t >= next_t) { held = 1; press_t = t; }
+                    if (held) {
+                        cur = seq[idx % nseq];
+                        if (++held > 3 && t - press_t >= 200) { held = 0; rel = 0; idx++; next_t = press_t + (uint64_t)autopress; }
+                    } else { cur = 0; rel++; }
+                }
+                btn |= cur;
+            }
             wr64(p + 8, btn);
             for (int k = 0; k < 4; k++) wr32(p + 0x10 + 4 * k, (uint32_t)g_stick[k]);
             wr32(p + 0x20, ATTR_CONNECTED_WIRED);
@@ -71,15 +99,44 @@ static void dev_handles(Ctx *c, int have) {
 }
 /* GetSixAxisSensorStates(SixAxisSensorState *out, int count, const Handle &) -> int. State 0x60: +0 deltaTime, +8 sampling,
  * +0x10 acc[3], +0x1c angVel[3], +0x28 angle[3], +0x34 direction 3x3, +0x58 attributes. At rest, flat: gravity -1 g on z. */
+/* Mouse as gyro (input_host.c adds pixels): yaw about the controller's z axis, pitch about x, in revolutions; the state
+ * carries the angular velocity of the interval since the last call, the summed angle, the rotated axes and gravity. */
+static volatile LONG g_gyro_px[2];
+static SRWLOCK g_gyro_lock = SRWLOCK_INIT;
+void hid_add_gyro_px(int dx, int dy) { InterlockedAdd(&g_gyro_px[0], dx); InterlockedAdd(&g_gyro_px[1], dy); }
+static void wrf(uint64_t a, float f) { uint32_t u; memcpy(&u, &f, 4); wr32(a, u); }
 static void six_states(Ctx *c) {
+    static double yaw, pitch, sens = -1, inv = 1;      /* revolutions */
+    static LARGE_INTEGER last, fq;
     int n = (int)A1 > 0 ? 1 : 0;
     if (n) {
-        float one = 1.0f, neg = -1.0f; uint32_t u1, un; memcpy(&u1, &one, 4); memcpy(&un, &neg, 4);
+        AcquireSRWLockExclusive(&g_gyro_lock);
+        if (sens < 0) {
+            const char *e = getenv("SPLAT_MOUSE_SENS"); sens = (e ? atof(e) : 1.0) / 4000.0;      /* 4000 px = one turn */
+            inv = getenv("SPLAT_MOUSE_INVERT_Y") && atoi(getenv("SPLAT_MOUSE_INVERT_Y")) ? -1 : 1;
+            QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&last);
+        }
+        LARGE_INTEGER now; QueryPerformanceCounter(&now);
+        double dt = (double)(now.QuadPart - last.QuadPart) / (double)fq.QuadPart;
+        last = now;
+        if (dt < 0.001) dt = 0.001;
+        if (dt > 0.1) dt = 0.1;
+        LONG dx = InterlockedExchange(&g_gyro_px[0], 0), dy = InterlockedExchange(&g_gyro_px[1], 0);
+        double dyaw = -dx * sens, dpitch = -dy * sens * inv;
+        yaw += dyaw; pitch += dpitch;
+        if (pitch > 0.24) pitch = 0.24; if (pitch < -0.24) pitch = -0.24;
+        double ty = yaw * 6.283185307179586, tp = pitch * 6.283185307179586;
+        double cy = cos(ty), sy = sin(ty), cp = cos(tp), sp = sin(tp);
+        /* R = Rz(yaw) * Rx(pitch), rows = the controller's x, y, z axes in the world */
+        double R[3][3] = {{cy, -sy * cp, sy * sp}, {sy, cy * cp, -cy * sp}, {0, sp, cp}};
         memset((void *)(uintptr_t)A0, 0, 0x60);
-        wr64(A0, 5000000); wr64(A0 + 8, (uint64_t)InterlockedIncrement64(&g_sampling));
-        wr32(A0 + 0x18, un);
-        wr32(A0 + 0x34, u1); wr32(A0 + 0x34 + 16, u1); wr32(A0 + 0x34 + 32, u1);
+        wr64(A0, (uint64_t)(dt * 1e9)); wr64(A0 + 8, (uint64_t)InterlockedIncrement64(&g_sampling));
+        for (int k = 0; k < 3; k++) wrf(A0 + 0x10 + 4 * k, (float)-R[2][k]);          /* gravity (0,0,-1) in controller axes */
+        wrf(A0 + 0x1c, (float)(dpitch / dt)); wrf(A0 + 0x20, 0.0f); wrf(A0 + 0x24, (float)(dyaw / dt));
+        wrf(A0 + 0x28, (float)pitch); wrf(A0 + 0x2c, 0.0f); wrf(A0 + 0x30, (float)yaw);
+        for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) wrf(A0 + 0x34 + 16 * r + 4 * k, (float)R[k][r]);
         wr32(A0 + 0x58, 1);
+        ReleaseSRWLockExclusive(&g_gyro_lock);
     }
     RET(n);
 }
@@ -111,4 +168,5 @@ static const ImportDef defs[] = {
     {H("30SetNpadJoyAssignmentModeSingleERKj"), nop}, {H("30SetNpadJoyAssignmentModeSingleERKjNS0_17NpadJoyDeviceTypeE"), nop},
     {H("26EnableUsbFullKeyControllerEb"), nop},
 };
-void hle_hid_register(void) { register_imports(defs, (int)(sizeof defs / sizeof defs[0])); }
+void input_host_start(void);
+void hle_hid_register(void) { register_imports(defs, (int)(sizeof defs / sizeof defs[0])); input_host_start(); }
