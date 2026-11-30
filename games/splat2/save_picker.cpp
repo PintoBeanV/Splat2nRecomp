@@ -258,6 +258,7 @@ struct Screen {
     ID2D1Bitmap *glyph[GL_N] = {}, *weapon[9] = {}, *weapon_off[9] = {}, *cake = NULL, *thang = NULL, *tram = NULL, *oct_logo = NULL;
     HWND hwnd = NULL;
     int sel = 0; float scroll = 0, sel_anim[64] = {};
+    int kettle = 0;                                      // debug: right-click / K = start in the campaign kettle
     int naming = 0, skip_char = 0; char newname[40] = ""; char msg[96] = ""; double msg_until = 0;
     double t = 0, chosen_at = -1; int chosen = -1;
     bool pad = false; float scale = 1, ox = 0, oy = 0;
@@ -581,6 +582,11 @@ void activate() {
     }
     S.chosen = S.sel; S.chosen_at = S.t;
 }
+void kettle_start() {                                    // debug: an existing save, straight into the campaign kettle
+    if (S.chosen_at >= 0 || S.naming) return;
+    if (g_slot[S.sel].is_new) { say("Kettle start: pick an existing save"); return; }
+    S.kettle = 1; activate();
+}
 void back() {
     if (S.chosen_at >= 0) return;
     if (S.naming) { S.naming = 0; return; }
@@ -628,11 +634,13 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == VK_DOWN || w == VK_RIGHT || (!S.naming && (w == 'S' || w == 'D'))) move(1);
         else if (w == VK_RETURN || (!S.naming && w == VK_SPACE)) activate();
         else if (w == VK_ESCAPE) back();
+        else if (!S.naming && w == 'K') kettle_start();
         else if (!S.naming && w == 'N') { S.sel = g_nslot - 1; activate(); S.skip_char = 1; }
         return 0;
     case WM_CHAR: if (S.skip_char) S.skip_char = 0; else key_char((unsigned)w); return 0;      /* skip: the N that opened the name box */
     case WM_MOUSEMOVE: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y); int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) S.sel = c; S.pad = false; return 0; }
     case WM_LBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y); int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
+    case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y); int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) { S.sel = c; kettle_start(); } return 0; }
     case WM_MOUSEWHEEL: move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
     }
     return DefWindowProcA(h, m, w, l);
@@ -680,6 +688,7 @@ int shot(const char *path) {                             // test aid: render off
 } // namespace
 
 // The chosen slot's folder name (saves\<name>), or NULL when the player closed the screen.
+extern "C" int splat2_save_picker_kettle(void) { return S.kettle; }
 extern "C" const char *splat2_save_picker(void) {
     static char result[48];
     load_art();

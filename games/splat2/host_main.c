@@ -46,6 +46,12 @@ int main(int argc, char **argv) {
             if (!slot || !slot[0]) return 0;
             char e[80]; snprintf(e, sizeof e, "SPLAT_SAVE=%s", slot); _putenv(e);
             SetEnvironmentVariableA("SPLAT_SAVE", slot);     /* also for a Testing-tab restart (child process) */
+            int splat2_save_picker_kettle(void);
+            if (splat2_save_picker_kettle()) {      /* debug (right-click / K on a save): straight into the campaign kettle */
+                _putenv("SPLAT_SCENE=Mission"); _putenv("SPLAT_SCENE_MAP=Fld_CampaignKettle_Msn");
+                SetEnvironmentVariableA("SPLAT_SCENE", "Mission"); SetEnvironmentVariableA("SPLAT_SCENE_MAP", "Fld_CampaignKettle_Msn");
+                printf("save picker: debug start in the campaign kettle\n");
+            }
         }
     }
     {   /* SPLAT_SAVE=<name> (Play.bat -Save <name>): save slot saves\<name> instead (testing.c; kept over Testing-tab restarts) */
