@@ -31,7 +31,7 @@ unsigned char *splat2_save_live(void);
  * The game's own clear recording (f_7100ef5e90, LR 0x7100ef5f70) only runs for a level entered by walking into the hub
  * kettle, not for the save-screen start or a level chosen from the list after a level, so it is not used; the kettle's
  * Hero record is left alone (resetting it replayed the card's reveal). Time: game frames from the level start.
- * Pickups (scroll / sardinium) are not read yet (open, E046). */
+ * Pickups (scroll / sardinium): the goal object's flags, as the game's clear handler reads them (goal_probe). */
 #define GOAL_STATE_LR 0x7100ef36f8ull      /* an indirect call in f_7100ef3318 (x19 = the mission sequence object) */
 static volatile int g_watch;               /* a level started from the kettle and not credited yet */
 static volatile int g_cleared;             /* that level was cleared (the goal sequence started) */
@@ -43,8 +43,12 @@ static void goal_probe(Ctx *c, uint64_t target) {
     uint64_t o = c->x[19];
     if (!readable(o + 988, 4) || *(const int32_t *)(uintptr_t)(o + 988) != 0) return;      /* once, at the goal touch */
     g_watch = 0; g_cleared = 1;
-    printf("campaign: goal reached in %s: cleared, %u frames\n", g_level, g_frames); fflush(stdout);
-    splat2_campaign_cleared(g_frames, 0);
+    /* pickups: the game's clear handler f_7100ef5e90 sets record +8 bit 0 (scroll) from [obj+1200] || [obj+1305] and
+     * bit 1 (sardinium) from [obj+1201] || [obj+1306] (this object; 1200.. = got in this run, 1305.. = got earlier) */
+    const uint8_t *q = (const uint8_t *)(uintptr_t)o;
+    unsigned pick = ((q[1200] || q[1305]) ? 1u : 0u) | ((q[1201] || q[1306]) ? 2u : 0u);
+    printf("campaign: goal reached in %s: cleared, %u frames, scroll %u sardinium %u\n", g_level, g_frames, pick & 1, pick >> 1); fflush(stdout);
+    splat2_campaign_cleared(g_frames, pick);
 }
 /* research aid (SPLAT_CLEARDIAG=1): the goal sequence's frame counter at its start and end */
 static void leave_diag(Ctx *c, uint64_t target) {
