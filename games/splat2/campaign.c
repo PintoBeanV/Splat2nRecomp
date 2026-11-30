@@ -167,7 +167,26 @@ static void lookup_probe(Ctx *c, uint64_t target) {
         if (!g_group_lo && g_card) { find_panes(g_card); pick_group(g_card); g_ours_hidden = 0; ours_show(0); }
     }
 }
+/* the card's picture: the fill sets the stage-icon pattern frame (stage-1, capped at 31) with f_7101998058(card+664,
+ * frame), which tail-calls the frame setter 0x71019aef48 (two inner calls after it share the return address
+ * 0x71013479f0; x19 = the card throughout). Our card gets frame 32 = the texture tools/40 added (MsnStageIcon_32).
+ * Full colour: right after, the fill tests the stage state (x23 = record+4): 3 (cleared) plays the reveal animations
+ * (players at card+1104/+1440, anims card+480/+488), anything else stops them and the picture stays a silhouette. The
+ * kettle is a launcher, so its picture is always shown: x23 = 3 for our card (a register copy; the save is untouched;
+ * the clear marks this would add are among the panes hidden above). Tried and dropped: frame 40 on card+672 (that is
+ * the card's own Wdm_MissionInfo_00_Clear stamp, not the picture). */
+#define PICTURE_FRAME_LR 0x71013479f0ull
+#define ANIM_SET_FRAME   0x71019aef48ull
+#define PICTURE_FRAME    32.0f
+static void picture_frame_probe(Ctx *c, uint64_t target) {
+    if (!g_card || c->x[19] != g_card || target != ANIM_SET_FRAME) return;
+    vzero(&c->v[0]); c->v[0].f[0] = PICTURE_FRAME;
+    c->x[23] = 3;
+    if (g_cardlog) { printf("campaign: our card %llx: picture frame 32, shown in colour\n", (unsigned long long)g_card); fflush(stdout); }
+}
 void splat2_campaign_init(void) {
     g_cardlog = getenv("SPLAT_CARDLOG") != NULL;
-    if (!getenv("SPLAT_CARD_OFF")) rt_set_call_probe(LOOKUP_PROBE_LR, lookup_probe);
+    if (getenv("SPLAT_CARD_OFF")) return;
+    rt_set_call_probe(LOOKUP_PROBE_LR, lookup_probe);
+    rt_set_call_probe(PICTURE_FRAME_LR, picture_frame_probe);
 }
