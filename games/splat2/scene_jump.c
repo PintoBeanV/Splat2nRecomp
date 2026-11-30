@@ -26,6 +26,15 @@
 
 static void arealog_try(void);
 static char g_map[64];      /* the map a jump loads (map_choose) */
+static char g_map_full[64];
+/* each jumpable scene's own map (the developer map TestField00 is asked for when the game did not set the stage itself) */
+static const struct { const char *scene, *map; } g_def[] = {
+    {"World", "Fld_World01_Wld"}, {"Mission", "Fld_EasyClimb00_Msn"}, {"CentralOcta", "Fld_CentralStation00_Octa_OctCnt"},
+    {"DepartureOcta", "Fld_Departure00_Octa_OctDpt"}, {"BaseCampOcta", "Fld_BaseCamp00_Octa_OctBcp"}, {"MissionOcta", "Fld_OctBomb_OctMsn"} };
+static const char *scene_default_map(const char *scene) {
+    for (size_t i = 0; i < sizeof g_def / sizeof g_def[0]; i++) if (scene && !_stricmp(scene, g_def[i].scene)) return g_def[i].map;
+    return NULL;
+}
 static int g_target = -1, g_log, g_done, g_n = -1;
 static char g_names[MAX_SCENES][32];
 
@@ -84,11 +93,11 @@ const char *splat2_scene_current(unsigned *ms_in) { if (ms_in) *ms_in = g_scene_
 void splat2_campaign_frame(Ctx *c);      /* campaign.c: the picker after a level */
 static void frame_hook(Ctx *c) {
     splat2_campaign_frame(c);
-    {   /* test aid SPLAT_SCENE_REQUEST_TEST=<seconds>:<scene>[:<map>]: once, that long after the first World/Plaza scene */
+    {   /* test aid SPLAT_SCENE_REQUEST_TEST=<seconds>:<scene>[:<map>]: once, that long into the first other scene */
         static int done; static char sc[32], mp[64]; static int secs = -1;
         if (secs == -1) { const char *e = getenv("SPLAT_SCENE_REQUEST_TEST"); secs = -2;
             if (e && sscanf(e, "%d:%31[^:]:%63s", &secs, sc, mp) < 2) secs = -2; }
-        if (!done && secs >= 0 && g_scene_now >= 0 && (!_stricmp(g_names[g_scene_now], "World") || !_stricmp(g_names[g_scene_now], "Plaza")) &&
+        if (!done && secs >= 0 && g_scene_now >= 0 && _stricmp(g_names[g_scene_now], sc) && _stricmp(g_names[g_scene_now], "Boot") &&
             GetTickCount64() - g_scene_ms > (ULONGLONG)secs * 1000) {
             done = 1;
             if (mp[0]) splat2_stage_redirect(mp);
@@ -158,6 +167,17 @@ static void reserve_probe(Ctx *c, uint64_t target) {
         } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
     }
     g_in_mission = !_stricmp(scene_name(id), "Mission");
+    {   /* after a jump, a later scene the game did not set a stage for asks for TestField00 too: give it that scene's own
+         * map, not the jump's (E045, user 2026-11-30: back from a level after a save-screen kettle start, the hub loaded
+         * the kettle's Mission map and crashed). Mission keeps g_map: its map comes from the stage record / the kettle. */
+        static int first = 1;
+        const char *dm = scene_default_map(scene_name(id));
+        if (!first && g_map[0] && dm && !g_in_mission && _stricmp(dm, g_map)) {
+            snprintf(g_map, sizeof g_map, "%s", dm); snprintf(g_map_full, sizeof g_map_full, "%s", dm);
+            printf("scene_jump: %s: developer map TestField00 -> %s from now on\n", scene_name(id), dm); fflush(stdout);
+        }
+        if (_stricmp(scene_name(id), "Boot")) first = 0;
+    }
     g_mgr = c->x[19]; g_res_arg = c->x[22]; g_res_flag = (uint32_t)c->x[20];      /* for splat2_scene_request */
     g_scene_now = (int)id; g_scene_ms = GetTickCount64();
     if (g_log) { printf("scene_jump: scene change to %u %s (stage '%s')\n", id, scene_name(id), stage_record_name()); fflush(stdout); }
@@ -262,7 +282,6 @@ static const char *map_hook(const char *p) {
  * 0x7100164388 (an indirect call, so a probe sees it): x0 = the object, [x0+8] = the chars. A jumped-to scene asks for
  * TestField00; the probe points the object at the real map name, so the map's main model ("Field", e.g. Fld_World00)
  * is found too (the file swap alone left the area-entry camera without a name: Model/(null)). */
-static char g_map_full[64];
 static void mapname_probe(Ctx *c, uint64_t target) {
     (void)target;
     uint64_t o = c->x[0], p = o ? *(uint64_t *)(uintptr_t)(o + 8) : 0;
@@ -313,12 +332,9 @@ static void env_first_probe(Ctx *c, uint64_t target) {      /* the jumped-to sce
     }
 }
 static void map_choose(const char *scene) {
-    const char *e = getenv("SPLAT_SCENE_MAP");
-    static const struct { const char *scene, *map; } def[] = {
-        {"World", "Fld_World01_Wld"}, {"Mission", "Fld_EasyClimb00_Msn"}, {"CentralOcta", "Fld_CentralStation00_Octa_OctCnt"},
-        {"DepartureOcta", "Fld_Departure00_Octa_OctDpt"}, {"BaseCampOcta", "Fld_BaseCamp00_Octa_OctBcp"}, {"MissionOcta", "Fld_OctBomb_OctMsn"} };
+    const char *e = getenv("SPLAT_SCENE_MAP"), *dm = scene_default_map(scene);
     if (e && *e) snprintf(g_map, sizeof g_map, "%s", e);
-    else for (size_t i = 0; i < sizeof def / sizeof def[0]; i++) if (scene && !_stricmp(scene, def[i].scene)) snprintf(g_map, sizeof g_map, "%s", def[i].map);
+    else if (dm) snprintf(g_map, sizeof g_map, "%s", dm);
     if (g_map[0]) { snprintf(g_map_full, sizeof g_map_full, "%s", g_map); rt_set_call_probe(0x7100164388ull, mapname_probe);
                     fs_set_path_hook(map_hook); printf("scene_jump: map %s in place of the developer map TestField00%c", g_map, 10); fflush(stdout); }
 }
