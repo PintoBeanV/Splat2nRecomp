@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Splat2PC campaigns (2026-11-30, user design): tools/40_campaign_kettle.py adds a kettle to Octo Canyon's first area
- * (mods/_Splat2PC) whose destination map is "Splat2PC_Campaigns". How the game moves through a kettle (tools/20
+ * (mods/_Splat2PC) whose destination map is "Fld_CampaignKettle_Msn". How the game moves through a kettle (tools/20
  * -KettleLog, user run 2026-11-30): at the scene change the stage record still holds the hub map; the destination is
  * copied in while the new scene is built. scene_jump.c asks splat2_campaign_kettle() at the new scene's first Env load
  * and at the map loader's name read, and splat2_campaign_return() at each scene change (the hub puts the player at the
@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define KETTLE_MAP "Splat2PC_Campaigns"
+#define KETTLE_MAP "Fld_CampaignKettle_Msn"     /* tools/40 MARK (game naming, so its card title is found) */
 
 static char g_level[64];      /* the level the kettle started (empty: none) */
 
