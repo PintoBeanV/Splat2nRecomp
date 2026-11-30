@@ -110,6 +110,13 @@ static void reserve_probe(Ctx *c, uint64_t target) {
         } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
     }
     if (g_log) { printf("scene_jump: scene change to %u %s (stage '%s')\n", id, scene_name(id), stage_record_name()); fflush(stdout); }
+    {   /* SPLAT_STAGEREC_WATCH=1 (tools/20 -KettleLog): who writes the stage record during each scene change (watch.log),
+         * to compare a normal kettle entry with ours / a jump */
+        static int sw = -1; if (sw < 0) sw = getenv("SPLAT_STAGEREC_WATCH") != NULL;
+        uint64_t gp = *(uint64_t *)(uintptr_t)(0x7102cfc000ull + 3976), rec = gp ? *(uint64_t *)(uintptr_t)gp : 0;
+        if (sw && rec) { rt_log("watch", "scene change to %s, stage '%s', x2 %llx w3 %u", scene_name(id), stage_record_name(), (unsigned long long)c->x[2], (unsigned)c->x[3]);
+                         rt_watch_arm(rec + 0x40, 0x30, 64); }
+    }
     {   const char *to = splat2_campaign_kettle(stage_record_name());      /* the campaign kettle was entered */
         if (to) splat2_stage_redirect(to); }
     { void hid_input_mark(const char *); hid_input_mark(scene_name(id)); }      /* input recording/replay: a new segment */
@@ -204,7 +211,15 @@ static char g_map_full[64];
 static void mapname_probe(Ctx *c, uint64_t target) {
     (void)target;
     uint64_t o = c->x[0], p = o ? *(uint64_t *)(uintptr_t)(o + 8) : 0;
-    if (p && !strcmp(safe_str(p), "TestField00")) {
+    if (g_log && p) { printf("scene_jump: map loader asks for '%s'\n", safe_str(p)); fflush(stdout); }
+    const char *to = p ? splat2_campaign_kettle(safe_str(p)) : NULL;      /* the campaign kettle's name reached the map loader */
+    if (to) {
+        snprintf(g_map_full, sizeof g_map_full, "%s", to);
+        splat2_stage_redirect(to);
+        *(uint64_t *)(uintptr_t)(o + 8) = (uint64_t)(uintptr_t)g_map_full;
+        return;
+    }
+    if (p && g_map_full[0] && !strcmp(safe_str(p), "TestField00")) {
         *(uint64_t *)(uintptr_t)(o + 8) = (uint64_t)(uintptr_t)g_map_full;
         static int n; if (n++ < 3) { printf("scene_jump: map name TestField00 -> %s%c", g_map_full, 10); fflush(stdout); }
     }
@@ -235,7 +250,12 @@ static void envname_probe(Ctx *c, uint64_t target) {
 }
 static void env_first_probe(Ctx *c, uint64_t target) {      /* the jumped-to scene's first Env load: stage record again */
     (void)c; (void)target;
+    if (g_log) { printf("scene_jump: first Env load of the scene: stage '%s'\n", stage_record_name()); fflush(stdout); }
     if (g_rec_pending) { g_rec_pending = 0; stage_record_set("scene start"); }
+    else {      /* the kettle writes its destination after the scene change starts: catch it at the new scene's first Env load */
+        const char *to = splat2_campaign_kettle(stage_record_name());
+        if (to) splat2_stage_redirect(to);
+    }
 }
 static void map_choose(const char *scene) {
     const char *e = getenv("SPLAT_SCENE_MAP");
@@ -264,6 +284,7 @@ void splat2_scene_jump_init(void) {      /* always on: the probe also learns the
     if (w) map_choose(w);
     if (getenv("SPLAT_ENVLOG")) { rt_set_call_probe(0x71019eeaf0ull, envname_probe); rt_set_call_probe(0x71019ee7a4ull, envname_probe); }
     else rt_set_call_probe(0x71019ee7a4ull, env_first_probe);      /* jumps and campaign redirects (cheap when idle) */
+    rt_set_call_probe(0x7100164388ull, mapname_probe);                 /* campaign kettle (and a jump's TestField00) */
     if (getenv("SPLAT_AREALOG") && atoi(getenv("SPLAT_AREALOG"))) fs_set_path_hook(map_hook);      /* E033: also arms the area watch */
     if (getenv("SPLAT_E033PROBE")) rt_set_call_probe(0x710141abb4ull, e033_probe);
 }
