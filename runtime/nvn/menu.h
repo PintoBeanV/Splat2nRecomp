@@ -33,8 +33,14 @@ typedef struct {
     char badge[48];        /* corner tag ("3 levels", "Cleared"), "" = none */
     uint32_t rgb;          /* card colour 0xRRGGBB */
     int locked;            /* dimmed with "Locked", cannot be chosen */
+    /* MENU_PICK_LEVELS only: the game's level card look */
+    uint32_t rgb2;         /* picture panel colour (0 = the card colour's opposite) */
+    int number;            /* badge number (0 = none) */
+    int cleared;           /* badge drawn as cleared */
+    int scroll, sardinium; /* collectible icons: -1 not in the level, 0 not found, 1 found */
 } MenuCard;
-int  menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start);
+enum { MENU_PICK_GRID = 0, MENU_PICK_LEVELS = 1 };      /* cards in a grid / wide level cards in a vertical list */
+int  menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start, int style);
 
 /* display.c, window thread: 1 = the message was taken by the menu (the window procedure returns 0) */
 int  menu_wndproc(void *hwnd, unsigned msg, uintptr_t w, intptr_t l);

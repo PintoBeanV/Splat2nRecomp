@@ -887,7 +887,8 @@ static void draw_pick(int width, int height) {
 }
 extern "C" long long nvn_vk_last_present_ms(void);      /* nvn_vk_draw.c */
 extern "C" void nvn_front_osk_redraw(void);             /* nvn_gl.c */
-extern "C" int menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start) {
+extern "C" int menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start, int style) {
+    (void)style;      /* MENU_PICK_LEVELS: the real level cards (tools/42, next step); the grid until then */
     if (start < 0 || start >= n) start = 0;
     if (!menu_enabled() || n <= 0) { printf("menu: chooser '%s': menu off, card %d\n", title ? title : "", start); fflush(stdout); return start; }
     AcquireSRWLockExclusive(&g_pk_lock);

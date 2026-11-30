@@ -154,7 +154,7 @@ static int pick_level(const Camp *c, int can_back) {
         if (!k->locked && !done && first_open < 0) first_open = i;
     }
     if (first_open >= 0) start = first_open;      /* the next level to play */
-    return menu_pick_wait(c->name, can_back ? "Campaigns" : "Back (choose a level to go on)", cards, c->nlv, start);
+    return menu_pick_wait(c->name, can_back ? "Campaigns" : "Back (choose a level to go on)", cards, c->nlv, start, MENU_PICK_LEVELS);
 }
 /* 1 = a map was chosen (out). Waits for the player. */
 int splat2_campaign_choose(char *out, int n) {
@@ -179,7 +179,7 @@ int splat2_campaign_choose(char *out, int n) {
                 else { snprintf(k->badge, sizeof k->badge, "%d/%d cleared", cleared, c->nlv); k->locked = c->nlv == 0; }
                 k->rgb = c->rgb;
             }
-            ci = menu_pick_wait("Campaigns", "Back (choose a campaign to go on)", cards, g_nc, 0);
+            ci = menu_pick_wait("Campaigns", "Back (choose a campaign to go on)", cards, g_nc, 0, MENU_PICK_GRID);
             if (ci < 0) continue;      /* the kettle cannot be left from here yet: the game is already loading a level */
         } else if (g_c[0].hub[0] || !g_c[0].nlv) { menu_popup("Campaign Kettle", "This campaign cannot be played yet (hub campaigns come later)."); return 0; }
         const Camp *c = &g_c[ci];

@@ -36,8 +36,8 @@ int menu_wndproc(void *hwnd, unsigned msg, uintptr_t w, intptr_t l) {
     if (msg == WM_KEYDOWN && w == VK_F1) say_why("F1 was pressed");
     return 0;
 }
-int menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start) {
-    (void)hint; (void)cards; (void)n;
+int menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start, int style) {
+    (void)hint; (void)cards; (void)n; (void)style;
     printf("menu: chooser '%s' (no menu in this build): card %d\n", title ? title : "", start); fflush(stdout);
     return start;
 }
