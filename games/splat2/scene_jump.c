@@ -29,6 +29,24 @@ static char g_map[64];      /* the map a jump loads (map_choose) */
 static int g_target = -1, g_log, g_done, g_n = -1;
 static char g_names[MAX_SCENES][32];
 
+/* M001/M002 (2026-11-29/30): the game's "current stage" record [[0x7102cfc000+3976]] holds the map name the scene loads (a
+ * FixedSafeString<256>: vptr +0x48, char* +0x50 -> buffer +0x5c, capacity +0x58) and a flag at +0x40 (1 when a stage is
+ * set: the Plaza has "Fld_Plaza00_Plz", 1). The map loader 0x7100a0cc34 uses TestField00 when it is empty. A jump leaves it
+ * empty, and the scene change itself clears it (0x71000b2054 / 0x71000b2370, from the scene manager; found with
+ * SPLAT_STAGEREC_WATCH=1), so it is written at the jump AND again at the new scene's first Env load (after the clear,
+ * before the map load). */
+static int g_rec_pending;
+static void stage_record_set(const char *when) {
+    uint64_t gp = *(uint64_t *)(uintptr_t)(0x7102cfc000ull + 3976), rec = gp ? *(uint64_t *)(uintptr_t)gp : 0;
+    if (rec && *(uint32_t *)(uintptr_t)(rec + 0x58) == 0x100 && *(uint64_t *)(uintptr_t)(rec + 0x50) == rec + 0x5c) {
+        snprintf((char *)(uintptr_t)(rec + 0x5c), 0x100, "%s", g_map);
+        *(uint64_t *)(uintptr_t)(rec + 0x40) = 1;
+        printf("scene_jump: stage record %llx: map name set to %s (%s)%c", (unsigned long long)rec, g_map, when, 10);
+        if (getenv("SPLAT_STAGEREC_WATCH")) rt_watch_arm(rec + 0x40, 0x30, 24);     /* M001 research: who rewrites it */
+    } else printf("scene_jump: stage record not in the expected layout (%llx): left alone%c", (unsigned long long)rec, 10);
+    fflush(stdout);
+}
+static void env_first_probe(Ctx *c, uint64_t target);
 static int printable(const char *s) {
     MEMORY_BASIC_INFORMATION mi;
     if (!s || (uintptr_t)s < 0x10000 || !VirtualQuery(s, &mi, sizeof mi) || mi.State != MEM_COMMIT) return 0;
@@ -76,15 +94,7 @@ static void reserve_probe(Ctx *c, uint64_t target) {
              * loads (a FixedSafeString<256>: vptr +0x48, char* +0x50 -> buffer +0x5c, capacity +0x58) and a flag at +0x40
              * (1 when a stage is set: the Plaza has "Fld_Plaza00_Plz", 1). A jump leaves it empty (the scene then falls
              * back to the developer map TestField00). Write the real map there, as the normal entry does. */
-            if (g_map[0] && !getenv("SPLAT_SCENE_NOSTAGEREC")) {
-                uint64_t gp = *(uint64_t *)(uintptr_t)(0x7102cfc000ull + 3976), rec = gp ? *(uint64_t *)(uintptr_t)gp : 0;
-                if (rec && *(uint32_t *)(uintptr_t)(rec + 0x58) == 0x100 && *(uint64_t *)(uintptr_t)(rec + 0x50) == rec + 0x5c) {
-                    snprintf((char *)(uintptr_t)(rec + 0x5c), 0x100, "%s", g_map);
-                    *(uint64_t *)(uintptr_t)(rec + 0x40) = 1;
-                    printf("scene_jump: stage record %llx: map name set to %s%c", (unsigned long long)rec, g_map, 10);
-                } else printf("scene_jump: stage record not in the expected layout (%llx): left alone%c", (unsigned long long)rec, 10);
-                fflush(stdout);
-            }
+            if (g_map[0] && !getenv("SPLAT_SCENE_NOSTAGEREC")) { stage_record_set("jump"); g_rec_pending = 1; }
         } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
     }
     if (g_log) { printf("scene_jump: scene change to %u %s\n", id, scene_name(id)); fflush(stdout); }
@@ -188,7 +198,8 @@ static void mapname_probe(Ctx *c, uint64_t target) {
 /* M001 research (SPLAT_ENVLOG=1): the Env/%s.szs loaders 0x71019eea70 / 0x71019ee714 read the name with a c_str()
  * virtual call (returns to 0x71019eeaf0 / 0x71019ee7a4): log the name and the call chain */
 static void envname_probe(Ctx *c, uint64_t target) {
-    (void)target; static int n; if (n++ >= 24) return;
+    env_first_probe(c, target);
+    static int n; if (n++ >= 24) return;
     uint64_t o = c->x[0], p = o ? *(uint64_t *)(uintptr_t)(o + 8) : 0;
     char bt[400]; rt_guest_backtrace(bt, sizeof bt);
     if (n == 1) {      /* the "current stage" record [[0x7102cfc000+3976]]: its string objects (ptr at +8 of each) */
@@ -207,6 +218,10 @@ static void envname_probe(Ctx *c, uint64_t target) {
         }
     }
     printf("scene_jump: envlog: '%s' at %llx, %s%c", safe_str(p), (unsigned long long)c->x[30], bt, 10); fflush(stdout);
+}
+static void env_first_probe(Ctx *c, uint64_t target) {      /* the jumped-to scene's first Env load: stage record again */
+    (void)c; (void)target;
+    if (g_rec_pending && g_target >= 0) { g_rec_pending = 0; stage_record_set("scene start"); }
 }
 static void map_choose(const char *scene) {
     const char *e = getenv("SPLAT_SCENE_MAP");
@@ -234,6 +249,7 @@ void splat2_scene_jump_init(void) {      /* always on: the probe also learns the
     if (w) { printf("scene_jump: start scene %s\n", w); fflush(stdout); }
     if (w) map_choose(w);
     if (getenv("SPLAT_ENVLOG")) { rt_set_call_probe(0x71019eeaf0ull, envname_probe); rt_set_call_probe(0x71019ee7a4ull, envname_probe); }
+    else if (w) rt_set_call_probe(0x71019ee7a4ull, env_first_probe);
     if (getenv("SPLAT_AREALOG") && atoi(getenv("SPLAT_AREALOG"))) fs_set_path_hook(map_hook);      /* E033: also arms the area watch */
     if (getenv("SPLAT_E033PROBE")) rt_set_call_probe(0x710141abb4ull, e033_probe);
 }
