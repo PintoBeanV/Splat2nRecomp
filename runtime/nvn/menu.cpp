@@ -316,6 +316,32 @@ static void status(const char *fmt, ...) {
 }
 static void save(void) { input_profile_set(&g_p); }
 static void reload(void) { input_profile_get(&g_p); g_p_loaded = 1; }
+/* user 2026-11-30: the button hints of the choosers show what is BOUND to a Switch control, drawn in the icon style set
+ * in the Input tab ("Button icons": the game's own prompts use the same rule, games/splat2/prompt_font.c): the first
+ * binding of the prompt set's kind (keyboard/mouse or pad), else the pad's own button at the Switch position, else the
+ * Switch icon. */
+static bool prompt_glyph(int t) {
+    static InputProfile p; static ULONGLONG at;
+    if (!at || GetTickCount64() - at > 1000) { input_profile_get(&p); at = GetTickCount64(); }      /* bindings may change */
+    if (!input_glyph_ready()) return false;
+    int set = input_glyph_prompt_set();
+    for (int i = 0; i < IM_NBIND; i++) {
+        ImSrc b = p.bind[t][i];
+        int pad = b.kind == SRC_PADBTN || b.kind == SRC_PADAXIS;
+        if (!b.kind || pad != (set != GLYPH_KBM)) continue;
+        int got; char buf[48]; uint32_t cp;
+        const char *nm = input_src_glyph_name(b, set == GLYPH_KBM ? -1 : set, &got, buf, sizeof buf);
+        if (nm && got == set && input_glyph_find(set, nm, &cp)) return glyph(set, cp);
+    }
+    if (set != GLYPH_KBM && t >= IM_A && t <= IM_MINUS) {
+        static const char *const xb[] = {"xbox_button_b", "xbox_button_a", "xbox_button_y", "xbox_button_x", "xbox_lb", "xbox_rb", "xbox_lt", "xbox_rt", "xbox_button_menu", "xbox_button_view"};
+        static const char *const ps[] = {"playstation_button_circle", "playstation_button_cross", "playstation_button_triangle", "playstation_button_square", "playstation_trigger_l1",
+                                         "playstation_trigger_r1", "playstation_trigger_l2", "playstation_trigger_r2", "playstation4_button_options", "playstation4_button_share"};
+        uint32_t cp;
+        if (set != GLYPH_SWITCH && input_glyph_find(set, set == GLYPH_PS ? ps[t - IM_A] : xb[t - IM_A], &cp)) return glyph(set, cp);
+    }
+    uint32_t cp; return input_target_glyph(t, &cp) && glyph(GLYPH_SWITCH, cp);
+}
 static bool same_src(ImSrc a, ImSrc b) { return a.kind && a.kind == b.kind && a.code == b.code; }
 static void cap_start(int t, int i) { g_cap_t = t; g_cap_i = i; g_cap_t0 = GetTickCount64(); input_capture_begin(); }
 static void cap_stop(void) { if (g_cap_t >= 0) input_capture_cancel(); g_cap_t = g_cap_i = -1; }
@@ -1065,10 +1091,10 @@ static void draw_pick(int width, int height) {
     {   const MenuCard *c = n ? &g_pk_cards[g_pk_sel] : NULL;
         if (c && c->locked) ImGui::TextColored(WARN, "Locked: beat the level before it first.");
         else ImGui::TextUnformatted(" ");
-        if (!target_glyph(0)) { ImGui::TextUnformatted("A"); ImGui::SameLine(); }
+        if (!prompt_glyph(IM_A)) { ImGui::TextUnformatted("A"); ImGui::SameLine(); }
         ImGui::TextUnformatted("Choose");
         ImGui::SameLine(0.0f, fs * 2.0f);
-        if (!target_glyph(1)) { ImGui::TextUnformatted("B / Esc"); ImGui::SameLine(); }
+        if (!prompt_glyph(IM_B)) { ImGui::TextUnformatted("B / Esc"); ImGui::SameLine(); }
         ImGui::TextUnformatted(g_pk_hint[0] ? g_pk_hint : "Back"); }
     ImGui::End();
     ReleaseSRWLockShared(&g_pk_lock);
