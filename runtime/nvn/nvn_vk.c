@@ -298,6 +298,7 @@ int nvn_vk_init(void *hwnd) {
                                            "VK_EXT_index_type_uint8", "VK_EXT_full_screen_exclusive", "VK_EXT_blend_operation_advanced", "VK_KHR_pipeline_library"};
     VkResult r;
     V.hwnd = hwnd;
+    { void rdoc_load(void); rdoc_load(); }      /* TEST aid (SPLAT_RENDERDOC): before the instance, so RenderDoc's layer is in it */
     V.loader = LoadLibraryA("vulkan-1.dll");
     if (!V.loader) { printf("nvn_vk: vulkan-1.dll cannot be loaded (error %lu): no Vulkan driver on this PC\n", GetLastError()); fflush(stdout); vk_unavailable(); }
 #define X(ret, name, args) name = vk_sym(#name);
@@ -650,3 +651,24 @@ void nvn_vk_selftest_hook(void) {
 }
 
 #include "nvn_vk_draw.c"                                   /* everything that draws (session 2): not a build unit of its own */
+
+/* TEST aid (2026-11-27): RenderDoc in-application API. SPLAT_RENDERDOC=1 loads C:\Program Files\RenderDoc\renderdoc.dll
+ * before the Vulkan instance is made; rdoc_capture(n) then captures the next n frames to logs/rdoc/ (from any thread).
+ * Off by default; game-agnostic. RENDERDOC_API_1_1_2: function table, entries used by index. */
+static void **g_rdoc;
+void rdoc_load(void) {
+    if (!getenv("SPLAT_RENDERDOC") || !atoi(getenv("SPLAT_RENDERDOC"))) return;
+    HMODULE m = LoadLibraryExA("C:/Program Files/RenderDoc/renderdoc.dll", NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!m) { printf("rdoc: renderdoc.dll not loaded (error %lu)\n", GetLastError()); return; }
+    typedef int (*GetAPI)(int, void **);
+    GetAPI ga = (GetAPI)(void *)GetProcAddress(m, "RENDERDOC_GetAPI");
+    if (!ga || !ga(10102, (void **)&g_rdoc) || !g_rdoc) { printf("rdoc: RENDERDOC_GetAPI failed\n"); g_rdoc = NULL; return; }
+    CreateDirectoryA("logs", NULL); CreateDirectoryA("logs/rdoc", NULL);      /* forward slashes: "\r" in a C string is a carriage return */
+    ((void (*)(const char *))g_rdoc[11])("logs/rdoc/splat");          /* SetCaptureFilePathTemplate */
+    printf("rdoc: RenderDoc API loaded; captures go to logs/rdoc\n"); fflush(stdout);
+}
+void rdoc_capture(unsigned n) {
+    if (!g_rdoc) return;
+    ((void (*)(unsigned))g_rdoc[22])(n);                                  /* TriggerMultiFrameCapture */
+    printf("rdoc: capture of the next %u frames requested\n", n); fflush(stdout);
+}

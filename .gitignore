@@ -46,3 +46,6 @@ deps/
 cache/
 bluescreenimage.png
 passlog_*.bmp
+
+# Input recordings for replay perf runs (tools/36): personal play data, kept local
+recordings/

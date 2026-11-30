@@ -23,7 +23,10 @@ typedef struct {
     const char *romfs;         /* host folder behind nn::fs::MountRom */
     const char *dlc_romfs;     /* host folder behind nn::fs::MountAddOnContent (NULL: no add-on content) */
     const char *save_dir;      /* host folder behind nn::fs::MountSaveData (created on demand) */
-    const char *language;      /* nn::oe::GetDesiredLanguage, e.g. "en-US" */
+    const char *language;      /* the system language, e.g. "en-US" */
+    const char *const *supported_languages;   /* the title's languages (its NACP), NULL-terminated; NULL: any. GetDesiredLanguage
+                                                 returns the best of these for `language`, as the system does (en-US -> en-GB on a
+                                                 title without American English) */
     int pl_font_header;           /* nn::pl: font address = 8-byte shared-memory header (older SDKs skip it), else plain TTF */
     const char *sdk_elf;       /* the game's sdk module as ELF (NULL: none): nn:: data imports (constant tables) get its bytes */
 } RtConfig;
@@ -34,6 +37,7 @@ typedef struct {
 } MainLayout;
 extern MainLayout g_main;
 extern RtConfig g_cfg;
+extern volatile int g_autopress_stop;                     /* hle_hid.c; set by hle_fs.c (SPLAT_AUTOPRESS_UNTIL) */
 
 void runtime_init(const RtConfig *cfg);
 void register_imports(const ImportDef *defs, int count);   /* by mangled name; unknown names are ignored (logged) */
@@ -57,9 +61,17 @@ void rt_at_exit(void (*fn)(const char *log_dir));            /* called by report
 void *rt_import_data(const char *name);                     /* placeholder memory of a data import, to fill */
 void rt_write_hang(void);                                   /* hang.txt: thread samples + import ring */
 extern Ctx *g_main_ctx;                                     /* boot.c: the guest main thread's context */
-/* Diagnostic: call fn(c) before the import handler whenever an import is called with return address lr (one probe) */
+/* Diagnostic: call fn(c) before the import handler whenever an import is called with return address lr (up to 4 probes) */
 void rt_set_import_probe(uint64_t lr, void (*fn)(Ctx *c));
+/* Diagnostic: call fn(c, target) before every indirect call (blr) with return address lr (up to 4 probes) */
+void rt_set_call_probe(uint64_t lr, void (*fn)(Ctx *c, uint64_t target));
+int rt_replace_indirect(uint64_t addr, void (*fn)(Ctx *c));    /* indirect calls to addr run fn instead; 0 = unknown function */
+void (*rt_hook_indirect(uint64_t addr, void (*fn)(Ctx *c)))(Ctx *c);   /* as above; returns the previous function (NULL = unknown) */
+void (*rt_guest_fn(uint64_t addr))(Ctx *c);                         /* the lifted function at addr, NULL = unknown */
 void os_dump_regs(FILE *f);                                 /* os_threads.c: E018 registers + list probe */
 void os_dump_threads(FILE *f);                              /* os_threads.c */
 
+int rt_guest_backtrace(char *buf, size_t n);      /* the guest call chain (frame pointers) of the current thread, for logs */
+int rt_guest_called_from(uint64_t ret, int depth);      /* return address in the guest call chain (cheap) */
+void rt_stdout_async(void);                       /* stdout through a pipe + writer thread (printf off the hot path) */
 #endif

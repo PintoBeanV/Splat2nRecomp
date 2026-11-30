@@ -32,7 +32,7 @@ typedef struct {
     int fail; char why[200], failop[40];
     uint32_t cbufs, in_attr, out_attr, tex_units, clip_out, ssbos;
     uint8_t regs[256], preds[8], in_comp[32], in_mode[32];
-    int uses_gmem, uses_gstore, uses_cc, uses_layer_out, uses_vp_out, uses_psize, uses_lmem, insns, blocks, any_jump, uses_alpha;
+    int uses_shfl; int uses_gmem, uses_gstore, uses_cc, uses_layer_out, uses_vp_out, uses_psize, uses_lmem, insns, blocks, any_jump, uses_alpha;
     uint8_t *reach, *leader;
     const uint8_t *base;                      /* instruction word 0 (a scheduling word) */
     uint32_t gubos;                           /* compute: uniform buffers reached through global memory */
@@ -46,6 +46,7 @@ typedef struct {
     uint16_t *stk_of;
     char ring[24][1200]; int ri;
     char exitcode[4096];
+    int any_brx, jbrk; unsigned nback, back_lo[256], back_hi[256];      /* Splat2PC: structured mode (mx_struct) */
     unsigned lmem_words, ssbo_word0;
     struct { uint8_t unit, shadow; uint16_t binding; char type[24]; } smp[64]; int nsmp;      /* target 1: named samplers used (SMP) */
 } Mx;
@@ -730,6 +731,44 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         emit(e, "%s = %s;", DST, v);
         break;
     }
+    case MXOP_FSWZADD: {   /* E037 (2026-11-29): quad swizzle add (as Ryujinx InstFswzadd / Helper_SwizzleAdd): per quad lane, a 2-bit
+                            * entry of the 8-bit PnWord picks x*{1,-1,1,0} + y*{1,1,-1,1}. Mission 2's water wave pass. */
+        unsigned pn = (unsigned)MXB(i, 28, 8);
+        int ndv = (int)MXB(i, 38, 1), cc = (int)MXB(i, 47, 1);
+        const char *lane;
+        if (e->in->target != 1) lane = "0u";
+        else { e->uses_shfl = 1; lane = "(gl_SubgroupInvocationID & 3u)"; }
+        (void)ndv;
+        emit(e, "uint sidx = (%uu >> (%s * 2u)) & 3u; float sxl = sidx == 1u ? -1.0 : sidx == 3u ? 0.0 : 1.0, syl = sidx == 2u ? -1.0 : 1.0;", pn, lane);
+        fres(e, i, S(e, "(F(%s) * sxl + F(%s) * syl)", A8, R20), 0, cc);
+        break;
+    }
+    case MXOP_SHFL: {      /* E037 (2026-11-29): warp shuffle (Mission 2's water wave textures). Encoding and semantics as Ryujinx
+                            * InstShfl / InstEmitShuffle: b = lane operand (imm5 at 20 or Rb), c = clamp | segment mask << 8
+                            * (imm13 at 34 or Rc), mode IDX/UP/DOWN/BFLY, predicate = the source lane was in range. */
+        int bimm = (int)MXB(i, 28, 1), cimm = (int)MXB(i, 29, 1);
+        unsigned mode = (unsigned)MXB(i, 30, 2), bv = (unsigned)MXB(i, 20, 5), cv = (unsigned)MXB(i, 34, 13);
+        const char *pd = PD(e, MXB(i, 48, 3)), *dst = MXB(i, 0, 8) != 255 ? DST : NULL;
+        if (e->in->target != 1) { if (dst) emit(e, "%s = %s;", dst, A8); if (pd) emit(e, " %s = true;", pd); break; }      /* OpenGL back end: no shuffle */
+        e->uses_shfl = 1;
+        if (mode == 3 && bimm && cimm && bv >= 1 && bv <= 3 && (cv & 0x1f) == 3 && ((cv >> 8) & 0x1f) == 0x1c) {
+            /* quad butterfly (the common derivative-style exchange): the quad ops include helper invocations */
+            emit(e, "uint sv = %s(%s);", bv == 1 ? "subgroupQuadSwapHorizontal" : bv == 2 ? "subgroupQuadSwapVertical" : "subgroupQuadSwapDiagonal", A8);
+            if (dst) emit(e, " %s = sv;", dst);
+            if (pd) emit(e, " %s = true;", pd);
+            break;
+        }
+        emit(e, "uint sa = %s, sb = (%s) & 31u, sc = %s, sl = gl_SubgroupInvocationID & 31u, sbase = gl_SubgroupInvocationID & ~31u;", A8, bimm ? S(e, "%uu", bv) : R20, cimm ? S(e, "%uu", cv) : R39);
+        emit(e, " uint sseg = (sc >> 8) & 31u, smin = sl & sseg, smax = smin | ((sc & 31u) & ~sseg), ss; bool sok;");
+        if (mode == 0) emit(e, " ss = (sb & ~sseg) | smin; sok = ss <= smax;");
+        else if (mode == 1) emit(e, " ss = sl - sb; sok = int(ss) >= int(smin);");
+        else if (mode == 2) emit(e, " ss = sl + sb; sok = ss <= smax;");
+        else emit(e, " ss = sl ^ sb; sok = ss <= smax;");
+        emit(e, " uint sv = subgroupShuffle(sa, sbase | (ss & 31u));");
+        if (dst) emit(e, " %s = sok ? sv : sa;", dst);
+        if (pd) emit(e, " %s = sok;", pd);
+        break;
+    }
     case MXOP_VOTE: {
         const char *p = PR(e, MXB(i, 39, 3), (int)MXB(i, 42, 1)), *f = MXB(i, 48, 2) == 0 ? "allInvocationsARB" : MXB(i, 48, 2) == 1 ? "anyInvocationARB" : "allInvocationsEqualARB";
         emit(e, "bool vp = %s;", p);
@@ -1333,13 +1372,13 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         unsigned tgt = (unsigned)((int)pc + 1 + off / 8);
         if ((tgt & 3) == 0) tgt++;
         if (MXB(i, 0, 5) == 0 || MXB(i, 0, 5) == 28) break;       /* never taken (the analysis did not follow it either) */
-        emit(e, "if (%s) { pc = %uu; continue; }", FLOW(e, MXB(i, 0, 5)), tgt);
+        emit(e, "if (%s) { pc = %uu; %s; }", FLOW(e, MXB(i, 0, 5)), tgt, e->jbrk ? "break" : "continue");
         break;
     }
     case MXOP_SYNC: case MXOP_BRK: case MXOP_CONT:
         if (MXB(i, 0, 5) == 0 || MXB(i, 0, 5) == 28) break;
         if (!e->jt[pc]) { fail(e, mx_op_name[op], "%s without a matching token at word %u", mx_op_name[op], pc); break; }
-        emit(e, "if (%s) { pc = %uu; continue; }", FLOW(e, MXB(i, 0, 5)), e->jt[pc]);
+        emit(e, "if (%s) { pc = %uu; %s; }", FLOW(e, MXB(i, 0, 5)), e->jt[pc], e->jbrk ? "break" : "continue");
         break;
     case MXOP_BRX: {
         int off = (int)(MXB(i, 20, 24) << 8) >> 8;
@@ -1436,6 +1475,7 @@ static void analyze(Mx *e) {
                 if (ft == 0 || ft == 28) continue;                   /* flow test never true */
                 if (tgt >= e->words) { fail(e, "BRA", "branch target %u outside the code", tgt); break; }
                 e->leader[tgt] = 1; e->any_jump = 1;
+                if (tgt <= pc) { if (e->nback < 256) { e->back_lo[e->nback] = tgt; e->back_hi[e->nback] = pc; } e->nback++; }
                 if (nw >= cap) break;
                 wpc[nw] = tgt; wst[nw++] = (uint16_t)sid;
                 if (always && ft == 15) break;
@@ -1451,6 +1491,7 @@ static void analyze(Mx *e) {
                 unsigned tgt = s.tgt[k];
                 s.n = k;
                 e->jt[pc] = tgt; e->leader[tgt] = 1; e->any_jump = 1;
+                if (tgt <= pc) { if (e->nback < 256) { e->back_lo[e->nback] = tgt; e->back_hi[e->nback] = pc; } e->nback++; }
                 if (tgt >= e->words) { fail(e, mx_op_name[op], "target outside the code"); break; }
                 if (nw >= cap) break;
                 wpc[nw] = tgt; wst[nw++] = (uint16_t)stk_id(e, &s);
@@ -1466,7 +1507,7 @@ static void analyze(Mx *e) {
                     e->leader[tg[k]] = 1;
                     if (nw < cap) { wpc[nw] = tg[k]; wst[nw++] = (uint16_t)sid; }
                 }
-                e->any_jump = 1;
+                e->any_jump = 1; e->any_brx = 1;
                 if (always && ft == 15) break;
                 continue;
             }
@@ -1505,7 +1546,29 @@ static const char *const k_prelude =
  * (assumed Maxwell behaviour when writing small float formats; AMD keeps them: NaN/Inf specks in the R11G11B10F scene
  * smeared by bloom over the whole picture). =0: the old text (and its cached stages). */
 static int frag_finite(void) { static int v = -1; if (v < 0) { const char *e = getenv("SPLAT_FRAG_FINITE"); v = e ? atoi(e) != 0 : 1; } return v; }
-unsigned mx_translate_variant(void) { return (unsigned)frag_finite() | (unsigned)mx_nan() << 1; }
+/* Splat2PC (2026-11-27, perf): SPLAT_MX_STRUCT (default 0 = the dispatcher; 1 = loop-free stages structured, 2 = all). A stage with jumps was one loop around a switch on the program
+ * counter: the GPU compiler could optimise nothing across its cases (run 152: two such fragment stages = 46 % of a frame's
+ * GPU time, 370 KB of SPIR-V each, ~10 s of AMD compile). Now, without BRX: its blocks in program order, each run when
+ * "pc" names it ("if (pc == K) { do { ... } while (false); }": a jump's "continue" leaves the block), a do-while only
+ * around the words that backward jumps span. The driver turns the constant pc stores into plain branches. */
+static int mx_struct(void) { static int v = -1; if (v < 0) { const char *e = getenv("SPLAT_MX_STRUCT"); v = e ? atoi(e) : 0; } return v; }      /* OFF by default: runs 155-162 lost the device (AMD, frame ~575; open, see ERRORS.md E025) */
+/* TEST (bisection of a device loss): SPLAT_MX_STRUCT_PICK=<bits>:<value> structures only the stages whose code hash has
+ * (hash & ((1 << bits) - 1)) == value; logged per stage as "mx_struct_pick: <stage> <hash>" */
+static unsigned g_pick_bits, g_pick_val; static int g_pick_on = -1;
+static void mx_pick_init(void) { if (g_pick_on < 0) { const char *e = getenv("SPLAT_MX_STRUCT_PICK"); g_pick_on = e && sscanf(e, "%u:%u", &g_pick_bits, &g_pick_val) == 2; } }
+static int mx_struct_stage_ok(int stage) {      /* TEST: SPLAT_MX_STRUCT_STAGE=v / f: only vertex / fragment stages */
+    const char *e = getenv("SPLAT_MX_STRUCT_STAGE"); if (!e) return 1;
+    return (stage == MX_VERTEX && strchr(e, 'v')) || (stage == MX_FRAGMENT && strchr(e, 'f'));
+}
+static int mx_struct_pick(const uint8_t *base, unsigned words, int stage) {
+    mx_pick_init(); if (!g_pick_on) return 1;
+    { const char *ps = getenv("SPLAT_MX_STRUCT_PICK_STAGE"); if (ps && !((stage == MX_VERTEX && *ps == 'v') || (stage == MX_FRAGMENT && *ps == 'f'))) return 1; }
+    uint64_t h = 0xcbf29ce484222325ULL; for (size_t k = 0; k < (size_t)words * 8; k++) { h ^= base[k]; h *= 0x100000001b3ULL; }
+    int on = (h & ((1ull << g_pick_bits) - 1)) == g_pick_val;
+    if (on) printf("mx_struct_pick: %016llx %s\n", (unsigned long long)h, stage == MX_VERTEX ? "vertex" : "fragment");
+    return on;
+}
+unsigned mx_translate_variant(void) { return (unsigned)frag_finite() | (unsigned)mx_nan() << 1 | 1u << 4 | (unsigned)(mx_struct() & 3) << 5 | (mx_pick_init(), g_pick_on > 0 ? ((g_pick_bits * 31u + g_pick_val) & 0xffu) << 8 | 1u << 16 : 0u) | (getenv("SPLAT_MX_STRUCT_STAGE") ? (getenv("SPLAT_MX_STRUCT_STAGE")[0] == 'v' ? 1u : 2u) << 17 : 0u) | (getenv("SPLAT_MX_STRUCT_PICK_STAGE") ? (getenv("SPLAT_MX_STRUCT_PICK_STAGE")[0] == 'v' ? 1u : 2u) << 19 : 0u); }      /* bit 4: E022 (integer targets skip the finite clamp) */
 int mx_translate(const MxIn *in, MxOut *out) {
     Mx *e = calloc(1, sizeof *e);
     char *res = NULL;
@@ -1546,7 +1609,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
                 else n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "0.0%s", k < 3 ? ", " : "");
             }
             n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "); ");
-            if (frag_finite()) n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "frag%u = clamp(mix(frag%u, vec4(0.0), isnan(frag%u)), vec4(-65504.0), vec4(65504.0)); ", rt, rt, rt);
+            if (frag_finite()) { e->uses_alpha = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "if ((mx_alpha.x & %uu) == 0u) frag%u = clamp(mix(frag%u, vec4(0.0), isnan(frag%u)), vec4(-65504.0), vec4(65504.0)); ", 0x100u << rt, rt, rt, rt); }      /* E022: not for integer targets (bit 8 + rt of mx_alpha.x, set per draw): their raw bits pass */
             if (rt == 0) { e->uses_alpha = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "if (!mx_alpha_ok(frag0.a)) discard; "); }
         }
         if (flags & 1) { e->regs[reg] = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "gl_SampleMask[0] = int(r%u); ", reg); }
@@ -1555,11 +1618,34 @@ int mx_translate(const MxIn *in, MxOut *out) {
     }
 
     if (!e->fail) analyze(e);
+    int st = e->any_jump && !e->any_brx && e->nback <= 256 && mx_struct() && (mx_struct() >= 2 || e->nback == 0) && (in->stage == MX_VERTEX || in->stage == MX_FRAGMENT) && mx_struct_stage_ok(in->stage) && mx_struct_pick(e->base, e->words, in->stage);      /* 1: loop-free stages only; 2: also stages with loops */
+    unsigned rlo[256], rhi[256], nr = 0;                  /* structured mode: merged ranges spanned by backward jumps */
+    if (st) for (unsigned k = 0; k < e->nback; k++) { rlo[nr] = e->back_lo[k]; rhi[nr] = e->back_hi[k]; nr++; }
+    for (int again = 1; again; ) {                        /* merge until disjoint */
+        again = 0;
+        for (unsigned a = 0; a < nr && !again; a++) for (unsigned b = a + 1; b < nr; b++) if (rlo[a] <= rhi[b] && rhi[a] >= rlo[b]) {
+            if (rlo[b] < rlo[a]) rlo[a] = rlo[b];
+            if (rhi[b] > rhi[a]) rhi[a] = rhi[b];
+            rlo[b] = rlo[nr - 1]; rhi[b] = rhi[nr - 1]; nr--; again = 1; break;
+        }
+    }
+    int inblk = 0, inreg = -1;
+    e->jbrk = st;                                         /* structured: a jump leaves its block with "break" (not "continue": run 156, device lost) */
     for (unsigned pc = 1; pc < e->words && !e->fail; pc++) {
         if (!e->reach[pc]) continue;
-        if (e->leader[pc] && e->any_jump) { emit(e, "case %uu:\n", pc); e->blocks++; }
+        if (e->leader[pc] && e->any_jump) {
+            if (!st) { emit(e, "case %uu:\n", pc); e->blocks++; }
+            else {
+                if (inblk) emit(e, "pc = %uu; } while (false); }\n", pc);
+                if (inreg >= 0 && pc > rhi[inreg]) { emit(e, "} while (pc <= %uu);\n", rhi[inreg]); inreg = -1; }
+                if (inreg < 0) for (unsigned j = 0; j < nr; j++) if (pc >= rlo[j] && pc <= rhi[j]) { emit(e, "do {\n"); inreg = (int)j; break; }
+                emit(e, "if (pc == %uu) { do {\n", pc); inblk = 1; e->blocks++;
+            }
+        }
         insn(e, pc, MXW(pc));
     }
+    if (st && inblk) emit(e, "pc = 0xffffffffu; } while (false); }\n");
+    if (st && inreg >= 0) emit(e, "} while (pc <= %uu);\n", rhi[inreg]);
     if (e->fail) {
         snprintf(out->why, sizeof out->why, "%s", e->why);
         snprintf(out->op, sizeof out->op, "%s", e->failop);
@@ -1579,6 +1665,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
         emit(&h, "#version 460 compatibility\n#extension GL_ARB_bindless_texture : require\n#extension GL_NV_gpu_shader5 : enable\n#extension GL_ARB_gpu_shader_int64 : enable\n"
                  "#extension GL_ARB_shader_ballot : enable\n#extension GL_ARB_shader_group_vote : enable\n#extension GL_EXT_texture_shadow_lod : enable\n");
         if (e->uses_layer_out || e->uses_vp_out) emit(&h, "#extension GL_ARB_shader_viewport_layer_array : require\n");
+        if (e->uses_shfl) emit(&h, "#extension GL_KHR_shader_subgroup_basic : require\n#extension GL_KHR_shader_subgroup_shuffle : require\n#extension GL_KHR_shader_subgroup_quad : require\n");      /* E037: SHFL */
         emit(&h, "%s", k_prelude);
         if (vk && in->stage == MX_FRAGMENT && in->screen_scale && e->uses_fcs) emit(&h, "layout(push_constant) uniform MXPC { uvec2 mx_alpha; float mx_point_size; float mx_fcs; };\n");      /* track O */
         else
@@ -1623,7 +1710,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
             for (unsigned n = 0; n < 8; n++) if ((omap >> (n * 4)) & 15) emit(&h, "layout(location = %u) out vec4 frag%u;\n", n, n);
             if (e->uses_alpha) {
                 if (!vk) emit(&h, "layout(location = 0) uniform uvec2 mx_alpha;\n");
-                emit(&h, "bool mx_alpha_ok(float a) { uint f = mx_alpha.x; float r = F(mx_alpha.y);\n"
+                emit(&h, "bool mx_alpha_ok(float a) { uint f = mx_alpha.x & 0xffu; float r = F(mx_alpha.y);\n"
                          "  return f == 0u || f >= 8u ? true : f == 1u ? false : f == 2u ? a < r : f == 3u ? a == r : f == 4u ? a <= r : f == 5u ? a > r : f == 6u ? a != r : a >= r; }\n");
             }
         }
@@ -1666,7 +1753,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
         any = 0;
         for (unsigned p = 0; p < 7; p++) if (e->preds[p]) { emit(&h, "%s p%u = false", any ? "," : " bool", p); any = 1; }
         if (any) emit(&h, ";\n");
-        if (e->any_jump) emit(&h, " uint pc = 1u;\n for (;;) { switch (pc) {\n");
+        if (e->any_jump) emit(&h, st ? " uint pc = 1u;\n" : " uint pc = 1u;\n for (;;) { switch (pc) {\n");
         const char *vertex_entry = !(vk && in->stage == MX_VERTEX) ? "" :
             in->depth_minus_w ? "\nvoid main() { mx_vertex_main(); gl_Position = mx_position; gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5; }\n"
                               : "\nvoid main() { mx_vertex_main(); gl_Position = mx_position; }\n";      /* Splat2PC: depth_minus_w */
@@ -1675,7 +1762,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
         memcpy(res, h.s, h.len);
         memcpy(res + h.len, e->s, e->len);
         size_t n = h.len + e->len;
-        if (e->any_jump) n += (size_t)sprintf(res + n, " default: %s return;\n } }\n}\n", e->exitcode);
+        if (e->any_jump && !st) n += (size_t)sprintf(res + n, " default: %s return;\n } }\n}\n", e->exitcode);
         else n += (size_t)sprintf(res + n, " %s\n}\n", e->exitcode);
         n += (size_t)sprintf(res + n, "%s", vertex_entry);
         res[n] = 0;

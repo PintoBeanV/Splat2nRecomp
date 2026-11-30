@@ -37,9 +37,17 @@ typedef struct Voice {
     uint32_t rate; float pitch; double pos;           /* position inside the head buffer, in samples */
     uint64_t played;
     uint64_t q[64]; int qh, qn;                       /* appended WaveBuffer pointers (ring) */
+    int32_t qlen[64]; uint8_t qloop[64];              /* E034: their sample count and loop flag, COPIED at append (the game reuses the struct) */
     uint64_t rel[64]; int rh, rn;                     /* released, not yet fetched */
     uint64_t pool_addr, pool_size; int pool_state;    /* memory pools use the same record */
+    int starved; uint64_t appended, released_n;       /* SPLAT_AUDIOLOG */
 } Voice;
+/* SPLAT_AUDIOLOG=1 (2026-11-28, E034 news never ends): long voices (streams) in audio.log: stops, running dry, a summary
+ * every 5 s. Only voices that have played 1 s or more, so sound effects do not flood the log. */
+static int g_alog = -1;
+static int alog_on(void) { if (g_alog < 0) g_alog = getenv("SPLAT_AUDIOLOG") && atoi(getenv("SPLAT_AUDIOLOG")); return g_alog; }
+#define VSEC(v) ((double)(v)->played / (double)((v)->rate ? (v)->rate : 48000))
+
 static Voice *g_tab[1024];
 static Voice *rec(uint64_t key) {
     unsigned h = (unsigned)((key >> 3) * 2654435761u) & 1023;
@@ -96,21 +104,59 @@ static void r_start(Ctx *c) { g_running = 1; RET(0); }
 static void r_stop(Ctx *c) { g_running = 0; }
 static void r_update(Ctx *c) {                        /* one frame of playback for every Started voice */
     AcquireSRWLockExclusive(&g_lock);
+    {   /* 2026-11-28 (news segment never ends): updates per second vs the 200 the hardware does (240 samples at 48 kHz) */
+        static LARGE_INTEGER t0, fq; static long long n0, n;
+        LARGE_INTEGER now; QueryPerformanceCounter(&now); n++;
+        if (!t0.QuadPart) { QueryPerformanceFrequency(&fq); t0 = now; n0 = n; }
+        double dt = (double)(now.QuadPart - t0.QuadPart) / (double)fq.QuadPart;
+        if (dt >= 10.0) { rt_log("audio", "renderer updates: %.1f per second (hardware: %.1f)", (double)(n - n0) / dt, (double)g_rate / (double)g_frame); t0 = now; n0 = n; }
+    }
+    /* 2026-11-28: advance by the real time since the last update, not one frame per update: the game's audio thread got
+     * only ~187 of the 200 updates a second, so streams (the news segment is timed by STRM_News) ran 6.5 % slow.
+     * Capped at 4 frames so a stall (debugger, load) does not skip a stream ahead. SPLAT_AUDIO_PERUPDATE=1: old way. */
+    static LARGE_INTEGER last, qf; static int perupd = -1;
+    if (perupd < 0) { perupd = getenv("SPLAT_AUDIO_PERUPDATE") && atoi(getenv("SPLAT_AUDIO_PERUPDATE")); QueryPerformanceFrequency(&qf); }
+    LARGE_INTEGER tnow; QueryPerformanceCounter(&tnow);
+    double frames = 1.0;
+    static int lock = -1; static double gt_last = -1;      /* input replay: audio follows the game's frame clock, not the wall clock */
+    if (lock < 0) lock = getenv("SPLAT_INPUT_REPLAY") || getenv("SPLAT_INPUT_RECORD") || getenv("SPLAT_AUDIO_GAMECLOCK");
+    if (lock) { double nvn_front_game_time(void); double gt = nvn_front_game_time();
+        frames = gt_last < 0 ? 1.0 : (gt - gt_last) * (double)g_rate / (double)g_frame; if (frames > 16.0) frames = 16.0; if (frames < 0) frames = 0; gt_last = gt; }
+    else if (!perupd && last.QuadPart) { frames = (double)(tnow.QuadPart - last.QuadPart) / (double)qf.QuadPart * (double)g_rate / (double)g_frame; if (frames > 4.0) frames = 4.0; }
+    last = tnow;
     for (int i = 0; i < g_nvoices; i++) {
         Voice *v = g_voices[i];
         if (!v->valid || v->state != 0) continue;
-        double adv = (double)g_frame * v->pitch * (double)(v->rate ? v->rate : g_rate) / (double)g_rate;
-        v->played += (uint64_t)adv;
+        double adv = frames * (double)g_frame * v->pitch * (double)(v->rate ? v->rate : g_rate) / (double)g_rate;
+        v->played += (uint64_t)(adv + 0.5);
         while (adv > 0 && v->qn) {
             uint64_t wb = v->q[v->qh];
-            int32_t len = (int32_t)rd32(wb + 20) - (int32_t)rd32(wb + 16);
-            if (rd8(wb + 24)) { v->pos = 0; break; }  /* loop: plays forever, never released */
+            int32_t len = v->qlen[v->qh];
+            if (v->qloop[v->qh]) { v->pos = 0; break; }  /* loop: plays forever, never released */
             if (len <= 0 || v->pos + adv >= len) {
                 adv -= len > 0 ? len - v->pos : 0;
                 v->pos = 0;
                 v->qh = (v->qh + 1) & 63; v->qn--;
                 if (v->rn < 64) { v->rel[(v->rh + v->rn) & 63] = wb; v->rn++; }
+                v->released_n++;
             } else { v->pos += adv; adv = 0; }
+        }
+        if (!v->qn && !v->starved) { v->starved = 1;
+            if (alog_on() && VSEC(v) >= 1.0) rt_log("audio", "voice %llx: ran dry (no buffers queued) after %.2f s played, %llu appended", (unsigned long long)v->key, VSEC(v), (unsigned long long)v->appended); }
+    }
+    if (alog_on()) {
+        static LARGE_INTEGER ts; LARGE_INTEGER tn; QueryPerformanceCounter(&tn);
+        if (!ts.QuadPart) ts = tn;
+        if ((double)(tn.QuadPart - ts.QuadPart) / (double)qf.QuadPart >= 5.0) {
+            ts = tn; int started = 0, dry = 0;
+            for (int i = 0; i < g_nvoices; i++) { Voice *v = g_voices[i]; if (v->valid && v->state == 0) { started++; dry += v->starved; } }
+            rt_log("audio", "summary: %d voices started, %d of them dry; long ones:", started, dry);
+            for (int i = 0; i < g_nvoices; i++) { Voice *v = g_voices[i];
+                if (v->valid && v->state == 0 && VSEC(v) >= 5.0)
+                {   uint64_t hb = v->qn ? v->q[v->qh] : 0;
+                    rt_log("audio", "  voice %llx: %.1f s played, rate %u, pitch %.3f, queued %d, appended %llu, released %llu, fetched-pending %d%s; head buffer: samples %d..%d loop %d end-of-stream %d, at %.0f",
+                           (unsigned long long)v->key, VSEC(v), v->rate, v->pitch, v->qn, (unsigned long long)v->appended, (unsigned long long)v->released_n, v->rn, v->starved ? " DRY" : "",
+                           0, hb ? v->qlen[v->qh] : 0, hb ? v->qloop[v->qh] : 0, hb ? rd8(hb + 25) : 0, v->pos); } }
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -156,6 +202,9 @@ static void v_valid(Ctx *c) { AcquireSRWLockExclusive(&g_lock); int ok = rec(A0)
 static void v_set_state(Ctx *c) {
     AcquireSRWLockExclusive(&g_lock);
     Voice *v = rec(A0);
+    if (alog_on() && v->state != (int)A1 && VSEC(v) >= 1.0)
+        rt_log("audio", "voice %llx: state %d -> %d after %.2f s played (rate %u, pitch %.3f, %d buffers queued, %llu appended, %llu released)",
+               (unsigned long long)v->key, v->state, (int)A1, VSEC(v), v->rate, v->pitch, v->qn, (unsigned long long)v->appended, (unsigned long long)v->released_n);
     v->state = (int)A1;
     if (v->state == 1) {                              /* stopped: every queued buffer is released */
         while (v->qn) { if (v->rn < 64) { v->rel[(v->rh + v->rn) & 63] = v->q[v->qh]; v->rn++; } v->qh = (v->qh + 1) & 63; v->qn--; }
@@ -169,7 +218,11 @@ static void v_append(Ctx *c) {                        /* (voice, const WaveBuffe
     AcquireSRWLockExclusive(&g_lock);
     Voice *v = rec(A0);
     int ok = v->qn < 64;
-    if (ok) { v->q[(v->qh + v->qn) & 63] = A1; v->qn++; }
+    if (alog_on()) { static int nd; if (nd++ < 12) { char hx[200]; int o = 0; for (int k = 0; k < 48; k += 4) o += snprintf(hx + o, sizeof hx - o, "%08x ", rd32(A1 + k));
+        rt_log("audio", "WaveBuffer %llx (voice %llx rate %u): %s", (unsigned long long)A1, (unsigned long long)A0, v->rate, hx); } }
+    if (ok) { int qi = (v->qh + v->qn) & 63; v->q[qi] = A1; v->qlen[qi] = (int32_t)rd32(A1 + 20) - (int32_t)rd32(A1 + 16); v->qloop[qi] = rd8(A1 + 24); v->qn++; v->appended++;
+        if (v->starved && alog_on()) rt_log("audio", "voice %llx: buffers again after running dry (%.2f s played)", (unsigned long long)v->key, VSEC(v));
+        v->starved = 0; }
     ReleaseSRWLockExclusive(&g_lock);
     RET(ok);
 }

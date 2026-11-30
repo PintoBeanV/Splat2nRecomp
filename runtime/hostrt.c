@@ -2,6 +2,8 @@
  * Host runtime (game-agnostic): image loader + relocation, indirect-call dispatch, import dispatch with an
  * unimplemented tracker, traps and the crash report. Ported and trimmed from OpenSmash-Ultimate/ssbu-recomp
  * runtime/hostrt.c (GPL-3.0). The main layout comes from the ELF (program headers + dynamic section). */
+#include <io.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,22 +30,39 @@ static FILE *open_log(const char *name) {
     if (!f) { fprintf(stderr, "cannot write %s\n", p); exit(1); }
     return f;
 }
+static int g_log_sync = -1;
+static DWORD WINAPI log_flusher(LPVOID p);
 static FILE *chan_file(const char *chan) {
     for (int i = 0; i < g_nchan; i++) if (!strcmp(g_chan[i].name, chan)) return g_chan[i].f;
     if (g_nchan == MAX_CHAN) return g_summary;
     char n[32];
     snprintf(n, sizeof n, "%s.log", chan);
     strncpy(g_chan[g_nchan].name, chan, 15);
-    return g_chan[g_nchan++].f = open_log(n);
+    FILE *nf = open_log(n);
+    if (nf && nf != g_summary && !g_log_sync) setvbuf(nf, NULL, _IOFBF, 1 << 16);
+    return g_chan[g_nchan++].f = nf;
+}
+/* 2026-11-28 (perf): a log line no longer flushes its file (every file the game opened, e.g. a sound bank mid-game, cost a
+ * disk write on the game thread under this lock). A background thread flushes once a second; exits and crashes flush all
+ * (report_and_exit). SPLAT_LOG_SYNC=1: flush every line, as before. */
+static DWORD WINAPI log_flusher(LPVOID p) {
+    (void)p;
+    for (;;) {
+        Sleep(1000);
+        EnterCriticalSection(&g_log_lock);
+        for (int i = 0; i < g_nchan; i++) if (g_chan[i].f) fflush(g_chan[i].f);
+        LeaveCriticalSection(&g_log_lock);
+    }
 }
 static void vlog(int warn, const char *chan, const char *fmt, va_list ap) {
     char line[1024];
     vsnprintf(line, sizeof line, fmt, ap);
     Ctx *c = current_ctx();
     EnterCriticalSection(&g_log_lock);
+    if (g_log_sync < 0) { const char *e = getenv("SPLAT_LOG_SYNC"); g_log_sync = e && atoi(e); if (!g_log_sync) CloseHandle(CreateThread(NULL, 0, log_flusher, NULL, 0, NULL)); }
     FILE *f = chan_file(chan);
     if (c) fprintf(f, "[%llx] %s\n", (unsigned long long)c->fn, line); else fprintf(f, "%s\n", line);
-    fflush(f);
+    if (g_log_sync || warn) fflush(f);
     if (warn) {
         if (c) fprintf(g_summary, "%s: %s  (guest fn %llx, lr %llx)\n", chan, line, (unsigned long long)c->fn, (unsigned long long)c->x[30]);
         else fprintf(g_summary, "%s: %s\n", chan, line);
@@ -80,6 +99,21 @@ static void (*lookup_guest(uint64_t addr))(Ctx *) {
     for (unsigned h = fn_hash(addr) & g_fn_mask;; h = (h + 1) & g_fn_mask) {
         if (g_fn_hash[h].addr == addr) return g_fn_hash[h].fn;
         if (!g_fn_hash[h].addr) return NULL;
+    }
+}
+/* rt_replace_indirect(addr, fn): indirect calls to the guest function at addr run fn instead (a game's own fix-ups;
+ * direct calls inside the recompiled code are not affected). Returns 0 when addr is not a known function. */
+/* rt_hook_indirect: as rt_replace_indirect, but returns the function that ran before (the wrapper calls it); NULL = unknown.
+ * rt_guest_fn: the lifted function at addr (to call a game function from host code), NULL = unknown. */
+void (*rt_hook_indirect(uint64_t addr, void (*fn)(Ctx *)))(Ctx *) {
+    void (*old)(Ctx *) = lookup_guest(addr);
+    return old && rt_replace_indirect(addr, fn) ? old : NULL;
+}
+void (*rt_guest_fn(uint64_t addr))(Ctx *) { return lookup_guest(addr); }
+int rt_replace_indirect(uint64_t addr, void (*fn)(Ctx *)) {
+    for (unsigned h = fn_hash(addr) & g_fn_mask;; h = (h + 1) & g_fn_mask) {
+        if (g_fn_hash[h].addr == addr) { g_fn_hash[h].fn = fn; return 1; }
+        if (!g_fn_hash[h].addr) return 0;
     }
 }
 static int cmp_host(const void *a, const void *b) {
@@ -150,10 +184,10 @@ uint64_t main_export(const char *name) {
     return 0;
 }
 
-static uint64_t g_probe_lr = ~0ULL; static void (*g_probe_fn)(Ctx *c);
-void rt_set_import_probe(uint64_t lr, void (*fn)(Ctx *c)) { g_probe_fn = fn; g_probe_lr = lr; }
+static uint64_t g_probe_lr[4] = {~0ULL, ~0ULL, ~0ULL, ~0ULL}; static void (*g_probe_fn[4])(Ctx *c); static int g_probe_n;
+void rt_set_import_probe(uint64_t lr, void (*fn)(Ctx *c)) { if (g_probe_n < 4) { g_probe_fn[g_probe_n] = fn; g_probe_lr[g_probe_n++] = lr; } }
 void host_import(Ctx *c, int sym) {
-    if (c->x[30] == g_probe_lr && g_probe_fn) g_probe_fn(c);
+    for (int pi = 0; pi < g_probe_n; pi++) if (c->x[30] == g_probe_lr[pi]) g_probe_fn[pi](c);
     uint64_t from = c->x[30] - 4;
     LONG64 n = InterlockedIncrement64(&g_import_calls[sym]);
     LONG p = InterlockedIncrement(&g_ring_pos) % RING;
@@ -193,10 +227,29 @@ static int readable(uint64_t a) {
     return a && VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) && mi.State == MEM_COMMIT &&
            !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && a + 8 <= (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize;
 }
+/* Diagnostic: rt_set_call_probe(lr, fn): fn(c, target) runs before every indirect call whose return address is lr
+ * (up to 8 probes; one compare per indirect call when none is set) */
+static uint64_t g_cp_lr[8]; static void (*g_cp_fn[8])(Ctx *, uint64_t); static int g_cp_n;
+void rt_set_call_probe(uint64_t lr, void (*fn)(Ctx *, uint64_t)) { if (g_cp_n < 8) { g_cp_lr[g_cp_n] = lr; g_cp_fn[g_cp_n++] = fn; } }
 void call_indirect(Ctx *c, uint64_t addr) {
     if (addr - GUEST_BASE < g_main.image_size) {
         void (*fn)(Ctx *) = lookup_guest(addr);
         if (!fn) guest_trap("indirect call to an address that is not a known function", addr);
+        for (int i = 0; i < g_cp_n; i++) if (c->x[30] == g_cp_lr[i]) g_cp_fn[i](c, addr);
+        {   /* Diagnostic: SPLAT_TARGETPROBE=<hex addr>: the guest call chain (frame records) of the first 4 indirect calls to it */
+            static uint64_t tp = 1; static volatile LONG tpn;
+            if (tp == 1) { const char *e = getenv("SPLAT_TARGETPROBE"); tp = e ? strtoull(e, NULL, 16) : 0; }
+            LONG tpk = tp && addr == tp ? InterlockedIncrement(&tpn) : 0;
+            if (tpk && (tpk <= 4 || tpk % 500 == 0)) {
+                printf("target-probe %llx (call %ld): x0 %llx x1 %llx lr %llx chain", (unsigned long long)addr, (long)tpk, (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[30]);
+                uint64_t fp = c->x[29];
+                for (int k = 0; k < 16 && fp && readable(fp) && readable(fp + 8); k++) { printf(" %llx", (unsigned long long)rd64(fp + 8)); fp = rd64(fp); }
+                const char *de = getenv("SPLAT_TARGETPROBE_DEREF");      /* <hex off>: also the 16 words at [x0 + off] */
+                if (de) { uint64_t o = rd64(c->x[0] + strtoull(de, NULL, 16)); printf(" | [x0+%s] = %llx:", de, (unsigned long long)o);
+                    for (int k = 0; k < 16 && readable(o + 8 * k); k++) printf(" %llx", (unsigned long long)rd64(o + 8 * k)); }
+                printf("\n"); fflush(stdout);
+            }
+        }
         if (c->x[30] == g_trace_lr && InterlockedIncrement(&g_trace_n) <= 400) {
             uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], m = 0, ma = g_trace_reg >= 0 ? c->x[g_trace_reg] + g_trace_off : 0;
             if (g_trace_reg >= 0 && readable(ma)) m = rd64(ma);
@@ -234,6 +287,7 @@ void call_indirect(Ctx *c, uint64_t addr) {
     }
     if (addr >= HOSTFN_BASE && addr < HOSTFN_BASE + (uint64_t)g_hostfn_count * 16) {
         HostFn *h = &g_hostfn[(addr - HOSTFN_BASE) / 16];
+        for (int i = 0; i < g_cp_n; i++) if (c->x[30] == g_cp_lr[i]) g_cp_fn[i](c, addr);      /* probes also before host functions (E026: NVN pointers) */
         InterlockedIncrement64(&h->calls);
         const char *saved = c->in_import;
         HostFn *saved_h = t_hostfn;
@@ -275,6 +329,7 @@ static void write_import_reports(void) {
 static void (*g_exit_fns[8])(const char *);
 static int g_nexit;
 void rt_at_exit(void (*fn)(const char *)) { if (g_nexit < 8) g_exit_fns[g_nexit++] = fn; }
+static void out_drain(void);
 void report_and_exit(int code) {
     static volatile LONG once;
     if (InterlockedExchange(&once, 1)) ExitProcess((UINT)code);
@@ -282,7 +337,45 @@ void report_and_exit(int code) {
     for (int i = 0; i < g_nexit; i++) g_exit_fns[i](g_cfg.log_dir);
     fprintf(g_summary, "exit code %d\n", code);
     fflush(NULL);
+    out_drain();                                      /* stdout pipe (rt_stdout_async): write what is still in it */
     ExitProcess((UINT)code);
+}
+/* 2026-11-28: the guest's call chain from its frame pointers (x29 -> [fp] previous fp, [fp+8] return address), for
+ * debug logs ("lr 7101... <- 7101..."). The current thread's context; stops at 16 frames or a bad pointer. */
+int rt_guest_backtrace(char *buf, size_t n) {
+    Ctx *c = t_ctx; size_t o = 0; int k = 0;
+    if (!c || !n) return 0;
+    buf[0] = 0;
+    o += (size_t)snprintf(buf + o, n - o, "lr %llx", (unsigned long long)c->x[30]);
+    uint64_t fp = c->x[29];
+    for (; k < 16 && fp && !(fp & 7) && o < n - 24; k++) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void *)(uintptr_t)fp, &mi, sizeof mi) || mi.State != MEM_COMMIT) break;
+        uint64_t lr = *(uint64_t *)(uintptr_t)(fp + 8), nfp = *(uint64_t *)(uintptr_t)fp;
+        if (!lr) break;
+        o += (size_t)snprintf(buf + o, n - o, " <- %llx", (unsigned long long)lr);
+        if (nfp <= fp) break;
+        fp = nfp;
+    }
+    return k;
+}
+/* 2026-11-29 (save freeze): is return address `ret` in the guest's call chain (lr + up to `depth` frames)? For hot paths: one
+ * VirtualQuery for the stack region instead of one per frame (rt_guest_backtrace's 16 per call made each in-game save ~4 s). */
+int rt_guest_called_from(uint64_t ret, int depth) {
+    Ctx *c = t_ctx;
+    if (!c) return 0;
+    if (c->x[30] == ret) return 1;
+    uint64_t fp = c->x[29];
+    MEMORY_BASIC_INFORMATION mi;
+    if (!fp || (fp & 7) || !VirtualQuery((void *)(uintptr_t)fp, &mi, sizeof mi) || mi.State != MEM_COMMIT) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)mi.BaseAddress, hi = lo + mi.RegionSize;
+    for (int k = 0; k < depth && fp >= lo && fp + 16 <= hi && !(fp & 7); k++) {
+        uint64_t lr = *(uint64_t *)(uintptr_t)(fp + 8), nfp = *(uint64_t *)(uintptr_t)fp;
+        if (lr == ret) return 1;
+        if (!lr || nfp <= fp) break;
+        fp = nfp;
+    }
+    return 0;
 }
 static void write_crash(const char *what, uint64_t addr, const CONTEXT *hc) {
     FILE *f = open_log("crash.txt");
@@ -508,7 +601,12 @@ static LONG WINAPI watch_veh(EXCEPTION_POINTERS *ep) {
         if (a >= g_w_lo && a < g_w_hi && g_w_left > 0) {
             uint64_t rip = (uint64_t)ep->ContextRecord->Rip, *sp = (uint64_t *)(uintptr_t)ep->ContextRecord->Rsp, seen[8]; int ns = 0;
             char st[256]; int o = 0;
-            for (int i = 0; i < 4096 && ns < 8; i++) {
+            MEMORY_BASIC_INFORMATION mi; int lim = 4096;       /* stay inside the stack's region (run 26 read past its end) */
+            if (VirtualQuery(sp, &mi, sizeof mi)) {
+                uint64_t end = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize, room = (end - (uint64_t)(uintptr_t)sp) / 8;
+                if (room < (uint64_t)lim) lim = (int)room;
+            }
+            for (int i = 0; i < lim && ns < 8; i++) {
                 uint64_t g = guest_function_of(sp[i]); int dup = 0;
                 if (!g) continue;
                 for (int k = 0; k < ns; k++) dup |= seen[k] == g;
@@ -566,3 +664,41 @@ void runtime_init(const RtConfig *cfg) {
     printf("lifted functions: %d, dynamic symbols: %d\n", fn_table_count, dyn_sym_count);
     load_image();
 }
+
+/* 2026-11-28 (perf: 0.3 s hitch every 300 frames): stdout went straight to the log file, unbuffered, one small write at a
+ * time; a 300-frame report (a dozen lines) held the render thread 75-430 ms. Now stdout is a pipe (8 MB) and a background
+ * thread writes it to the real stdout in big chunks: printf costs microseconds unless the pipe is full. At exit the pipe is
+ * closed and drained (atexit). SPLAT_STDOUT_SYNC=1: the old direct writes. A crash (ExitProcess) may lose the last lines;
+ * crash.txt is written separately. */
+static HANDLE g_out_real, g_out_pump;
+static DWORD WINAPI out_pump(LPVOID rd) {
+    static char buf[1 << 16]; DWORD n, w;
+    while (ReadFile((HANDLE)rd, buf, sizeof buf, &n, NULL) && n) WriteFile(g_out_real, buf, n, &w, NULL);
+    return 0;
+}
+static void out_drain(void) {
+    if (!g_out_pump) return;
+    HANDLE pump = g_out_pump; g_out_pump = NULL;
+    fflush(stdout); _close(1);                       /* the last write end: the pump reads to EOF */
+    WaitForSingleObject(pump, 3000);
+}
+void rt_stdout_async(void) {
+    const char *e = getenv("SPLAT_STDOUT_SYNC");
+    if (e && atoi(e)) return;
+    HANDLE rd, wr;
+    g_out_real = (HANDLE)_get_osfhandle(1);
+    if (g_out_real == INVALID_HANDLE_VALUE || !CreatePipe(&rd, &wr, NULL, 8u << 20)) return;
+    int fd = _open_osfhandle((intptr_t)wr, _O_WRONLY | _O_TEXT);
+    if (fd < 0) { CloseHandle(rd); CloseHandle(wr); return; }
+    fflush(stdout);
+    HANDLE dup = NULL;                               /* keep the real handle alive after fd 1 is replaced */
+    DuplicateHandle(GetCurrentProcess(), g_out_real, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (!dup) { _close(fd); CloseHandle(rd); return; }
+    g_out_real = dup;
+    if (_dup2(fd, 1) != 0) { _close(fd); CloseHandle(rd); return; }
+    _close(fd);
+    SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(1));
+    g_out_pump = CreateThread(NULL, 0, out_pump, rd, 0, NULL);
+    atexit(out_drain);
+}
+

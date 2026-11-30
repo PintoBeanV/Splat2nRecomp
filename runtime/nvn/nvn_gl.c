@@ -242,7 +242,7 @@ enum {
 };
 
 /* ---------------------------------------------------------------- the render thread */
-typedef struct Job { void (*fn)(void *); void *arg; HANDLE done; struct Job *next; } Job;
+typedef struct Job { void (*fn)(void *); void *arg; HANDLE done; struct Job *next; LONG64 t_enq; } Job;      /* t_enq: QPC when queued (SPLAT_SECLOG render split) */
 static CRITICAL_SECTION g_job_lock;
 static Job *g_job_head, *g_job_tail;
 static HANDLE g_job_event, g_ready_event;
@@ -265,11 +265,22 @@ void hitch_wait_render(int on); void hitch_frame(long long frame, double ms, int
 #define HS_IN(name, arg) const char *hs_p_ = (const char *)g_hitch_rt; uint64_t hs_a_ = g_hitch_rt_arg; g_hitch_rt_arg = (uint64_t)(arg); g_hitch_rt = (name)
 #define HS_OUT() (g_hitch_rt = hs_p_, g_hitch_rt_arg = hs_a_)
 
+/* perf (2026-11-28): the game threads' waits for render-thread jobs (gl_run), by job. Printed with nvn_perf (gw_report). */
+static struct { void (*fn)(void *); volatile LONG64 tk, n; } g_gw[32];
+static volatile LONG g_gw_n;
+static void gw_note(void (*fn)(void *), LONG64 d) {
+    int n = g_gw_n, i = 0;
+    for (; i < n && g_gw[i].fn != fn; i++) {}
+    if (i == n) { if (n >= 32) return; i = InterlockedIncrement(&g_gw_n) - 1; if (i >= 32) return; g_gw[i].fn = fn; }
+    InterlockedExchangeAdd64(&g_gw[i].tk, d); InterlockedIncrement64(&g_gw[i].n);
+}
+static const char *gw_name(void (*fn)(void *));
+static void gw_report(double frames, double tick_ms);
 static void gl_run(void (*fn)(void *), void *arg) {
     if (GetCurrentThreadId() == g_render_tid) { fn(arg); return; }
     if (!t_done) t_done = CreateEventA(NULL, FALSE, FALSE, NULL);
-    Job j = {fn, arg, t_done, NULL};
     LONG64 pf0 = pf_now();
+    Job j = {fn, arg, t_done, NULL, pf0};
     if (g_joblog_frame > 0 && g_joblog_cur >= g_joblog_frame && g_joblog_cur < g_joblog_frame + 3) joblog(fn, pf0);
     EnterCriticalSection(&g_job_lock);
     if (g_job_tail) g_job_tail->next = &j; else g_job_head = &j;
@@ -280,6 +291,7 @@ static void gl_run(void (*fn)(void *), void *arg) {
     WaitForSingleObject(j.done, INFINITE);
     hitch_wait_render(0);
     pf_add(fn == pf_job_submit ? PF_WAIT_SUBMIT_ : fn == pf_job_present ? PF_WAIT_PRESENT_ : PF_WAIT_OTHER_, pf0);
+    gw_note(fn, pf_now() - pf0);
 }
 
 /* P3: nvnQueueSubmitCommands / FenceSync / Flush do not wait for the render thread (SSBU_SYNC_SUBMIT=1: they wait, as before).
@@ -306,7 +318,7 @@ static void gl_post(void (*fn)(void *), const void *arg, size_t size) {       /*
     if (GetCurrentThreadId() == g_render_tid) { fn((void *)arg); return; }
     Job *j = malloc(sizeof *j + size + 8);
     if (size) memcpy(j + 1, arg, size);
-    j->fn = fn; j->arg = j + 1; j->done = NULL; j->next = NULL;
+    j->fn = fn; j->arg = j + 1; j->done = NULL; j->next = NULL; j->t_enq = pf_now();
     InterlockedIncrement(&g_async_pending);
     EnterCriticalSection(&g_job_lock);
     if (g_job_tail) g_job_tail->next = j; else g_job_head = j;
@@ -314,7 +326,29 @@ static void gl_post(void (*fn)(void *), const void *arg, size_t size) {       /*
     LeaveCriticalSection(&g_job_lock);
     SetEvent(g_job_event);
 }
-static void gl_barrier(void) { if (g_async_pending) gl_run(job_nop, NULL); }   /* everything queued so far has run when this returns */
+static struct { int line; volatile LONG64 tk, n; } g_gb[16]; static volatile LONG g_gb_n;
+static void gl_barrier_(int line) {
+    if (!g_async_pending) return;
+    LONG64 t0 = pf_now();
+    gl_run(job_nop, NULL);
+    int n = g_gb_n, i = 0; for (; i < n && g_gb[i].line != line; i++) {}
+    if (i == n) { if (n >= 16) return; i = InterlockedIncrement(&g_gb_n) - 1; if (i >= 16) return; g_gb[i].line = line; }
+    InterlockedExchangeAdd64(&g_gb[i].tk, pf_now() - t0); InterlockedIncrement64(&g_gb[i].n);
+}
+#define gl_barrier() gl_barrier_(__LINE__)
+static void gw_report(double frames, double tick_ms) {
+    printf("nvn_perf: game waits for render jobs, ms/frame (calls/frame):");
+    for (int i = 0; i < g_gw_n && i < 32; i++) {
+        LONG64 tk = InterlockedExchange64(&g_gw[i].tk, 0), n = InterlockedExchange64(&g_gw[i].n, 0);
+        if (n) printf(" %s %.2f (%.1f)", gw_name(g_gw[i].fn), (double)tk * tick_ms / frames, (double)n / frames);
+    }
+    for (int i = 0; i < g_gb_n && i < 16; i++) {
+        LONG64 tk = InterlockedExchange64(&g_gb[i].tk, 0), n = InterlockedExchange64(&g_gb[i].n, 0);
+        if (n) printf(" [barrier at nvn_gl.c:%d %.2f (%.1f)]", g_gb[i].line, (double)tk * tick_ms / frames, (double)n / frames);
+    }
+    printf("%c", 10);
+}
+  /* everything queued so far has run when this returns */
 
 /* ---------------------------------------------------------------- statistics and diagnostics */
 static struct {
@@ -345,6 +379,8 @@ static GLuint g_gs_last_prog[2];
 static uint32_t g_gs_last_attr[16];
 static inline LONG64 pf_now(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static inline void pf_add(int k, LONG64 t0) { InterlockedExchangeAdd64(&g_pf[k], pf_now() - t0); InterlockedIncrement64(&g_pfn[k]); }
+void nvn_front_waits(LONG64 *game_wait, LONG64 *pace) {      /* SPLAT_SECLOG: QPC ticks so far: guest threads blocked in gl_run; display_pace sleeps */
+    *game_wait = g_pf[PF_WAIT_SUBMIT] + g_pf[PF_WAIT_PRESENT] + g_pf[PF_WAIT_OTHER]; *pace = g_pf[PF_PACE]; }
 void nvn_pf_pace(LONG64 ticks) { InterlockedExchangeAdd64(&g_pf[PF_PACE], ticks); InterlockedIncrement64(&g_pfn[PF_PACE]); }     /* display.c */
 
 static void logf_limited(int *counter, int limit, const char *fmt, ...) {
@@ -555,6 +591,11 @@ static int g_origin_mode = 1, g_depth_mode = 0;        /* Splat2PC: depth mode s
 /* ---------------------------------------------------------------- Tegra block-linear layout
  * Rules, storage sizes and de-swizzling come from tex_decode.c (tex_layout / tex_deswizzle_level), which was
  * checked against the game's packaged textures; in particular 3D textures use block height 1 and a block depth. */
+/* 2026-11-29, E035 (no ink shown on walls): NVN texture flags 0x10 LINEAR and 0x40 LINEAR_RENDER_TARGET (with a row stride) both
+ * mean pitch layout: plain rows the CPU writes and reads. Only 0x10 was read as rows, so the 128x250 RGBA32F wall-ink tile table
+ * (flags 0x40, stride 2048), which the game fills on the CPU, was deswizzled as block-linear: the walls looked up scrambled tile
+ * entries and found none for most cells. The storage size stays the SDK's (nvn_port.c), which reserves the block-linear size. */
+static int tex_pitch(const TexBuilder *b) { return (b->flags & 0x10) || ((b->flags & 0x40) && b->stride > 0); }
 static void tex_lay(const TexBuilder *b, TexLayout *L) {
     tex_layout(L, b->target, b->format, b->width, b->height, b->depth, b->levels, b->flags & ~0x50, 0, b->has_layout && b->layout[0] <= 4 ? b->layout[0] : -1);
 }
@@ -580,6 +621,7 @@ static size_t tex_storage_size2(const TexBuilder *b, size_t *data_size) {
     tex_lay(b, &L);
     s = L.size;
     if (data_size) *data_size = L.data_size;
+    if (tex_pitch(b) && data_size) *data_size = (size_t)b->stride * (size_t)(b->height > 0 ? b->height : 1);      /* 0x40 with a stride: rows (E035) */
     if (b->samples > 1) { s *= (size_t)b->samples; if (data_size) *data_size *= (size_t)b->samples; }
     return s;
 }
@@ -683,6 +725,7 @@ static int tex_capture_packaged(Tex *t) {
     }
     return 1;
 }
+static int cputex_match(const Tex *t);
 static const uint8_t *tex_source(const Tex *t) {
     return t->packaged_copy ? t->packaged_copy : t->b.packaged ? (const uint8_t *)P(t->b.packaged) : t->mem;
 }
@@ -723,6 +766,25 @@ static uint64_t *ww_slot(uint64_t page, int insert) {
         }
     }
 }
+/* perf 2026-11-28: a per-256 KB block "newest stamp" over the game's heap (os_heap_range), so a big texture's check reads one
+ * value per block for the blocks fully inside its range instead of looking up every 4 KB page in the hash table (an 11 MB
+ * texture = 2,700 lookups, ~400 textures checked per frame). Edge blocks (shared with other ranges) are still looked up per
+ * page. Memory outside the heap: per page as before. SPLAT_WW_BLOCKS=0: per page everywhere, as before. */
+void os_heap_range(uint64_t *base, uint64_t *size);            /* hle_os.c */
+#define WW_BLK_SHIFT 18                                         /* 256 KB = 64 pages */
+static uint64_t *g_ww_blk, g_ww_blk_lo, g_ww_blk_n;
+static int g_ww_blk_on = -1;
+static void ww_stamp_page(uint64_t pg, uint64_t stamp) {
+    *ww_slot(pg, 1) = stamp;
+    if (g_ww_blk) { uint64_t a = pg << 12; if (a >= g_ww_blk_lo) { uint64_t b = (a - g_ww_blk_lo) >> WW_BLK_SHIFT; if (b < g_ww_blk_n && g_ww_blk[b] < stamp) g_ww_blk[b] = stamp; } }
+}
+static LONG64 g_ww_lookups;                   /* page lookups (test aid: work independent of the CPU clock) */
+static int g_ww_ab;                           /* SPLAT_WW_BLOCKS=ab: blocks on in odd 300-frame windows only (A/B in one run) */
+static uint64_t ww_pages_newest(uint64_t first, uint64_t last, uint64_t newest) {
+    g_ww_lookups += (LONG64)(last - first + 1);
+    for (uint64_t pg = first; pg <= last; pg++) { uint64_t *s = ww_slot(pg, 0); if (s && *s > newest) newest = *s; }
+    return newest;
+}
 /* Newest write stamp of the pages of [p, p+n), or 0 when the memory is not write-watched. Never returns less than 1 otherwise. */
 static uint64_t ww_newest(const uint8_t *p, size_t n) {
     static void *pages[16384];
@@ -730,21 +792,93 @@ static uint64_t ww_newest(const uint8_t *p, size_t n) {
     DWORD gran = 0;
     if (g_ww_off < 0) { g_ww_off = getenv("SSBU_NO_WRITEWATCH") != NULL; g_ww_tab = calloc(WW_SLOTS, sizeof *g_ww_tab); g_ww_stamp = 1; }
     if (g_ww_off || !n || GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)p, n, pages, &count, &gran)) return 0;
+    if (g_ww_blk_on < 0) {
+        uint64_t hb = 0, hs = 0;
+        g_ww_blk_on = !(getenv("SPLAT_WW_BLOCKS") && !atoi(getenv("SPLAT_WW_BLOCKS")));
+        g_ww_ab = getenv("SPLAT_WW_BLOCKS") && !_stricmp(getenv("SPLAT_WW_BLOCKS"), "ab"); if (g_ww_ab) g_ww_blk_on = 1;
+        os_heap_range(&hb, &hs);
+        if (g_ww_blk_on && hb && hs) { g_ww_blk_lo = hb & ~((1ull << WW_BLK_SHIFT) - 1); g_ww_blk_n = ((hb + hs - g_ww_blk_lo) >> WW_BLK_SHIFT) + 1; g_ww_blk = calloc((size_t)g_ww_blk_n, sizeof *g_ww_blk); }
+    }
     uint64_t first = (uint64_t)(uintptr_t)p >> 12, last = ((uint64_t)(uintptr_t)p + n - 1) >> 12, newest = g_ww_floor ? g_ww_floor : 1;
-    if (g_ww_used > WW_SLOTS / 2) { memset(g_ww_tab, 0, WW_SLOTS * sizeof *g_ww_tab); g_ww_used = 0; g_ww_floor = ++g_ww_stamp; newest = g_ww_floor; }      /* forget: everything counts as written once */
+    if (g_ww_used > WW_SLOTS / 2) {                /* forget: everything counts as written once */
+        memset(g_ww_tab, 0, WW_SLOTS * sizeof *g_ww_tab); g_ww_used = 0; g_ww_floor = ++g_ww_stamp; newest = g_ww_floor;
+        if (g_ww_blk) memset(g_ww_blk, 0, (size_t)g_ww_blk_n * sizeof *g_ww_blk);
+    }
     if (count) {
         uint64_t stamp = ++g_ww_stamp;
         if (count == 16384) {                      /* more written pages than the list holds: stamp the whole range */
             ResetWriteWatch((void *)p, n);
-            for (uint64_t pg = first; pg <= last; pg++) *ww_slot(pg, 1) = stamp;
-        } else for (ULONG_PTR i = 0; i < count; i++) *ww_slot((uint64_t)(uintptr_t)pages[i] >> 12, 1) = stamp;
+            for (uint64_t pg = first; pg <= last; pg++) ww_stamp_page(pg, stamp);
+        } else for (ULONG_PTR i = 0; i < count; i++) ww_stamp_page((uint64_t)(uintptr_t)pages[i] >> 12, stamp);
     }
-    for (uint64_t pg = first; pg <= last; pg++) { uint64_t *s = ww_slot(pg, 0); if (s && *s > newest) newest = *s; }
+    uint64_t a0 = first << 12, a1 = (last + 1) << 12;              /* page-aligned [a0, a1) */
+    if (!g_ww_blk || (g_ww_ab && !((nvn_front_frame_next() / 300) & 1)) || a0 < g_ww_blk_lo || ((a1 - 1 - g_ww_blk_lo) >> WW_BLK_SHIFT) >= g_ww_blk_n || a1 - a0 < (2ull << WW_BLK_SHIFT))
+        return ww_pages_newest(first, last, newest);
+    uint64_t bsz = 1ull << WW_BLK_SHIFT;
+    uint64_t in0 = g_ww_blk_lo + (((a0 - g_ww_blk_lo) + bsz - 1) & ~(bsz - 1));          /* first block start at or after a0 */
+    uint64_t in1 = g_ww_blk_lo + ((a1 - g_ww_blk_lo) & ~(bsz - 1));                     /* last block end at or before a1 */
+    if (in0 > a0) newest = ww_pages_newest(first, (in0 >> 12) - 1, newest);            /* head: part of a shared block */
+    for (uint64_t b = (in0 - g_ww_blk_lo) >> WW_BLK_SHIFT, e = (in1 - g_ww_blk_lo) >> WW_BLK_SHIFT; b < e; b++) if (g_ww_blk[b] > newest) newest = g_ww_blk[b];
+    if (in1 < a1) newest = ww_pages_newest(in1 >> 12, last, newest);                   /* tail */
     return newest;
 }
 /* Round 16 (nvn_vk_draw.c, SSBU_VK_CBKEEP): the same question for any guest range: has the CPU written a page of it since
  * the stamp the caller remembers? 0 = the memory is not write-watched. Render thread only. */
 uint64_t nvn_front_mem_newest(const void *p, size_t n) { return ww_newest(p, n); }
+/* 2026-11-29 (stream ring, SPLAT_RING_WW): once per batch, every heap page the CPU wrote since the last ask gets a new stamp
+ * (one GetWriteWatch over the heap, looped while the list is full). Returns 0 when the heap is not watched or the list
+ * overflowed 64 times (then the write state is reset and every stamp counts as new: the floor). Render thread only. */
+/* Only the 2 MB chunks a streamed range has touched are asked (nvn_front_mem_stamp marks them): the whole heap cost ~5 ms a
+ * frame (boot check). A chunk marked for the first time has no cached range yet, and its first refresh stamps everything
+ * written before as new, so nothing stale is kept. */
+#define RWW_CHUNK 21
+static uint8_t *g_rww_mark; static uint64_t g_rww_nchunk;
+int nvn_front_mem_refresh(void) {
+    static void *pages[16384];
+    uint64_t hb = 0, hs = 0; os_heap_range(&hb, &hs);
+    if (!hb || !hs) return 0;
+    if (g_ww_off < 0) (void)ww_newest((const uint8_t *)(uintptr_t)hb, 1);      /* first use: the tables */
+    if (g_ww_off) return 0;
+    if (!g_rww_mark) { g_rww_nchunk = (hs >> RWW_CHUNK) + 1; g_rww_mark = calloc((size_t)g_rww_nchunk, 1); if (!g_rww_mark) return 0; }
+    uint64_t stamp = ++g_ww_stamp;
+    for (uint64_t c = 0; c < g_rww_nchunk; c++) {
+        if (!g_rww_mark[c]) continue;
+        uint64_t c1 = c; while (c1 + 1 < g_rww_nchunk && g_rww_mark[c1 + 1]) c1++;
+        uint64_t a = hb + (c << RWW_CHUNK), e = hb + ((c1 + 1) << RWW_CHUNK); if (e > hb + hs) e = hb + hs;
+        int round = 0;
+        for (; round < 64; round++) {
+            ULONG_PTR count = 16384; DWORD gran = 0;
+            if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)(uintptr_t)a, (SIZE_T)(e - a), pages, &count, &gran)) return 0;
+            for (ULONG_PTR i = 0; i < count; i++) ww_stamp_page((uint64_t)(uintptr_t)pages[i] >> 12, stamp);
+            if (count < 16384) break;
+        }
+        if (round == 64) goto flood;
+        c = c1;
+    }
+    return 1;
+flood:
+    ResetWriteWatch((void *)(uintptr_t)hb, (SIZE_T)hs);
+    memset(g_ww_tab, 0, WW_SLOTS * sizeof *g_ww_tab); g_ww_used = 0; g_ww_floor = ++g_ww_stamp;
+    if (g_ww_blk) memset(g_ww_blk, 0, (size_t)g_ww_blk_n * sizeof *g_ww_blk);
+    return 0;
+}
+/* The newest stamp of [p, p+n) from the table only (no system call; valid after nvn_front_mem_refresh), 0 = not in the
+ * watched heap. nvn_front_mem_stamp_now: the stamp counter; a range copied now is current until a page of it gets a larger stamp. */
+uint64_t nvn_front_mem_stamp(const void *p, size_t n) {
+    uint64_t hb = 0, hs = 0, a = (uint64_t)(uintptr_t)p; os_heap_range(&hb, &hs);
+    if (g_ww_off != 0 || !n || a < hb || a + n > hb + hs || !g_rww_mark) return 0;
+    for (uint64_t c = (a - hb) >> RWW_CHUNK, ce = (a + n - 1 - hb) >> RWW_CHUNK; c <= ce; c++) if (!g_rww_mark[c]) { g_rww_mark[c] = 1; return 0; }      /* new chunk: refreshed from the next batch on; copy now */
+    uint64_t first = a >> 12, last = (a + n - 1) >> 12, newest = g_ww_floor ? g_ww_floor : 1;
+    uint64_t a0 = first << 12, a1 = (last + 1) << 12, bsz = 1ull << WW_BLK_SHIFT;
+    if (!g_ww_blk || a0 < g_ww_blk_lo || ((a1 - 1 - g_ww_blk_lo) >> WW_BLK_SHIFT) >= g_ww_blk_n || a1 - a0 < (2ull << WW_BLK_SHIFT))
+        return ww_pages_newest(first, last, newest);
+    uint64_t in0 = g_ww_blk_lo + (((a0 - g_ww_blk_lo) + bsz - 1) & ~(bsz - 1)), in1 = g_ww_blk_lo + ((a1 - g_ww_blk_lo) & ~(bsz - 1));
+    if (in0 > a0) newest = ww_pages_newest(first, (in0 >> 12) - 1, newest);
+    for (uint64_t b = (in0 - g_ww_blk_lo) >> WW_BLK_SHIFT, e = (in1 - g_ww_blk_lo) >> WW_BLK_SHIFT; b < e; b++) if (g_ww_blk[b] > newest) newest = g_ww_blk[b];
+    if (in1 < a1) newest = ww_pages_newest(in1 >> 12, last, newest);
+    return newest;
+}
+uint64_t nvn_front_mem_stamp_now(void) { return g_ww_stamp; }
 
 static void tex_upload_memory(Tex *t, const Fmt *f) {
     static uint8_t *tmp;
@@ -752,7 +886,7 @@ static void tex_upload_memory(Tex *t, const Fmt *f) {
     static int nlog;
     TexBuilder *b = &t->b;
     const uint8_t *src = tex_source(t);
-    if (b->flags & 0x10) {                         /* linear: plain rows with a stride */
+    if (tex_pitch(b)) {                            /* linear: plain rows with a stride (0x10 or 0x40, E035) */
         int64_t stride = b->stride ? b->stride : (int64_t)b->width * f->bpb;
         if (f->kind == 4) return;
         glPixelStorei(GL_UNPACK_ROW_LENGTH_, (GLint)(stride / f->bpb));
@@ -804,7 +938,7 @@ static void tex_sync(Tex *t) {
         t->ww_seen = newest;
         g_ww_dirty++;
     } else g_ww_unwatched++;
-    uint64_t h = mem_hash(src, t->data_size, newest != 0 || (t->b.flags & 0x10) != 0);
+    uint64_t h = mem_hash(src, t->data_size, newest != 0 || tex_pitch(&t->b));
     int same = t->uploaded && !t->dirty && h == t->hash && (!newest || t->ww_hashed);
     t->ww_hashed = newest != 0;                    /* t->hash is the hash of every word (needed to compare the next time) */
     pf_add(PF_TEXHASH, pf0); g_pf_hash_bytes += (LONG64)t->data_size;
@@ -2070,7 +2204,7 @@ static const char *const k_op_name[OP_COUNT] = {
     "DispatchComputeIndirect", "SetRenderEnable", "ResetCounter", "ReportCounter", "ReportValue", "FenceSync", "WaitSync", "SignalEvent", "WaitEvent",
     "BindCoverageModulationTable", "DebugGroup", "DrawTexture"};
 
-typedef struct { uint8_t *data; size_t len; uint32_t gen, model_cmd, model_ctrl, dispatches; int finalized; LONG64 created, used; } List;
+typedef struct { uint8_t *data; size_t len; uint32_t gen, model_cmd, model_ctrl, dispatches; int finalized; LONG64 created, used; volatile LONG frames_used; volatile LONG called; int why; LONG64 freed_at, last_used; LONG last_fu; uint64_t pool, r0, r1; LONG64 dead_at; } List;   /* why/freed_at/last_*: how the slot's last list was freed (diagnostics: 1 finalized, 2 age) */
 static List *g_lists;
 static int g_list_count, g_list_cap, *g_list_free, g_list_free_n;
 static SRWLOCK g_list_lock = SRWLOCK_INIT;
@@ -2154,7 +2288,34 @@ static Cmd *rec(Ctx *c, uint32_t op, size_t blob) {
     return m;
 }
 
+static LONG64 g_ls_made, g_ls_called, g_ls_age1, g_ls_agen, g_ls_agecalled, g_ls_fin;     /* command list statistics (printed every 600 frames) */
+/* E020 (2026-11-27): a command handle lives until the game records over its command memory, as on NVN. Each list keeps
+ * the guest command-memory range it was recorded into (pool, [r0, r1)); a new list overlapping it kills the old one, which
+ * list_collect frees a few frames later (submissions already queued may still replay it). Display lists in memory that is
+ * never reused (hair, legwear and other variants a model records once and shows later) so stay alive; the old idle-age
+ * rule dropped them after 120 idle frames -> hidden-then-chosen variants invisible or drawn with stale data. */
+static __declspec(thread) uint64_t t_rng_pool, t_rng0, t_rng1;
+static void list_range_next(uint64_t pool, uint64_t r0, uint64_t r1) { t_rng_pool = pool; t_rng0 = r0; t_rng1 = r1 > r0 ? r1 : r0 + 1; }
+typedef struct { uint64_t pool; int *ix; uint32_t *gen; int n, cap; } PoolLists;
+static PoolLists g_pl[256]; static int g_pl_n;
+static LONG64 g_ls_killed, g_ls_dead;
+static void list_kill_overlaps(int self, uint64_t pool, uint64_t a, uint64_t b) {       /* g_list_lock held exclusive */
+    PoolLists *p = NULL;
+    for (int k = 0; k < g_pl_n; k++) if (g_pl[k].pool == pool) { p = &g_pl[k]; break; }
+    if (!p) { if (g_pl_n == 256) return; p = &g_pl[g_pl_n++]; p->pool = pool; }
+    int w = 0;
+    for (int j = 0; j < p->n; j++) {
+        List *l = &g_lists[p->ix[j]];
+        if (!l->data || l->gen != p->gen[j] || l->dead_at >= 0) continue;                 /* gone already: drop the entry */
+        if (l->r0 < b && a < l->r1) { l->dead_at = g_st.frames; g_ls_killed++; continue; }
+        p->ix[w] = p->ix[j]; p->gen[w] = p->gen[j]; w++;
+    }
+    p->n = w;
+    if (p->n == p->cap) { p->cap = p->cap ? p->cap * 2 : 256; p->ix = realloc(p->ix, sizeof *p->ix * (size_t)p->cap); p->gen = realloc(p->gen, sizeof *p->gen * (size_t)p->cap); }
+    p->ix[p->n] = self; p->gen[p->n] = g_lists[self].gen; p->n++;
+}
 static uint64_t list_register(uint8_t *data, size_t len, uint32_t model_cmd, uint32_t model_ctrl, uint32_t dispatches) {
+    if (!data) data = malloc(16);                    /* an empty list is a valid handle (it was reported as unknown on replay) */
     AcquireSRWLockExclusive(&g_list_lock);
     int i;
     if (g_list_free_n) i = g_list_free[--g_list_free_n];
@@ -2167,29 +2328,43 @@ static uint64_t list_register(uint8_t *data, size_t len, uint32_t model_cmd, uin
         }
         i = g_list_count++;
     }
-    g_lists[i].data = data; g_lists[i].len = len; g_lists[i].created = g_st.frames; g_lists[i].used = -1;
+    g_lists[i].data = data; g_lists[i].len = len; g_lists[i].created = g_st.frames; g_lists[i].used = -1; g_lists[i].frames_used = 0; g_lists[i].called = 0;
     g_lists[i].model_cmd = model_cmd; g_lists[i].model_ctrl = model_ctrl; g_lists[i].dispatches = dispatches; g_lists[i].finalized = 0;
+    g_lists[i].dead_at = -1; g_lists[i].pool = t_rng_pool; g_lists[i].r0 = t_rng0; g_lists[i].r1 = t_rng1;
+    if (t_rng_pool) list_kill_overlaps(i, t_rng_pool, t_rng0, t_rng1);
+    t_rng_pool = 0;
     uint64_t h = ((uint64_t)(g_lists[i].gen & 0x7fffffff) << 32) | (uint32_t)(i + 1);
     ReleaseSRWLockExclusive(&g_list_lock);
-    InterlockedIncrement64(&g_st.lists);
+    InterlockedIncrement64(&g_st.lists); InterlockedIncrement64(&g_ls_made);
+    { static LONG64 next = 600; if (g_st.frames >= next) { next = g_st.frames + 600; int live = 0; size_t bytes = 0; AcquireSRWLockShared(&g_list_lock); for (int k = 0; k < g_list_count; k++) if (g_lists[k].data) { live++; bytes += g_lists[k].len; } ReleaseSRWLockShared(&g_list_lock);
+        printf("nvn_lists: frame %lld: made %lld, called-marked %lld, freed: finalized %lld, age (used 1 frame) %lld, age (2+ frames) %lld, age (called) %lld, memory reused: killed %lld freed %lld; live %d (%zu KB)\n", (long long)g_st.frames,
+               (long long)g_ls_made, (long long)g_ls_called, (long long)g_ls_fin, (long long)g_ls_age1, (long long)g_ls_agen, (long long)g_ls_agecalled, (long long)g_ls_killed, (long long)g_ls_dead, live, bytes >> 10); } }
     return h;
 }
 static uint8_t *list_lookup(uint64_t h, size_t *len) {
     uint8_t *data = NULL;
     uint32_t i = (uint32_t)h - 1;
     AcquireSRWLockShared(&g_list_lock);
-    if (h && i < (uint32_t)g_list_count && g_lists[i].data && (g_lists[i].gen & 0x7fffffff) == (uint32_t)(h >> 32)) { data = g_lists[i].data; *len = g_lists[i].len; g_lists[i].used = g_st.frames; }
+    if (h && i < (uint32_t)g_list_count && g_lists[i].data && (g_lists[i].gen & 0x7fffffff) == (uint32_t)(h >> 32)) { data = g_lists[i].data; *len = g_lists[i].len; if (g_lists[i].used != g_st.frames) { g_lists[i].used = g_st.frames; InterlockedIncrement(&g_lists[i].frames_used); } }
     ReleaseSRWLockShared(&g_list_lock);
     return data;
 }
-/* Render thread, once per frame: drop lists not submitted for a while (NVN has no call that frees a command handle). */
+/* Render thread, once per frame: drop lists the game finalized, and lists not submitted for a while (a game need not
+ * finalize a command handle). Splat2PC E020 (2026-11-27): the idle limit depends on how the list is used. A list used on
+ * one frame only (made and submitted per frame) goes 120 frames after that use, as before. A list not used yet (a display
+ * list recorded while a model loads, first drawn when the scene shows, which can be many seconds later) is kept 3600
+ * frames, and one used on two or more frames (a display list replayed every frame) 18000 idle frames: the old 120-frame
+ * rule for all freed the Inkling body's lists before the character screen first drew them -> body never drawn. */
 static void list_collect(void) {
     AcquireSRWLockExclusive(&g_list_lock);
     for (int i = 0; i < g_list_count; i++) {
         List *l = &g_lists[i];
         if (!l->data) continue;
-        LONG64 last = l->used >= 0 ? l->used : l->created;
-        if (l->finalized || g_st.frames - last > 120) { free(l->data); l->data = NULL; l->gen++; g_list_free[g_list_free_n++] = i; }      /* finalized by the game, or (a handle the game never finalized) unused for two seconds */
+        LONG64 last = l->used >= 0 ? l->used : l->created, limit = l->pool ? 216000 : l->used < 0 ? 3600 : l->frames_used >= 2 ? 18000 : 120;
+        int dead = l->dead_at >= 0 && g_st.frames - l->dead_at > 3;
+        if (dead) g_ls_dead++;
+        if (l->finalized || dead || g_st.frames - last > limit) { if (dead) ; else if (l->finalized) g_ls_fin++; else if (l->called) g_ls_agecalled++; else if (l->frames_used >= 2) g_ls_agen++; else g_ls_age1++;
+            l->why = l->finalized ? 1 : dead ? 3 : 2; l->freed_at = g_st.frames; l->last_used = l->used; l->last_fu = l->frames_used; free(l->data); l->data = NULL; l->gen++; g_list_free[g_list_free_n++] = i; }
     }
     ReleaseSRWLockExclusive(&g_list_lock);
 }
@@ -3569,6 +3744,19 @@ static void pf_threads(double frames) {
         for (int i = 0; i < n; i++) if (top[i].ms > 0.05 && (best < 0 || top[i].ms > top[best].ms)) best = i;
         if (best < 0) break;
         const char *name = top[best].tid == g_render_tid ? "render(host)" : top[best].tid == g_pf_main_tid ? "main" : guest_thread_name_of(top[best].tid);
+        char sb[48];
+        if (!name || !strcmp(name, "?")) {      /* 2026-11-27 (performance): an unnamed thread: its start address (module + offset; link map) */
+            typedef LONG (WINAPI *NtQIT)(HANDLE, int, PVOID, ULONG, PULONG);
+            static NtQIT q; if (!q) q = (NtQIT)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+            void *sa = NULL; HANDLE h = OpenThread(0x0040 /* THREAD_QUERY_INFORMATION */, FALSE, top[best].tid);
+            if (h && q) q(h, 9 /* ThreadQuerySetWin32StartAddress */, &sa, sizeof sa, NULL);
+            if (h) CloseHandle(h);
+            HMODULE m = NULL; char mn[MAX_PATH] = "";
+            if (sa && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)sa, &m)) GetModuleFileNameA(m, mn, sizeof mn);
+            const char *base = strrchr(mn, '\\'); base = base ? base + 1 : mn;
+            snprintf(sb, sizeof sb, "%.16s+%llx", *base ? base : "?", (unsigned long long)((uintptr_t)sa - (uintptr_t)m));
+            name = sb;
+        }
         printf(" %s[%lu] %.1f", name ? name : "host", (unsigned long)top[best].tid, top[best].ms);
         top[best].ms = 0;
     }
@@ -3629,6 +3817,8 @@ static void pf_frame_mark(LONG64 frame) {
     for (int i = 0; i < 300; i++) sum += ft[i];
     printf("nvn_perf: frames %lld..%lld frame time ms: avg %.2f min %.2f median %.2f p99 %.2f max %.2f | fps avg %.1f, 1%% low %.1f\n", (long long)frame - 300, (long long)frame,
            sum / 300, ft[0], ft[150], ft[296], ft[299], sum > 0 ? 300000.0 / sum : 0.0, ft[296] > 0 ? 1000.0 / ft[296] : 0.0);
+    gw_report(300.0, 1000.0 / (double)freq);
+    { static LONG64 lk0; printf("nvn_perf: write-watch page lookups per frame %.0f%s%c", (double)(g_ww_lookups - lk0) / 300.0, g_ww_ab ? ((frame / 300) & 1 ? " (blocks: was OFF this window)" : " (blocks: was ON this window)") : "", 10); lk0 = g_ww_lookups; }
     printf("nvn_perf: ms/frame (calls/frame):");
     for (int k = 0; k < PF_N; k++) {
         LONG64 t = g_pf[k], c = g_pfn[k];
@@ -3784,10 +3974,16 @@ static void job_write_texels(void *arg) {
     g_st.copies++;
 }
 
-/* The render thread's job loop (both back ends). */
+/* 2026-11-29, SPLAT_SECLOG render split: the render thread's WALL time in QPC ticks, by where it went. Written only by the
+ * render thread (no atomics); read by the splat_sec printer, which also runs on the render thread (nvn_vk_draw.c).
+ * RW_IDLE..RW_OTHER add up to the loop's wall time; RW_FENCE..RW_QPRESENT are blocking calls INSIDE the jobs (nvn_vk_draw.c);
+ * RW_QLAT = how long the jobs a game thread waits for (gl_run) sat in the queue before they started (behind other jobs). */
+LONG64 g_rw[RW_N];
 static void render_loop(void) {
+    LONG64 t = pf_now();
     for (;;) {
         WaitForSingleObject(g_job_event, INFINITE);
+        { LONG64 n = pf_now(); g_rw[RW_IDLE] += n - t; t = n; }
         for (;;) {
             EnterCriticalSection(&g_job_lock);
             Job *j = g_job_head;
@@ -3796,8 +3992,13 @@ static void render_loop(void) {
             if (!j) break;
             HANDLE done = j->done;
             if (g_rb->idle) g_rb->idle();
-            g_hitch_rt = j->fn == g_rb->submit || j->fn == g_rb->submit_async ? "submitted commands (outside the named scopes)" : j->fn == g_rb->present ? "present (blit)" : j->fn == g_rb->sync_wait ? "SyncWait job" : "other job (texel read/write, finish, barrier, ...)";
+            int kind = j->fn == g_rb->submit || j->fn == g_rb->submit_async ? RW_SUBMIT : j->fn == g_rb->present ? RW_PRESENT : j->fn == g_rb->sync_wait ? RW_SYNCJOB : RW_OTHER;
+            g_hitch_rt = kind == RW_SUBMIT ? "submitted commands (outside the named scopes)" : kind == RW_PRESENT ? "present (blit)" : kind == RW_SYNCJOB ? "SyncWait job" : "other job (texel read/write, finish, barrier, ...)";
+            LONG64 ts = pf_now();
+            if (done) { g_rw[RW_QLAT] += ts - j->t_enq; g_rw[RW_NWAITED]++; } else g_rw[RW_NASYNC]++;
+            g_rw[RW_OTHER] += ts - t;            /* the queue lock and the back end's idle hook */
             j->fn(j->arg);                       /* a member of g_rb (seam step S2), or a job of the front end / of the back end itself */
+            t = pf_now(); g_rw[kind] += t - ts; if (done) g_rw[RW_WAITEDRUN] += t - ts;
             g_hitch_rt = "idle";
             if (done) SetEvent(done); else { free(j); InterlockedDecrement(&g_async_pending); }      /* gl_post: nobody waits */
         }
@@ -3974,6 +4175,7 @@ void nvn_gl_report(FILE *out) {
 }
 
 /* ================================================================ the NVN entry points */
+static volatile int g_game_interval = 1;
 static void n_nop(Ctx *c) { (void)c; }
 static void n_true(Ctx *c) { RET(1); }
 static void n_zero(Ctx *c) { RET(0); }
@@ -4199,10 +4401,19 @@ static void spool_initialize(Ctx *c) {                 /* (pool, memoryPool, off
     sp->used = calloc((size_t)sp->count + 1, 1);
     RET(1);
 }
+/* perf 2026-11-28: RegisterSampler drained the whole render queue (a barrier once per frame, 4-7 ms of the game thread in
+ * the shooting range). Now the entry is posted in order behind the queued replays, as RegisterTexture (tpool_register).
+ * SPLAT_SREG_SYNC=1: drain and write at once, as before. */
+typedef struct { SamplerPool *sp; uint32_t id; SamplerParams e; } SReg;
+static void job_spool_put(void *arg) { SReg *r = arg; AcquireSRWLockExclusive(&g_pool_lock); if ((int)r->id < r->sp->count) { r->sp->e[r->id] = r->e; r->sp->used[r->id] = 1; } ReleaseSRWLockExclusive(&g_pool_lock); }
 static void spool_register(Ctx *c) {                   /* (pool, id, sampler) or (pool, id, samplerBuilder): same contents */
-    gl_barrier();
+    static int sreg_sync = -1;
+    if (sreg_sync < 0) sreg_sync = getenv("SPLAT_SREG_SYNC") && atoi(getenv("SPLAT_SREG_SYNC"));
+    int posted = !sreg_sync && gl_async_on() && g_async_pending;
+    if (!posted) gl_barrier();
     SamplerPool *sp = hobj(A0, K_SPOOL);
     if (!sp || (uint32_t)A1 >= (uint32_t)sp->count || !A2) return;
+    if (posted) { SReg r; r.sp = sp; r.id = (uint32_t)A1; memcpy(&r.e, P(A2), sizeof(SamplerParams)); gl_post(job_spool_put, &r, sizeof r); return; }
     AcquireSRWLockExclusive(&g_pool_lock);
     memcpy(&sp->e[(uint32_t)A1], P(A2), sizeof(SamplerParams));
     sp->used[(uint32_t)A1] = 1;
@@ -4281,6 +4492,7 @@ static volatile LONG64 g_zombies_freed;
 static Tex **g_zomb; static int g_zomb_n, g_zomb_cap;      /* Splat2PC: finalized textures still alive (tex_finalize adds, tex_initialize ends them) */
 static SRWLOCK g_zomb_lock = SRWLOCK_INIT;
 static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
+    if (hobj(A0, K_TEX)) gl_barrier();             /* perf 2026-11-28: a finalize of the texture here may still be queued (tex_finalize) */
     Tex *t = hnew(A0, K_TEX, sizeof *t);
     uint64_t mem = 0, size = 0;
     memcpy(&t->b, P(A1), sizeof t->b);
@@ -4306,7 +4518,14 @@ static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
         ReleaseSRWLockExclusive(&g_zomb_lock);
         if (killed) InterlockedAdd64(&g_zombies_freed, killed);
     }
-    if (getenv("SPLAT_TEXLOG") && t->b.width >= 960) {      /* Splat2PC: big textures made (render targets), with the frame */
+    {   /* SPLAT_TEXLOG_CHAIN=<hex guest return address> (test aid): textures made with that address in the guest call chain */
+        int rt_readable(uint64_t a);
+        static uint64_t want = 1; if (want == 1) want = getenv("SPLAT_TEXLOG_CHAIN") ? strtoull(getenv("SPLAT_TEXLOG_CHAIN"), NULL, 16) : 0;
+        if (want) { uint64_t fp = c->x[29]; int hit = c->x[30] == want;
+            for (int k = 0; k < 10 && !hit && fp && rt_readable(fp) && rt_readable(fp + 8); k++) { hit = *(uint64_t *)(uintptr_t)(fp + 8) == want; fp = *(uint64_t *)(uintptr_t)fp; }
+            static volatile LONG nc; if (hit && InterlockedIncrement(&nc) <= 40) { printf("splat_texc: frame %lld init %llx %dx%d format 0x%x flags 0x%x mem %p storage %zx (from %llx)\n", nvn_front_frame_next(), (unsigned long long)A0, t->b.width, t->b.height, t->b.format, t->b.flags, (void *)t->mem, (size_t)t->storage, (unsigned long long)c->x[30]); fflush(stdout); } }
+    }
+    if (getenv("SPLAT_TEXLOG") && ((t->b.width >= 960 && atoi(getenv("SPLAT_TEXLOG")) != -2) || (atoi(getenv("SPLAT_TEXLOG")) > 1 && t->b.width == atoi(getenv("SPLAT_TEXLOG"))) || (atoi(getenv("SPLAT_TEXLOG")) == -1 && t->b.flags != 0) || (atoi(getenv("SPLAT_TEXLOG")) == -2 && nvn_front_frame_next() > 5 && !(t->b.flags & 4) && t->b.width != 1920 && t->b.width != 480 && t->b.width != 960))) {      /* Splat2PC: big textures made (render targets), with the frame */
         static LONG n; if (InterlockedIncrement(&n) <= 200) printf("splat_tex: frame %lld init %llx %dx%d format 0x%x flags 0x%x mem %p (from %llx)\n", nvn_front_frame_next(), (unsigned long long)A0, t->b.width, t->b.height, t->b.format, t->b.flags, (void *)t->mem, (unsigned long long)c->x[30]);
     }
     tex_range_add(t);
@@ -4314,22 +4533,37 @@ static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
     InterlockedIncrement64(&g_tex_made);
     RET(1);
 }
-static void tex_finalize(Ctx *c) {
-    gl_barrier();
-    Tex *t = hobj(A0, K_TEX);
-    if (!t) return;
-    if (getenv("SPLAT_TEXLOG") && t->b.width >= 960) { static LONG n; if (InterlockedIncrement(&n) <= 200) printf("splat_tex: frame %lld finalize %llx %dx%d (from %llx)\n", nvn_front_frame_next(), (unsigned long long)A0, t->b.width, t->b.height, (unsigned long long)c->x[30]); }
-    /* Splat2PC: a descriptor in a texture pool reads memory, not the object, so the game may finalize a texture (or a copy
-     * of its NVNtexture struct, which agl makes) and keep sampling it. Finalize only marks it a zombie: it is destroyed when
-     * a new texture is made over its memory (tex_initialize) */
-    wr32(A0 + 8, 0);
-    if (A0 == t->guest) nvn_label_drop(A0);
+/* 2026-11-28 (perf): tex_finalize drained the whole render queue (gl_barrier, 3-5 ms per frame of the game thread in the
+ * shooting range), because queued replays look textures up through the guest struct and finalize clears its kind. Now the
+ * finalize is posted in order behind those replays with the host object it resolved; it changes nothing if the game has
+ * made a new texture over that struct meanwhile (and tex_initialize drains first when it finds a texture still live there).
+ * SPLAT_TEXFIN_SYNC=1: drain and finalize at once, as before.
+ * E032 (closed 2026-11-29): the posted form is UNSAFE and is now off by default. Its check (struct still names this texture) and its
+ * wr32(g + 8, 0) run on the render thread while the game thread goes on: the game frees the struct after
+ * nvnTextureFinalize returns, reuses the memory and stores a pointer at +8 between the check and the write, and the
+ * write zeroes that pointer's low 32 bits (the crash addresses 0x1ab00000000 / 0x27b00000000 in f_7101764d58). */
+typedef struct { uint64_t g; Tex *t; } TexFin;
+static void tex_finalize_do(uint64_t g, Tex *t) {
+    if (!t || rd64(g) != (uint64_t)(uintptr_t)t || rd32(g + 8) != K_TEX) return;
+    if (getenv("SPLAT_TEXLOG") && ((t->b.width >= 960 && atoi(getenv("SPLAT_TEXLOG")) != -2) || (atoi(getenv("SPLAT_TEXLOG")) > 1 && t->b.width == atoi(getenv("SPLAT_TEXLOG"))) || (atoi(getenv("SPLAT_TEXLOG")) < 0 && t->b.flags != 0))) { static LONG n; if (InterlockedIncrement(&n) <= 200) printf("splat_tex: frame %lld finalize %llx %dx%d (from %llx)\n", nvn_front_frame_next(), (unsigned long long)g, t->b.width, t->b.height, 0ULL); }
+    wr32(g + 8, 0);
+    if (g == t->guest) nvn_label_drop(g);
     if (!InterlockedExchange(&t->zombie, 1) && !t->dead) {
         AcquireSRWLockExclusive(&g_zomb_lock);
         if (g_zomb_n == g_zomb_cap) { g_zomb_cap = g_zomb_cap ? g_zomb_cap * 2 : 256; g_zomb = realloc(g_zomb, sizeof *g_zomb * (size_t)g_zomb_cap); }
         g_zomb[g_zomb_n++] = t;
         ReleaseSRWLockExclusive(&g_zomb_lock);
     }
+}
+static void job_tex_finalize(void *arg) { TexFin *f = arg; tex_finalize_do(f->g, f->t); }
+static int g_texfin_sync = -1;
+static void tex_finalize(Ctx *c) {
+    if (g_texfin_sync < 0) g_texfin_sync = !(getenv("SPLAT_TEXFIN_SYNC") && !atoi(getenv("SPLAT_TEXFIN_SYNC")));      /* E032 root cause: =0 posts, and the posted write can hit memory the game has reused; keep sync */
+    Tex *t = hobj(A0, K_TEX);
+    if (!t) return;
+    if (!g_texfin_sync && gl_async_on() && g_async_pending) { TexFin f = {A0, t}; gl_post(job_tex_finalize, &f, sizeof f); return; }
+    gl_barrier();
+    tex_finalize_do(A0, t);
 }
 #define TEXGET(name, expr) static void name(Ctx *c) { Tex *t = hobj(A0, K_TEX); RET(t ? (expr) : 0); }
 TEXGET(tex_get_flags, t->b.flags)
@@ -4375,6 +4609,13 @@ static void tex_write_texels(Ctx *c) {                 /* (texture, view, region
     if (A1) { memcpy(&j.view, P(A1), sizeof j.view); j.has_view = 1; }
     memcpy(j.region, P(A2), 24);
     if (strstr(hostfn_current_name(), "Strided")) j.row_stride = (int64_t)A4;
+    {   /* E035 test aid: SPLAT_WTLOG=<width>: every WriteTexels into a texture of that width (region, frame) */
+        static int ww = -2; if (ww == -2) ww = getenv("SPLAT_WTLOG") ? atoi(getenv("SPLAT_WTLOG")) : -1;
+        static volatile LONG nw;
+        if (ww > 0 && (int)t->b.width == ww && InterlockedIncrement(&nw) <= 400)
+            printf("splat_wt: frame %lld tex %dx%d f%x mem %p region %d,%d,%d %dx%dx%d view %d stride %lld%c", nvn_front_frame_next(), t->b.width, t->b.height, t->b.format, (void *)t->mem,
+                   j.region[0], j.region[1], j.region[2], j.region[3], j.region[4], j.region[5], j.has_view, (long long)j.row_stride, 10);
+    }
     gl_run(g_rb->write_texels, &j);
 }
 static void tex_flush_texels(Ctx *c) { Tex *t = hobj(A0, K_TEX); if (t) t->dirty = 1; }
@@ -4394,8 +4635,16 @@ static void tpool_initialize(Ctx *c) {                 /* (pool, memoryPool, off
     tp->e = calloc((size_t)tp->count + 1, sizeof *tp->e);
     RET(1);
 }
+/* perf 2026-11-28: RegisterTexture drained the whole render queue (a barrier once per frame, 4-5 ms of the game thread in the
+ * shooting range). Now the new entry is posted in order behind the queued replays: they still see the old descriptor and
+ * every later one the new, as the GPU would. SPLAT_TREG_SYNC=1: drain and write at once, as before. */
+typedef struct { TexPool *tp; uint32_t id; TexPoolEnt e; } TReg;
+static void job_tpool_put(void *arg) { TReg *r = arg; AcquireSRWLockExclusive(&g_pool_lock); if ((int)r->id < r->tp->count) r->tp->e[r->id] = r->e; ReleaseSRWLockExclusive(&g_pool_lock); }
 static void tpool_register(Ctx *c) {                   /* (pool, id, texture, view) */
-    gl_barrier();
+    static int treg_sync = -1;
+    if (treg_sync < 0) treg_sync = getenv("SPLAT_TREG_SYNC") && atoi(getenv("SPLAT_TREG_SYNC"));
+    int posted = !treg_sync && gl_async_on() && g_async_pending;
+    if (!posted) gl_barrier();
     TexPool *tp = hobj(A0, K_TPOOL);
     TexPoolEnt e;
     static int nbad;      /* Splat2PC: registrations that are dropped or name no known texture */
@@ -4404,6 +4653,14 @@ static void tpool_register(Ctx *c) {                   /* (pool, id, texture, vi
     e.tex = hobj(A2, K_TEX);
     if (!e.tex) logf_limited(&nbad, 20, "nvn_gl: RegisterTexture id %u: texture object %llx unknown (not initialized through nvnTextureInitialize?)\n", (unsigned)A1, (unsigned long long)A2);
     if (A3) memcpy(&e.view, P(A3), sizeof e.view);
+    {   /* TEST aid: SPLAT_TPOOLID=<hex id>[,<hex id>]: every registration of those texture pool slots */
+        static int ns = -1; static uint32_t ids[2];
+        if (ns < 0) { const char *s = getenv("SPLAT_TPOOLID"); ns = 0; while (s && *s && ns < 2) { ids[ns++] = (uint32_t)strtoul(s, (char **)&s, 16); if (*s == ',') s++; else break; } }
+        for (int k = 0; k < ns; k++) if ((uint32_t)A1 == ids[k]) { static volatile LONG nr; if (InterlockedIncrement(&nr) <= 60) {
+            printf("splat_treg: frame %lld id %x tex %llx %dx%d format 0x%x flags 0x%x mem %p (from %llx)\n", nvn_front_frame_next(), (unsigned)A1, (unsigned long long)A2,
+                   e.tex ? e.tex->b.width : 0, e.tex ? e.tex->b.height : 0, e.tex ? e.tex->b.format : 0, e.tex ? e.tex->b.flags : 0, e.tex ? (void *)e.tex->mem : NULL, (unsigned long long)c->x[30]); fflush(stdout); } }
+    }
+    if (posted) { TReg r = {tp, (uint32_t)A1, e}; gl_post(job_tpool_put, &r, sizeof r); return; }
     AcquireSRWLockExclusive(&g_pool_lock);
     tp->e[(uint32_t)A1] = e;
     ReleaseSRWLockExclusive(&g_pool_lock);
@@ -4460,7 +4717,7 @@ static void vstream_divisor(Ctx *c) { wr32(A0 + 4, (uint32_t)A1); }
 /* ---- command buffers: recording */
 static void cmd_initialize(Ctx *c) { cb_new(A0); RET(1); }
 static void cmd_finalize(Ctx *c) { CmdBuf *cb = hobj(A0, K_CMD); if (cb) { cb_forget(cb); free(cb->data); free(cb); wr32(A0 + 8, 0); } }
-static void cmd_add_command_memory(Ctx *c) { CmdBuf *cb = cb_get(A0); cb->cmd_size = A3; cb->cmd_used = 0; }       /* (cmdbuf, pool, offset, size): a new block replaces the current one */
+static void cmd_add_command_memory(Ctx *c) { CmdBuf *cb = cb_get(A0); cb->cmd_size = A3; cb->cmd_used = 0; cb->mem_pool = A1; cb->mem_off = A2; cb->rec_start = 0; }       /* (cmdbuf, pool, offset, size): a new block replaces the current one */
 static void cmd_add_control_memory(Ctx *c) { CmdBuf *cb = cb_get(A0); cb->ctrl_size = A2; cb->ctrl_used = 0; }     /* (cmdbuf, memory, size) */
 static void cmd_get_command_size(Ctx *c) { RET(cb_get(A0)->cmd_size); }
 static void cmd_get_control_size(Ctx *c) { RET(cb_get(A0)->ctrl_size); }
@@ -4473,16 +4730,24 @@ int display_l1_trace(void); double display_l1_ms(void); const char *guest_thread
 int display_l1_trace(void); double display_l1_ms(void); const char *guest_thread_name_of(DWORD tid);
 #endif
 #define L1T(...) do { if (display_l1_trace()) { char l1b_[240]; snprintf(l1b_, sizeof l1b_, __VA_ARGS__); printf("l1-trace: %+8.2f %-26s lr %09llx %s%c", display_l1_ms(), guest_thread_name_of(GetCurrentThreadId()) ? guest_thread_name_of(GetCurrentThreadId()) : "?", (unsigned long long)c->x[30], l1b_, 10); } } while (0)
-static void cmd_begin(Ctx *c) { L1T("begin recording cb %llx", (unsigned long long)A0); CmdBuf *cb = cb_get(A0); cb->len = 0; cb->recording = 1; cb->rec_cmd = cb->rec_ctrl = 0; cb->dispatches = 0; }
+static void cmd_begin(Ctx *c) { L1T("begin recording cb %llx", (unsigned long long)A0); CmdBuf *cb = cb_get(A0); cb->len = 0; cb->recording = 1; cb->rec_cmd = cb->rec_ctrl = 0; cb->dispatches = 0; cb->rec_start = cb->cmd_used; }
 static void cmd_end(Ctx *c) {
     CmdBuf *cb = cb_get(A0);
     cb->ctrl_used += 32; cb->rec_ctrl += 32;
+    if (cb->rec_start > cb->cmd_used) cb->rec_start = 0;      /* a new memory block came mid-recording: the list's last part is at the block's start */
+    list_range_next(cb->mem_pool, cb->mem_off + cb->rec_start, cb->mem_off + cb->cmd_used);
     uint64_t h = list_register(cb->data, cb->len, (uint32_t)cb->rec_cmd, (uint32_t)cb->rec_ctrl, (uint32_t)cb->dispatches);
     L1T("end recording cb %llx -> list %llx (%u bytes, %u dispatches)", (unsigned long long)A0, (unsigned long long)h, (unsigned)cb->len, (unsigned)cb->dispatches);
     cb->data = NULL; cb->len = cb->cap = 0; cb->recording = 0;
     RET(h);
 }
-static void cmd_call(Ctx *c) { uint64_t src = A2; int n = (int)A1; Cmd *m = rec(c, OP_CALL, (size_t)n * 8); memcpy(BLOB(m), P(src), (size_t)n * 8); }
+static void cmd_call(Ctx *c) {
+    uint64_t src = A2; int n = (int)A1; Cmd *m = rec(c, OP_CALL, (size_t)n * 8); memcpy(BLOB(m), P(src), (size_t)n * 8);
+    AcquireSRWLockShared(&g_list_lock);          /* a list another list calls is a display list (E020): see list_collect */
+    for (int k = 0; k < n; k++) { uint64_t h = ((uint64_t *)P(src))[k]; uint32_t i = (uint32_t)h - 1;
+        if (h && i < (uint32_t)g_list_count && g_lists[i].data && (g_lists[i].gen & 0x7fffffff) == (uint32_t)(h >> 32) && !g_lists[i].called && !InterlockedExchange(&g_lists[i].called, 1)) InterlockedIncrement64(&g_ls_called); }
+    ReleaseSRWLockShared(&g_list_lock);
+}
 static void cmd_texpool(Ctx *c) { rec(c, OP_TEXPOOL, 0)->a[0] = (uint64_t)(uintptr_t)hobj(A1, K_TPOOL); }
 static void cmd_smppool(Ctx *c) { rec(c, OP_SMPPOOL, 0)->a[0] = (uint64_t)(uintptr_t)hobj(A1, K_SPOOL); }
 static void cmd_program(Ctx *c) { rec(c, OP_PROGRAM, 0)->a[0] = (uint64_t)(uintptr_t)hobj(A1, K_PROG); }
@@ -4565,10 +4830,34 @@ static void cmd_clear_ds(Ctx *c) { float d = F0; Cmd *m = rec(c, OP_CLEARDS, 0);
 /* Splat2PC TEST ONLY (2026-11-26, E020 Inkling body never drawn): SPLAT_DRAWSTACK=1: the guest call stack of every draw the
  * game records, each distinct stack printed once (at most 400): every code path that leads to a draw. */
 void nvn_vk_wd_addr(uint64_t pc, char *out, size_t n);
+static __declspec(thread) unsigned long long t_draws, t_tag0, t_tag1;
+static volatile long long g_dl_at = -1;
+void nvn_drawlog_start_at(long long frame) { g_dl_at = frame; }   /* a game's diagnostics can start SPLAT_DRAWLOG at an event */
+void nvn_set_diag_tag(unsigned long long a, unsigned long long b) { t_tag0 = a; t_tag1 = b; }
+unsigned long long nvn_tls_draw_count(void) { return t_draws; }
 static void draw_stack(Ctx *c) {
+    t_draws++;
+    {   /* SPLAT_DRAWLOG=<frame>: every draw with count >= 100 from that frame on (max 600 lines), with its guest stack, no dedup */
+        static volatile LONG nl;
+        if (g_dl_at < 0) g_dl_at = getenv("SPLAT_DRAWLOG") ? atoll(getenv("SPLAT_DRAWLOG")) : 0;
+        long long at = g_dl_at;
+        static const char *skip; static int sk_init;   /* SPLAT_DRAWLOG_SKIP=<hex guest fn>: drop draws whose stack has it */
+        if (!sk_init) { skip = getenv("SPLAT_DRAWLOG_SKIP"); sk_init = 1; }
+        if (at && c->x[3] >= 100 && c->x[3] < 0x1000000 && nvn_front_frame_next() >= at && nl < 600) {
+            void *fr[24]; USHORT n = RtlCaptureStackBackTrace(2, 24, fr, NULL);
+            char line[1024]; int k = snprintf(line, sizeof line, "splat_drawlog: f%lld tid %lu tag %llx %08llx count %llu cb %llx lr %llx:", (long long)nvn_front_frame_next(), GetCurrentThreadId(), t_tag0, t_tag1,
+                                               (unsigned long long)c->x[3], (unsigned long long)c->x[0], (unsigned long long)c->x[30]);
+            for (int i = 0, g = 0; i < n && g < 9 && k < (int)sizeof line - 40; i++) {
+                char s[160]; nvn_vk_wd_addr((uint64_t)(uintptr_t)fr[i], s, sizeof s);
+                const char *gs = strstr(s, "guest f_"); if (!gs) continue;
+                const char *f = gs + 8, *e = strchr(f, ' '); k += snprintf(line + k, sizeof line - k, " %.*s", (int)(e ? e - f : (long long)strlen(f)), f); g++;
+            }
+            if (!(skip && strstr(line, skip)) && InterlockedIncrement(&nl) <= 600) printf("%s\n", line);
+        }
+    }
     static int on = -1; static uint64_t seen[400]; static LONG nseen; static SRWLOCK lk = SRWLOCK_INIT;
-    if (on < 0) on = getenv("SPLAT_DRAWSTACK") && atoi(getenv("SPLAT_DRAWSTACK"));
-    if (!on || nseen >= 400) return;
+    if (on < 0) on = getenv("SPLAT_DRAWSTACK") ? atoi(getenv("SPLAT_DRAWSTACK")) : 0;   /* value = first frame (1 = from the start) */
+    if (!on || nseen >= 400 || nvn_front_frame_next() < on) return;
     void *fr[40]; USHORT n = RtlCaptureStackBackTrace(2, 40, fr, NULL);
     uint64_t h = 1469598103934665603ULL ^ c->x[30];
     for (int i = 0; i < n; i++) h = (h ^ (uint64_t)(uintptr_t)fr[i]) * 1099511628211ULL;
@@ -4588,15 +4877,33 @@ static void cmd_draw_arrays(Ctx *c) { draw_stack(c); Cmd *m = rec(c, OP_DRAW_ARR
 static void cmd_draw_arrays_inst(Ctx *c) { draw_stack(c); rec(c, OP_DRAW_ARRAYS, 0); }                                            /* (cmdbuf, mode, first, count, baseInstance, instanceCount) */
 static void cmd_draw_elements(Ctx *c) { draw_stack(c); Cmd *m = rec(c, OP_DRAW_ELEMENTS, 0); m->a[4] = 0; m->a[5] = 0; m->a[6] = 1; }   /* (cmdbuf, mode, type, count, indexBuffer) */
 static void cmd_draw_elements_bv(Ctx *c) { draw_stack(c); Cmd *m = rec(c, OP_DRAW_ELEMENTS, 0); m->a[5] = 0; m->a[6] = 1; }             /* (.., baseVertex) */
-static void cmd_draw_elements_inst(Ctx *c) { draw_stack(c);            /* (cmdbuf, mode, type, count, indexBuffer, baseVertex, baseInstance, instanceCount) */
+int rt_readable(uint64_t a) {
+    MEMORY_BASIC_INFORMATION mi;
+    return a >= 0x10000 && VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+}
+static void cmd_draw_elements_inst(Ctx *c) { draw_stack(c);           /* (cmdbuf, mode, type, count, indexBuffer, baseVertex, baseInstance, instanceCount) */
     static int nlog;
     logf_limited(&nlog, 6, "nvn_gl: DrawElementsInstanced mode %d type %d count %d index %llx x5=%d x6=%d x7=%d\n", (int)A1, (int)A2, (int)A3, (unsigned long long)A4, (int)A5, (int)A6, (int)A7);
+    {   /* SPLAT_INSTLOG=1 (test aid): the guest call chain of instanced draws (instanceCount >= 2), first 24 distinct chains */
+        static int on = -1; if (on < 0) on = getenv("SPLAT_INSTLOG") != NULL;
+        if (on && (int)A7 >= 2) {
+            static uint64_t seen[24][6]; static int n; static volatile LONG lk;
+            uint64_t ch[6] = {0}, fp = c->x[29];
+            for (int k = 0; k < 6 && fp && rt_readable(fp) && rt_readable(fp + 8); k++) { ch[k] = *(uint64_t *)(uintptr_t)(fp + 8); fp = *(uint64_t *)(uintptr_t)fp; }
+            while (InterlockedExchange(&lk, 1)) {}
+            int dup = 0; for (int i = 0; i < n; i++) if (!memcmp(seen[i], ch, sizeof ch)) dup = 1;
+            if (!dup && n < 24) { memcpy(seen[n++], ch, sizeof ch);
+                printf("splat_inst: target %dx%d %p inst %d count %d lr %llx chain %llx %llx %llx %llx %llx %llx\n", S.fbo_w, S.fbo_h, (void *)S.color0, (int)A7, (int)A3, (unsigned long long)c->x[30],
+                       (unsigned long long)ch[0], (unsigned long long)ch[1], (unsigned long long)ch[2], (unsigned long long)ch[3], (unsigned long long)ch[4], (unsigned long long)ch[5]); fflush(stdout); }
+            InterlockedExchange(&lk, 0);
+        }
+    }
     rec(c, OP_DRAW_ELEMENTS, 0);
 }
 static void cmd_copy_buf_tex(Ctx *c) {                  /* (cmdbuf, buffer, texture, view, region, flags) */
     uint64_t view = A3, region = A4;
     Tex *t = hobj(A2, K_TEX);
-    Cmd *m = rec(c, OP_COPY_BUF_TEX, 48);
+    Cmd *m = rec(c, OP_COPY_BUF_TEX, 56);      /* E035: +8 = a hash of the source at record time (SPLAT_WTLOG) */
     CmdBuf *cb = cb_get(A0);
     /* PR #14 (xtlg511): the copy takes the strides this command buffer has now (SetCopyRowStride / SetCopyImageStride), as
      * NVN does: at replay the running stride state may come from another command buffer's copies (a 320x320 upload read with
@@ -4605,6 +4912,19 @@ static void cmd_copy_buf_tex(Ctx *c) {                  /* (cmdbuf, buffer, text
     memset(BLOB(m), 0, 48);
     if (view) memcpy(BLOB(m), P(view), sizeof(View));
     if (region) memcpy(BLOB(m) + 24, P(region), 24);
+    {   uint64_t hh = 0; memcpy(BLOB(m) + 48, &hh, 8);
+        static int ww = -2; if (ww == -2) ww = getenv("SPLAT_WTLOG") ? atoi(getenv("SPLAT_WTLOG")) : -1;
+        if (ww > 0 && t && (int)t->b.width == ww && region && m->a[0]) {
+            int rg[6]; memcpy(rg, P(region), 24);
+            size_t n = (size_t)(cb->row_stride ? cb->row_stride : (int64_t)rg[3] * 16) * (size_t)(rg[4] > 0 ? rg[4] : 1);
+            if (n > (4u << 20)) n = 4u << 20;
+            hh = 1469598103934665603ull; const uint8_t *src = P(m->a[0]); for (size_t i = 0; i < n; i++) hh = (hh ^ src[i]) * 1099511628211ull;
+            memcpy(BLOB(m) + 48, &hh, 8);
+            static volatile LONG nl; if (InterlockedIncrement(&nl) <= 300)
+                printf("splat_cbt: frame %lld record copy into %dx%d f%x region %d,%d %dx%d stride %lld src %llx bytes %zu hash %016llx%c", nvn_front_frame_next(), t->b.width, t->b.height, t->b.format,
+                       rg[0], rg[1], rg[3], rg[4], (long long)cb->row_stride, (unsigned long long)m->a[0], n, (unsigned long long)hh, 10);
+        }
+    }
 }
 static void cmd_copy_tex_tex(Ctx *c) {                  /* (cmdbuf, src, srcView, srcRegion, dst, dstView, dstRegion, flags) */
     uint64_t sv = A2, sr = A3, dv = A5, dr = A6;
@@ -4616,6 +4936,15 @@ static void cmd_copy_tex_tex(Ctx *c) {                  /* (cmdbuf, src, srcView
     if (sr) memcpy(BLOB(m) + 24, P(sr), 24);
     if (dv) memcpy(BLOB(m) + 48, P(dv), sizeof(View));
     if (dr) memcpy(BLOB(m) + 72, P(dr), 24);
+    {   /* SPLAT_COPYLOG=1 (test aid): texture-to-texture copies recorded, first 80 */
+        static int on = -1; static volatile LONG n; if (on < 0) on = getenv("SPLAT_COPYLOG") != NULL;
+        if (on && c->x[30] != 0x7101762ffcULL && c->x[30] != 0x7101762d4cULL && InterlockedIncrement(&n) <= 80) {     /* not the two mip-chain makers */
+            int32_t srg[6] = {0}, drg[6] = {0}; if (sr) memcpy(srg, P(sr), 24); if (dr) memcpy(drg, P(dr), 24);
+            printf("splat_copy: frame %lld src %dx%d fmt 0x%x region %d,%d %dx%d -> dst %dx%d fmt 0x%x mem %p region %d,%d %dx%d flags %llx lr %llx\n", nvn_front_frame_next(),
+                   s ? s->b.width : -1, s ? s->b.height : -1, s ? s->b.format : 0, srg[0], srg[1], srg[3], srg[4], d ? d->b.width : -1, d ? d->b.height : -1, d ? d->b.format : 0,
+                   d ? (void *)d->mem : NULL, drg[0], drg[1], drg[3], drg[4], (unsigned long long)A7, (unsigned long long)c->x[30]); fflush(stdout);
+        }
+    }
 }
 static void cmd_copy_tex_buf(Ctx *c) {                  /* (cmdbuf, texture, view, region, buffer, flags) */
     uint64_t view = A2, region = A3;
@@ -4750,6 +5079,7 @@ void nvn_front_racechk(const uint64_t *handles, int count, int phase) {      /* 
 /* ---- queue and window */
 static void l1_pipe_after_submit(void); static int l1_pipe_wait(void);
 static void queue_submit(Ctx *c) {                      /* (queue, count, handles) */
+    { extern DWORD g_submit_tid; g_submit_tid = GetCurrentThreadId(); }      /* SPLAT_SECLOG: the game thread that submits GPU work */
     SubmitJob j = {(int)A1, P(A2)};
     L1T("SUBMIT %d lists: %llx %llx %llx %llx", (int)A1, A2 && A1 > 0 ? (unsigned long long)rd64(A2) : 0ull, A2 && A1 > 1 ? (unsigned long long)rd64(A2 + 8) : 0ull, A2 && A1 > 2 ? (unsigned long long)rd64(A2 + 16) : 0ull, A2 && A1 > 3 ? (unsigned long long)rd64(A2 + 24) : 0ull);
     { void display_l1_submit(void); display_l1_submit(); }      /* L1: submits between the game's wait for the window texture and its present */
@@ -4802,7 +5132,7 @@ int nvn_front_tex_is_window(const Tex *t) { for (int i = 0; i < g_window_tex_n; 
 static void win_initialize(Ctx *c) {                    /* (window, builder) */
     Window *w = hnew(A0, K_WIN, sizeof *w);
     w->count = (int)(rd32(A1) & 0xff) <= 6 ? (int)(rd32(A1) & 0xff) : 0;
-    w->interval = rd8(A1 + 4); w->nactive = rd8(A1 + 5); w->native = rd64(A1 + 56);
+    w->interval = rd8(A1 + 4); w->nactive = rd8(A1 + 5); w->native = rd64(A1 + 56); g_game_interval = w->interval;
     display_set_interval(w->interval);
     for (int i = 0; i < w->count; i++) w->tex[i] = hobj(rd64(A1 + 8 + (uint64_t)i * 8), K_TEX);
     for (int i = 0; i < w->count; i++) if (g_window_tex_n < 16) g_window_tex[g_window_tex_n++] = w->tex[i];
@@ -4920,7 +5250,48 @@ static void l1_pipe_after_submit(void) {
     display_wait_refresh();
 }
 void nvn_l1_report(FILE *out) { if (g_l1_early_n || g_l1_early_miss) fprintf(out, "l1: early presents %lld, game presents that did not match an early present %lld%c", (long long)g_l1_early_n, (long long)g_l1_early_miss, 10); }
+/* 2026-11-28 (input replay sync): the game's own clock in seconds = presented frames x present interval / 60, counted
+ * on the game thread. Audio follows it during an input replay (hle_audio.c), so stream-timed scenes take the same number
+ * of game frames as when the recording was made. */
+static volatile double g_game_time;
+double nvn_front_game_time(void) { return g_game_time; }
+/* 2026-11-29 (per-second perf line, SPLAT_SECLOG): CPU time used so far by the game's present thread (its main loop), ms */
+DWORD g_submit_tid;
+/* SPLAT_SECLOG: CPU ms used since the previous call by the busiest thread other than `skip` (the render thread), and by all of
+ * them together; *busiest_tid = that thread. One thread snapshot per call (once a second). */
+void nvn_front_cpu_split(DWORD skip, double *busiest, double *all, DWORD *busiest_tid) {
+    /* 2026-11-29: CreateToolhelp32Snapshot lists EVERY thread of the system and cost a ~25 ms frame once a second (the 42-46 ms
+     * 'max' in every splat_sec second, hub and mission). Now the thread handles are kept open and the snapshot is taken only
+     * every 10th call (new game threads are picked up within 10 s; a handle of a thread that ended just stops counting). */
+    static struct { DWORD tid; HANDLE h; ULONGLONG cpu; } tab[1024]; static int n, calls;
+    *busiest = *all = 0; *busiest_tid = 0;
+    if (calls++ % 10 == 0) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te; te.dwSize = sizeof te; DWORD pid = GetCurrentProcessId();
+            for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+                if (te.th32OwnerProcessID != pid || te.th32ThreadID == skip) continue;
+                int i; for (i = 0; i < n && tab[i].tid != te.th32ThreadID; i++) {}
+                if (i < n || n >= 1024) continue;
+                HANDLE h = OpenThread(0x0800, FALSE, te.th32ThreadID); FILETIME c, e, k, u;
+                if (!h) continue;
+                tab[n].tid = te.th32ThreadID; tab[n].h = h; tab[n].cpu = 0;
+                if (GetThreadTimes(h, &c, &e, &k, &u)) tab[n].cpu = (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);
+                n++;
+            }
+            CloseHandle(snap);
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        FILETIME c, e, k, u;
+        if (!GetThreadTimes(tab[i].h, &c, &e, &k, &u)) continue;
+        ULONGLONG cpu = (((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) + (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);
+        double d = (double)(cpu - tab[i].cpu) / 10000.0; tab[i].cpu = cpu;
+        *all += d; if (d > *busiest) { *busiest = d; *busiest_tid = tab[i].tid; }
+    }
+}
 static void queue_present(Ctx *c) {                     /* (queue, window, textureIndex) */
+    g_game_time += (double)(g_game_interval > 0 ? g_game_interval : 1) / 60.0;
     PresentJob j = {hobj(A1, K_WIN), (int)A2};
     L1T("PRESENT texture %d", (int)A2);
     if (j.win && j.win->native && j.win->native == album_movie_native_window()) { gl_run(g_rb->present_movie, &j); return; }
@@ -5259,7 +5630,7 @@ static void tex_view_offset(Ctx *c) {                   /* (texture, view): wher
     Tex *t = hobj(A0, K_TEX);
     View v;
     TexLayout L;
-    if (!t || !A1 || (t->b.flags & 0x10)) { RET(0); return; }
+    if (!t || !A1 || tex_pitch(&t->b)) { RET(0); return; }
     memcpy(&v, P(A1), sizeof v);
     tex_lay(&t->b, &L);
     int level = (v.set & 0x81) == 0x81 ? v.lvl0 : 0, layer = (v.set & 0x82) == 0x82 ? v.lay0 : 0;
@@ -5297,7 +5668,7 @@ static void job_read_texels(void *arg) {
         TexLayout L;
         if (tf && tf->sw_decode) { logf_limited(&nlog, 5, "nvn_gl: InvalidateTexels on a texture of format 0x%x that is kept decoded: its pool memory is not rewritten\n", t->b.format); return; }
         if (t->b.samples > 1) { logf_limited(&nlog, 5, "nvn_gl: InvalidateTexels on a multisample texture: its pool memory is not rewritten\n"); return; }
-        if (t->b.flags & 0x10) {
+        if (tex_pitch(&t->b)) {
             int64_t stride = t->b.stride ? t->b.stride : (int64_t)t->b.width * f.bpb;
             if (f.kind == 4 || t->mem + stride * t->b.height > t->limit) return;
             glPixelStorei(0x0D02, (GLint)(stride / f.bpb));
@@ -5317,7 +5688,7 @@ static void job_read_texels(void *arg) {
                 tex_swizzle_level(&L, level, tmp, dst);
             }
         }
-        t->hash = mem_hash(t->mem, t->data_size, t->ww_hashed || (t->b.flags & 0x10) != 0);
+        t->hash = mem_hash(t->mem, t->data_size, t->ww_hashed || tex_pitch(&t->b));
     }
     GLenum e = glGetError();
     if (e) logf_limited(&nlog, 10, "nvn_gl: reading texels of texture %dx%dx%d format 0x%x failed: GL error 0x%x\n", t->b.width, t->b.height, t->b.depth, t->b.format, e);
@@ -5375,7 +5746,7 @@ static void wb_get_num_textures(Ctx *c) { RET(rd32(A0) & 0xff); }
 static void wb_get_num_active(Ctx *c) { RET(rd8(A0 + 5) ? rd8(A0 + 5) : (rd32(A0) & 0xff)); }
 static void wb_get_texture(Ctx *c) { RET((uint32_t)A1 < 6 ? rd64(A0 + 8 + (A1 & 7) * 8) : 0); }
 static void win_finalize(Ctx *c) { gl_barrier(); Window *w = hobj(A0, K_WIN); if (w) { wr32(A0 + 8, 0); w->count = 0; } nvn_label_drop(A0); }
-static void win_set_interval(Ctx *c) { Window *w = hobj(A0, K_WIN); if (w) { w->interval = (int)A1; display_set_interval((int)A1); } }
+static void win_set_interval(Ctx *c) { Window *w = hobj(A0, K_WIN); g_game_interval = (int)A1; if (w) { w->interval = (int)A1; display_set_interval((int)A1); } }
 static void win_get_interval(Ctx *c) { Window *w = hobj(A0, K_WIN); RET(w ? w->interval : 1); }
 static void win_get_native(Ctx *c) { Window *w = hobj(A0, K_WIN); RET(w ? w->native : 0); }
 static void win_get_num_textures(Ctx *c) { Window *w = hobj(A0, K_WIN); RET(w ? w->count : 0); }
@@ -5519,9 +5890,21 @@ static void dev_finalize_command_handle(Ctx *c) {       /* (device, handle): the
 void nvn_render_run(void (*fn)(void *), void *arg) { gl_run(fn, arg); }
 /* PR #41: pool / buffer finalization may be followed at once by a decommit or reuse of the guest's storage. A queue barrier
  * alone is not enough on Vulkan: kept compute buffers and asynchronous landings outlive the jobs that used them. */
+static volatile LONG64 g_retire_async, g_retire_sync;
 void nvn_front_memory_retire(uint64_t addr, uint64_t size) {
     if (!addr || !size || !g_render_tid) return;
-    if (g_rb == &rb_vk) { Range range = {addr, size}; gl_run(nvn_vk_memory_retire, &range); }
+    if (g_rb == &rb_vk) {
+        /* perf 2026-11-28: a full drain per freed pool/buffer cost 6-13 ms per frame of the game thread in the shooting range.
+         * When no compute buffer of the renderer covers any of the range, nothing will be landed into it: the retire is
+         * queued in order without waiting. SPLAT_RETIRE_SYNC=1: always wait, as before. */
+        static int sync = -1;
+        int nvn_vk_cb_overlaps(uint64_t a, uint64_t n);
+        if (sync < 0) sync = !(getenv("SPLAT_RETIRE_SYNC") && !atoi(getenv("SPLAT_RETIRE_SYNC")));      /* E032 root cause: =0 posts, and the posted write can hit memory the game has reused; keep sync */
+        Range range = {addr, size};
+        if (!sync && gl_async_on() && g_async_pending && !nvn_vk_cb_overlaps(addr, size)) { InterlockedIncrement64(&g_retire_async); gl_post(nvn_vk_memory_retire, &range, sizeof range); return; }
+        InterlockedIncrement64(&g_retire_sync);
+        gl_run(nvn_vk_memory_retire, &range);
+    }
     else gl_barrier();
 }
 /* Seam step S2: the OpenGL back end as an RBackend (nvn_front.h); rb_vk is in nvn_vk_draw.c. */
@@ -5533,6 +5916,14 @@ const RBackend rb_gl = {"gl", job_submit, job_submit_async, job_present, job_pre
  * the statics above; nothing here calls OpenGL. Render thread only, except where the callee has its own lock. */
 int nvn_front_fmt(int nvn_format, Fmt *f) { return fmt_get(nvn_format, f); }
 uint8_t *nvn_front_list(uint64_t handle, size_t *len) { return list_lookup(handle, len); }
+void nvn_front_list_why(uint64_t h, char *out, size_t n) {   /* diagnostics: why a handle is unknown */
+    uint32_t i = (uint32_t)h - 1;
+    AcquireSRWLockShared(&g_list_lock);
+    if (!h || i >= (uint32_t)g_list_count) snprintf(out, n, "never registered");
+    else { List *l = &g_lists[i]; snprintf(out, n, "slot gen now %u (handle gen %u), last free: %s at frame %lld, its list was created frame %lld, last used %lld, used on %ld frames; frame now %lld",
+                l->gen & 0x7fffffff, (unsigned)(h >> 32), l->why == 1 ? "FINALIZED by the game" : l->why == 2 ? "AGE" : l->why == 3 ? "MEMORY REUSED" : "-", (long long)l->freed_at, (long long)l->created, (long long)l->last_used, (long)l->last_fu, (long long)g_st.frames); }
+    ReleaseSRWLockShared(&g_list_lock);
+}
 /* Track V session 4, step-aligned comparison of the two renderers: with SSBU_SHOT_STEPS=1 the scripted input (nnhid.c)
  * asks for a screenshot when a key step of SSBU_SEQ begins; the next presented frame is saved as step_<n>.bmp in
  * SSBU_SHOT_DIR by whichever back end runs. Counted in input polls, so both renderers save the same game frame. */
@@ -5541,6 +5932,33 @@ void nvn_front_shot_step(int step) { static int on = -1; if (on < 0) on = getenv
 int nvn_front_take_step_shot(void) { return g_step_shot ? (int)InterlockedExchange(&g_step_shot, 0) : 0; }
 void nvn_front_batch_begin(void) { g_serial++; }
 void nvn_front_barrier_texmem(void) { g_serial++; }
+/* 2026-11-29 (M003, games/splat2/prompt_font.c): game code that rewrites the texels of a texture the game made from a
+ * file (the button-icon sheet when the player's device changes). Finds live textures of that size whose memory holds the
+ * bytes (n bytes from the texture's start, or `skew` bytes before / after it), and marks one rewritten so it is uploaded
+ * again. Any thread. Returns the number of memory addresses written to out. */
+int nvn_front_find_tex_mem(int w, int h, const void *bytes, size_t n, void **out, int max) {
+    int found = 0;
+    AcquireSRWLockShared(&g_tex_range_lock);
+    for (size_t i = 0; i < g_tex_range_count && found < max; i++) {
+        Tex *t = g_tex_ranges[i].tex;
+        if (!t || t->dead || (int)t->b.width != w || (int)t->b.height != h || !t->mem || t->storage < n) continue;
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(t->mem, &mi, sizeof mi) || mi.State != MEM_COMMIT || (const uint8_t *)mi.BaseAddress + mi.RegionSize < t->mem + n) continue;
+        if (memcmp(t->mem, bytes, n)) continue;
+        int dup = 0; for (int k = 0; k < found; k++) dup |= out[k] == (void *)t->mem;
+        if (!dup) out[found++] = t->mem;
+    }
+    ReleaseSRWLockShared(&g_tex_range_lock);
+    return found;
+}
+void nvn_front_tex_rewritten(const void *mem) {
+    AcquireSRWLockShared(&g_tex_range_lock);
+    for (size_t i = tex_range_lower((uint64_t)(uintptr_t)mem); i < g_tex_range_count && g_tex_ranges[i].begin == (uint64_t)(uintptr_t)mem; i++) {
+        Tex *t = g_tex_ranges[i].tex;
+        if (t && !t->dead) { t->dirty = 1; t->gpu_written = 0; }
+    }
+    ReleaseSRWLockShared(&g_tex_range_lock);
+}
 int nvn_front_tex_layers(const Tex *t) { return tex_layers(&t->b); }
 int nvn_front_tex_levels(const Tex *t) {
     const TexBuilder *b = &t->b;
@@ -5550,25 +5968,93 @@ int nvn_front_tex_levels(const Tex *t) {
     return b->samples > 1 ? 1 : levels > maxl ? maxl : levels;
 }
 /* The decision of tex_sync without its OpenGL calls (the same rule, the same fields of Tex). */
+/* TEST aid (perf), SPLAT_HASHLOG=1: which textures are hashed in full on the render thread (nvn_front_tex_changed), every
+ * 10 s the 12 with the most bytes hashed: size, format, watched or not, how often unchanged. Render thread only. */
+static void hashlog_note(Tex *t, int watched, int same) {
+    static int on = -1;
+    if (on < 0) on = getenv("SPLAT_HASHLOG") && atoi(getenv("SPLAT_HASHLOG"));
+    if (!on) return;
+    enum { HN = 1024 };
+    static struct { Tex *t; LONG64 bytes, n, same, watched; } L[HN]; static int nl; static ULONGLONG last;
+    int i = 0; for (; i < nl && L[i].t != t; i++) {}
+    if (i == nl) { if (nl >= HN) return; L[nl].t = t; L[nl].bytes = L[nl].n = L[nl].same = L[nl].watched = 0; nl++; }
+    L[i].bytes += (LONG64)t->data_size; L[i].n++; L[i].same += same; L[i].watched += watched;
+    ULONGLONG now = GetTickCount64(); if (!last) last = now;
+    if (now - last < 10000) return;
+    last = now;
+    LONG64 all = 0; for (int k = 0; k < nl; k++) all += L[k].bytes;
+    printf("hashlog: last 10 s: %d textures hashed, %.1f MB in all\n", nl, all / 1048576.0);
+    for (int r = 0; r < 12; r++) {
+        int best = -1; for (int k = 0; k < nl; k++) if (L[k].bytes > 0 && (best < 0 || L[k].bytes > L[best].bytes)) best = k;
+        if (best < 0) break;
+        Tex *q = L[best].t;
+        printf("hashlog:   %dx%d fmt 0x%x flags 0x%x levels %d size %zu mem %p: %lld hashes (%lld unchanged, %lld write-watched), %.1f MB\n", q->b.width, q->b.height, q->b.format, q->b.flags, q->b.levels, q->data_size,
+               (void *)q->mem, (long long)L[best].n, (long long)L[best].same, (long long)L[best].watched, L[best].bytes / 1048576.0);
+        L[best].bytes = -L[best].bytes - 1;
+    }
+    nl = 0; fflush(stdout);
+}
+static int cputex_match(const Tex *t) {      /* SPLAT_CPUTEX_FORCE=<w>x<h> (logs + checks GPU-written too), SPLAT_CPUTEX_LOG=<w>x<h> (logs only) */
+    static int fw = -1, fh; if (fw < 0) { fw = 0; const char *e = getenv("SPLAT_CPUTEX_FORCE"); if (!e) e = getenv("SPLAT_CPUTEX_LOG"); if (e) sscanf(e, "%dx%d", &fw, &fh); }
+    return fw && (int)t->b.width == fw && (int)t->b.height == fh;
+}
 int nvn_front_tex_changed(Tex *t) {
     Fmt f;
+    if (cputex_match(t) && getenv("SPLAT_CPUTEX_WATCH")) { static int armed; if (!armed && t->uploaded && !t->gpu_written && !t->b.packaged && (!getenv("SPLAT_CPUTEX_FMT") || (int)t->b.format == (int)strtol(getenv("SPLAT_CPUTEX_FMT"), NULL, 0))) {      /* E037: not a GPU-written texture of that size */ armed = 1; void rt_watch_arm(uint64_t, uint64_t, int);
+        uint64_t off = strtoull(getenv("SPLAT_CPUTEX_WATCH"), NULL, 0); rt_watch_arm((uint64_t)(uintptr_t)t->mem + off, 8192, 8);
+        printf("splat_cputex: write watch armed on +0x%llx..+0x%llx (rt.log \"watch\")%c", (unsigned long long)off, (unsigned long long)off + 8192, 10); fflush(stdout); } }
+    if (cputex_match(t)) { static volatile LONG nc; LONG k = InterlockedIncrement(&nc);
+        if (k % 500 == 0) { const uint8_t *q = tex_source(t); size_t nz = 0; for (size_t i = 0x20000; i < 0x40000 && i < t->data_size; i++) nz += q[i] != 0; printf("splat_cputex: nonzero now %zu (data_size %zu)%c", nz, t->data_size, 10); }
+        if (k <= 6 || k % 500 == 0) { printf("splat_cputex: check %ld (serial %u, texture %u, frame %lld) of %dx%d mem %p: checked %s, gpu_written %d, uploaded %d, packaged %d%c", (long)k, g_serial, t->checked, nvn_front_frame_next(), t->b.width, t->b.height, (void *)t->mem,
+                                    t->checked == g_serial ? "already this serial" : "new", (int)t->gpu_written, (int)t->uploaded, t->b.packaged != 0, 10); fflush(stdout); } }
+    if (cputex_match(t)) { static int once; if (!once) { once = 1; printf("splat_cputex: builder flags 0x%x stride %lld has_layout %d layout0 %d target %d levels %d storage %zu%c", (unsigned)t->b.flags, (long long)t->b.stride, (int)t->b.has_layout, (int)t->b.layout[0], (int)t->b.target, (int)t->b.levels, t->data_size, 10); } }
     if (t->checked == g_serial) return 0;
     t->checked = g_serial;
+    if (cputex_match(t) && t->gpu_written) { static volatile LONG ng; if (InterlockedIncrement(&ng) <= 20) { printf("splat_cputex: frame %lld: %dx%d mem %p is marked GPU-written: CPU writes %s%c", nvn_front_frame_next(), t->b.width, t->b.height, (void *)t->mem, getenv("SPLAT_CPUTEX_FORCE") ? "checked anyway" : "IGNORED", 10); fflush(stdout); } }
     const uint8_t *src = tex_source(t);
+    if (cputex_match(t) && getenv("SPLAT_CPUTEX_REUP") && t->uploaded) { static long long lastf; long long fr = nvn_front_frame_next(); if (fr != lastf) { lastf = fr; t->dirty = 1; } }
+    {   /* E035 fix (2026-11-29): small CPU-filled pitch tables (0x10 / 0x40 + stride, never GPU-written, <= 1 MB; Splatoon 2's
+         * 128x250 wall-ink tile table) are uploaded again once per frame. Measured on an AMD iGPU: the Vulkan copy of the table
+         * sometimes lost a 64x128 block (zeros) while the guest memory never changed (SPLAT_CPUTEX_LOG readback, e035_compare);
+         * walls whose cells look up that block took no ink. Re-uploading every frame fixed it (SPLAT_CPUTEX_REUP test).
+         * Root cause on the Vulkan side still open (ERRORS.md E035). SPLAT_PITCH_REUP=0: off. */
+        static int on = -1; if (on < 0) on = !(getenv("SPLAT_PITCH_REUP") && !atoi(getenv("SPLAT_PITCH_REUP")));
+        if (on && t->uploaded && !t->gpu_written && tex_pitch(&t->b) && t->data_size <= (1u << 20) && !t->b.packaged) {
+            long long fr = nvn_front_frame_next();
+            if (t->reup_frame != fr) { t->reup_frame = fr; t->dirty = 1;
+                if (!t->reup_noted) { static volatile LONG nn; t->reup_noted = 1; if (InterlockedIncrement(&nn) <= 16) printf("nvn_tex: pitch table %dx%d f%x (%zu bytes) re-uploaded every frame (E035)%c", t->b.width, t->b.height, t->b.format, t->data_size, 10); } }
+        }
+    }
+    {   /* E035 test aid: SPLAT_CPUTEX_FORCE=<w>x<h>: textures of that size are checked for CPU writes even when marked GPU-written */
+        if (t->gpu_written && cputex_match(t) && getenv("SPLAT_CPUTEX_FORCE")) {
+            static volatile LONG nl; if (InterlockedIncrement(&nl) <= 4) { printf("splat_cputex: %dx%d f%x mem %p is marked GPU-written: checked for CPU writes anyway%c", t->b.width, t->b.height, t->b.format, (void *)t->mem, 10); fflush(stdout); }
+            t->gpu_written = 0; t->dirty = 1;
+        }
+    }
     if (t->gpu_written || !src || t->b.samples > 1 || !fmt_get(t->b.format, &f) || (f.kind >= 1 && f.kind <= 3)) return 0;
     if (!t->b.packaged && t->limit && src + t->data_size > t->limit) return 0;
     if (t->b.packaged && t->uploaded) return 0;
     LONG64 pf0 = pf_now();
     uint64_t newest = ww_newest(src, t->data_size);
+    if (cputex_match(t) && getenv("SPLAT_CPUTEX_REUP") && t->uploaded) {    /* E035: does the guest memory really change, and did the write watch see it? */
+        uint64_t hh = mem_hash(src, t->data_size, 1); static volatile LONG nr, nq;
+        if (hh != t->hash) { if (InterlockedIncrement(&nr) <= 60) {
+                printf("splat_cputex: frame %lld REAL CHANGE in guest memory; write watch %s (newest %llu, seen %llu)%c", nvn_front_frame_next(),
+                       newest > t->ww_seen ? "SAW it" : "MISSED it", (unsigned long long)newest, (unsigned long long)t->ww_seen, 10); fflush(stdout); } }
+        else if (InterlockedIncrement(&nq) % 600 == 0) { printf("splat_cputex: frame %lld guest memory unchanged (600 more checks)%c", nvn_front_frame_next(), 10); fflush(stdout); }
+    }
     if (newest) {
         if (t->uploaded && !t->dirty && t->ww_hashed && newest <= t->ww_seen) { g_ww_clean++; pf_add(PF_TEXHASH, pf0); return 0; }
         t->ww_seen = newest;
         g_ww_dirty++;
     } else g_ww_unwatched++;
-    uint64_t h = mem_hash(src, t->data_size, newest != 0 || (t->b.flags & 0x10) != 0);
+    uint64_t h = mem_hash(src, t->data_size, newest != 0 || tex_pitch(&t->b));
     int same = t->uploaded && !t->dirty && h == t->hash && (!newest || t->ww_hashed);
     t->ww_hashed = newest != 0;
     pf_add(PF_TEXHASH, pf0); g_pf_hash_bytes += (LONG64)t->data_size;
+    hashlog_note(t, newest != 0, same);
+    if (cputex_match(t)) { static volatile LONG nu; LONG k = InterlockedIncrement(&nu); if (k <= 12 || !same) { size_t nz = 0; for (size_t i = 0x20000; i < 0x40000 && i < t->data_size; i++) nz += src[i] != 0;
+        printf("splat_cputex: frame %lld hashed: write-watched %d, %s; nonzero bytes in +0x20000..0x40000: %zu%c", nvn_front_frame_next(), newest != 0, same ? "same" : "CHANGED: uploaded again", nz, 10); fflush(stdout); } }
     if (same) return 0;
     t->hash = h; t->uploaded = 1; t->dirty = 0;
     g_st.tex_uploads++;
@@ -5582,7 +6068,7 @@ int nvn_front_tex_read(Tex *t, int decode, nvn_front_put_fn *put) {
     TexBuilder *b = &t->b;
     const uint8_t *src = tex_source(t);
     if (!src || !fmt_get(b->format, &f)) return 0;
-    if (b->flags & 0x10) {                         /* linear: plain rows with a stride */
+    if (tex_pitch(b)) {                            /* linear: plain rows with a stride (0x10 or 0x40, E035) */
         int64_t stride = b->stride ? b->stride : (int64_t)b->width * f.bpb;
         if (f.kind == 4) return 0;
         put(t, 0, 0, b->width, b->height, 1, src, (size_t)stride * (size_t)b->height, 0, stride);
@@ -5600,6 +6086,8 @@ int nvn_front_tex_read(Tex *t, int decode, nvn_front_put_fn *put) {
             if (!b->packaged && t->limit && p + L.lvl_size[l] > t->limit) return 0;
             if (need > tmp_cap) { tmp_cap = need * 2; tmp = realloc(tmp, tmp_cap); }
             tex_deswizzle_level(&L, l, p, tmp);
+            if (cputex_match(t) && l == 0) { FILE *df = fopen("logs/auto/cputex_upload.bin", "wb"); if (df) { fwrite(tmp, 1, lin, df); fclose(df); }
+                printf("splat_cputex: upload deswizzled %zu bytes (w %d h %d) to logs/auto/cputex_upload.bin%c", lin, L.lvl_w[l], L.lvl_h[l], 10); }
             if (decode) {
                 tex_decode_rgba8(b->format, tmp, L.lvl_w[l], L.lvl_h[l], tmp + lin);
                 put(t, l, layer, L.lvl_w[l], L.lvl_h[l], 1, tmp + lin, (size_t)L.lvl_w[l] * L.lvl_h[l] * 4, 1, 0);
@@ -5626,12 +6114,18 @@ int nvn_front_tex_alive(const Tex *t) {
  * fragment unit 17 of every lit draw). No same-format texture exists, so the old fallbacks left target and sampler out.
  * Revive it: clear vk_dropped so the back end makes its image again (or shares one). SPLAT_REVIVE=0: off. */
 static volatile LONG64 g_revived;
-static Tex *tex_revive(Tex *d) {
+/* E021 (2026-11-28): also when the live texture over the memory has ANOTHER size (any_size): Splatoon 2's notice blur renders
+ * into a 480x269 texture object it finalized while a live 960x538 texture shares that memory; both are used in the same frame. */
+static int near_size(const Tex *a, const Tex *b) {      /* dynamic resolution: the same target re-made a little smaller (1080 -> 1079/1076) */
+    int dw = a->b.width - b->b.width, dh = a->b.height - b->b.height;
+    return (dw < 0 ? -dw : dw) <= b->b.width / 16 && (dh < 0 ? -dh : dh) <= b->b.height / 16;
+}
+static Tex *tex_revive2(Tex *d, int any_size) {
     static int on = -1;
     if (on < 0) on = !(getenv("SPLAT_REVIVE") && !atoi(getenv("SPLAT_REVIVE")));
     if (!on || !d || !d->mem || g_rb != &rb_vk) return NULL;
     for (Tex *q = g_all_tex; q; q = q->all_next)
-        if (!q->dead && q->mem == d->mem && q->b.width == d->b.width && q->b.height == d->b.height && q->b.target == d->b.target) {
+        if (!q->dead && q->mem == d->mem && (any_size || (q->b.width == d->b.width && q->b.height == d->b.height)) && q->b.target == d->b.target) {
             InterlockedExchange(&d->vk_dropped, 0);
             LONG64 n = InterlockedIncrement64(&g_revived);
             if (n <= 10) printf("nvn_gl: revived finalized %dx%d format 0x%x (live format 0x%x over the same memory %p)%s", d->b.width, d->b.height, d->b.format, q->b.format, (void *)d->mem, "\n");
@@ -5639,7 +6133,22 @@ static Tex *tex_revive(Tex *d) {
         }
     return NULL;
 }
+static Tex *tex_revive(Tex *d) { return tex_revive2(d, 0); }
 static volatile LONG64 g_alias_found, g_alias_none;
+/* Splat2PC test aid (E026): every texture record whose storage covers host address a (CPU reads of GPU-drawn textures) */
+void nvn_front_describe_addr(uint64_t a, const char *who) {
+    int n = 0;
+    for (Tex *q = g_all_tex; q && n < 6; q = q->all_next) {
+        uint64_t lo = (uint64_t)(uintptr_t)q->mem;
+        if (!q->mem || a < lo || a >= lo + q->storage) continue;
+        n++;
+        printf("tex_at: %s %llx = +0x%llx of %dx%d fmt 0x%x levels %d layers %d storage %llu flags 0x%x stride %lld target %d gpu_written %d dead %ld zombie %ld vk %p\n", who,
+               (unsigned long long)a, (unsigned long long)(a - lo), q->b.width, q->b.height, q->b.format, q->b.levels, q->b.depth,
+               (unsigned long long)q->storage, q->b.flags, (long long)q->b.stride, q->b.target, q->gpu_written, (long)q->dead, (long)q->zombie, q->vk);
+    }
+    if (!n) printf("tex_at: %s %llx: no texture record covers it\n", who, (unsigned long long)a);
+    fflush(stdout);
+}
 Tex *nvn_front_tex_live(Tex *d) {
     if (!d) return NULL;
     if (nvn_front_tex_alive(d)) return d;
@@ -5650,10 +6159,10 @@ Tex *nvn_front_tex_live(Tex *d) {
     for (Tex *q = g_all_tex; q; q = q->all_next) {
         if (q->dead || q->mem != d->mem || q->b.format != d->b.format) continue;
         if (q->b.width == d->b.width && q->b.height == d->b.height) { same = q; break; }
-        if (!any) any = q;
+        if (!any && near_size(q, d)) any = q;      /* E021: not a texture of another size that shares the memory */
     }
     a = same ? same : any;
-    if (!a && (a = tex_revive(d)) != NULL) return a;      /* not cached in alias: it is the record itself */
+    if (!a && ((a = tex_revive(d)) != NULL || (a = tex_revive2(d, 1)) != NULL)) return a;      /* not cached in alias: it is the record itself */
     d->alias = a;
     if (a) { LONG64 n = InterlockedIncrement64(&g_alias_found); if (n <= 10) printf("nvn_gl: finalized %dx%d format 0x%x render target: the live %dx%d texture over the same memory used instead\n", d->b.width, d->b.height, d->b.format, a->b.width, a->b.height); }
     else {
@@ -5689,10 +6198,10 @@ int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v
         for (Tex *q = g_all_tex; q; q = q->all_next) {
             if (q->dead || q->mem != d->mem || q->b.format != d->b.format) continue;
             if (q->b.width == d->b.width && q->b.height == d->b.height) { live = q; break; }
-            if (!anysz && q->b.target == d->b.target && q->b.depth == d->b.depth) anysz = q;      /* 2026-11-26: any size (dynamic resolution), same kind */
+            if (!anysz && q->b.target == d->b.target && q->b.depth == d->b.depth && near_size(q, d)) anysz = q;      /* E021: near size only */      /* 2026-11-26: any size (dynamic resolution), same kind */
         }
         if (!live && keep_ent) live = anysz;
-        if (!live && tex_revive(d)) { *t = d; if (nvn_front_tex_alive(d)) r |= 1; return r; }
+        if (!live && (tex_revive(d) || tex_revive2(d, 1))) { *t = d; if (nvn_front_tex_alive(d)) r |= 1; return r; }
         if (live) {
             static int said;
             if (said++ < 10) printf("nvn_gl: pool entry %u: finalized %dx%d format 0x%x texture replaced by the live one over the same memory\n", tid, d->b.width, d->b.height, d->b.format);
@@ -6013,4 +6522,18 @@ static const struct { const char *name; ImportFn fn; } k_nvn[] = {
 ImportFn nvn_gl_pick(const char *name) {
     for (size_t i = 0; i < sizeof k_nvn / sizeof k_nvn[0]; i++) if (strcmp(name, k_nvn[i].name) == 0) return k_nvn[i].fn;
     return NULL;
+}
+
+static const char *gw_name(void (*fn)(void *)) {
+    const RBackend *b = g_rb;
+    if (fn == b->submit) return "submit"; if (fn == b->present) return "present"; if (fn == b->fence) return "fence";
+    if (fn == b->sync_wait) return "sync_wait"; if (fn == b->server_wait) return "server_wait"; if (fn == b->sync_drop) return "sync_drop";
+    if (fn == b->flush) return "flush"; if (fn == b->finish) return "finish"; if (fn == b->write_texels) return "write_texels";
+    if (fn == b->read_texels) return "read_texels"; if (fn == b->housekeeping) return "housekeeping"; if (fn == b->reset_status) return "reset_status";
+    if (fn == b->sample_grid) return "sample_grid"; if (fn == b->present_movie) return "present_movie";
+    if (fn == job_nop) return "barrier(nop)";
+    { void nvn_vk_memory_retire(void *arg); if (fn == nvn_vk_memory_retire) return "memory_retire"; }
+    static char buf[8][32]; static int k; char *o = buf[k++ & 7];
+    snprintf(o, 32, "fn+%llx", (unsigned long long)((uintptr_t)fn - (uintptr_t)GetModuleHandleA(NULL)));
+    return o;
 }

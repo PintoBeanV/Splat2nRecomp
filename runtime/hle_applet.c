@@ -18,9 +18,26 @@ static void oe_perf_config(Ctx *c) { RET(0x00020003); }           /* docked defa
 static void oe_focus(Ctx *c) { RET(1); }                          /* FocusState_InFocus */
 static void oe_pop_notification(Ctx *c) { RET(0); }               /* (u32 *) -> false: none */
 static void oe_pop_launch_param(Ctx *c) { RET(0); }               /* (size_t *, buf, size) -> false: none */
+/* The language the title runs in: the system language if the title supports it, else one of the same language (en-US <->
+ * en-GB, fr-CA -> fr, es-419 -> es, zh-* by script), else the title's first language. Splat2PC (2026-11-27): the dump is the
+ * EUROPEAN Splatoon 2 (0100F8F0000A2000); handing it en-US made it run as a US copy -> US message files, whose untranslated
+ * placeholders it then showed (Japanese "product placement" notice, missing button labels). Ryujinx gives it en-GB. */
+static const char *desired_language(void) {
+    const char *sys = g_cfg.language ? g_cfg.language : "en-US";
+    const char *const *sup = g_cfg.supported_languages;
+    if (!sup || !sup[0]) return sys;
+    for (int i = 0; sup[i]; i++) if (!strcmp(sup[i], sys)) return sup[i];
+    static const char *const fam[][4] = {{"en-US", "en-GB", 0}, {"fr", "fr-CA", 0}, {"es", "es-419", 0}, {"zh-CN", "zh-Hans", 0}, {"zh-TW", "zh-Hant", 0}};
+    for (int f = 0; f < 5; f++) {
+        int in = 0; for (int k = 0; fam[f][k]; k++) if (!strcmp(fam[f][k], sys)) in = 1;
+        if (in) for (int i = 0; sup[i]; i++) for (int k = 0; fam[f][k]; k++) if (!strcmp(sup[i], fam[f][k])) return sup[i];
+    }
+    return sup[0];
+}
 static void oe_language(Ctx *c) {                                 /* returns settings::LanguageCode (char[8]) in x0 */
     uint64_t v = 0;
-    const char *l = g_cfg.language ? g_cfg.language : "en-US";
+    const char *l = desired_language();
+    { static int said; if (!said++) rt_log("applet", "GetDesiredLanguage: system %s -> %s\n", g_cfg.language ? g_cfg.language : "en-US", l); }
     memcpy(&v, l, strlen(l) < 8 ? strlen(l) : 8);
     RET(v);
 }

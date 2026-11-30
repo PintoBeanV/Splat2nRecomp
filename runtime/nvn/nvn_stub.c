@@ -194,6 +194,7 @@ int nvn_pool_range(uint64_t pool, uint64_t *mem, uint64_t *size) {
     return p->memory != 0;
 }
 static void pool_map(Ctx *c) { log_call(c); RET(nobj(A0)->memory); }
+uint64_t nvn_pool_memory(uint64_t pool) { return pool ? nobj(pool)->memory : 0; }      /* Splat2PC test aid (E026): what nvnMemoryPoolMap returns */
 static void pool_size(Ctx *c) { log_call(c); RET(nobj(A0)->size); }
 static void buffer_builder_storage(Ctx *c) {                         /* (builder, pool, offset, size) */
     log_call(c);

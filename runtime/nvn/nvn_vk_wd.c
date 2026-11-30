@@ -384,8 +384,152 @@ static DWORD WINAPI wd_main(void *arg) {
     }
     return 0;
 }
+/* Splat2PC (2026-11-27, perf item 3), TEST: SPLAT_CPUPROF=<from frame>:<to frame>. A sampling CPU profiler: about once a
+ * millisecond between those frames every thread is suspended for its unwind (nothing allocated meanwhile). Per thread: the
+ * samples, how many were in a wait (leaf in ntdll), the costliest functions by self time (leaf; lifted game code as
+ * "guest f_<address>") and the guest functions by inclusive time (anywhere on the stack). Report: logs/cpuprof.txt, a
+ * summary on stdout. Game-agnostic. */
+#ifdef _WIN32
+#include <psapi.h>
+#define CP_THR 96
+#define CP_HASH (1 << 18)
+typedef struct { uint64_t key; uint32_t t, n; } CpEnt;
+typedef struct { void *fn; uint64_t addr; } CpFn;
+static CpEnt *g_cp_self, *g_cp_inc;
+static CpFn *g_cp_fn; static int g_cp_nfn;
+static struct { DWORD tid; HANDLE h; uint32_t samples, waits; } g_cp_thr[CP_THR];
+static int g_cp_nthr;
+static long long g_cp_from, g_cp_to;
+static int g_cp_key;
+static int cp_fn_cmp(const void *a, const void *b) { uintptr_t x = (uintptr_t)((const CpFn *)a)->fn, y = (uintptr_t)((const CpFn *)b)->fn; return x < y ? -1 : x > y; }
+static uint64_t cp_guest(uint64_t pc) {           /* the guest address of the lifted function holding pc, 0 when none */
+    int lo = 0, hi = g_cp_nfn - 1, at = -1;
+    while (lo <= hi) { int mid = (lo + hi) / 2; if ((uint64_t)(uintptr_t)g_cp_fn[mid].fn <= pc) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+    return at >= 0 && pc - (uint64_t)(uintptr_t)g_cp_fn[at].fn < 0x400000 ? g_cp_fn[at].addr : 0;
+}
+static void cp_add(CpEnt *tab, uint64_t key, uint32_t t) {
+    uint64_t h = (key * 0x9e3779b97f4a7c15ULL ^ t) & (CP_HASH - 1);
+    for (int k = 0; k < CP_HASH; k++, h = (h + 1) & (CP_HASH - 1)) {
+        if (tab[h].n && tab[h].key == key && tab[h].t == t) { tab[h].n++; return; }
+        if (!tab[h].n) { tab[h].key = key; tab[h].t = t; tab[h].n = 1; return; }
+    }
+}
+static void cp_threads(void) {                     /* adds the process's threads not yet known (except this one) */
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te; te.dwSize = sizeof te;
+    if (snap == INVALID_HANDLE_VALUE) return;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+        int i; for (i = 0; i < g_cp_nthr && g_cp_thr[i].tid != te.th32ThreadID; i++) {}
+        if (i < g_cp_nthr || g_cp_nthr == CP_THR) continue;
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        g_cp_thr[g_cp_nthr].tid = te.th32ThreadID; g_cp_thr[g_cp_nthr].h = h; g_cp_nthr++;
+    }
+    CloseHandle(snap);
+}
+typedef struct { char name[160]; uint32_t n; } CpRow;
+static int cp_row_cmp(const void *a, const void *b) { uint32_t x = ((const CpRow *)a)->n, y = ((const CpRow *)b)->n; return x < y ? 1 : x > y ? -1 : 0; }
+static void cp_name(uint64_t key, char *nm, size_t n) {      /* a function's name without the offset */
+    if (key >> 63) { snprintf(nm, n, "guest f_%llx", (unsigned long long)(key & ~(1ULL << 63))); return; }
+    char full[240];
+    wd_addr(key, full, sizeof full);
+    char *br = strchr(full, '[');
+    if (br) { char *q = strstr(br, "+0x"); if (q) *q = 0; char *e = strchr(br, ']'); if (e) *e = 0; snprintf(nm, n, "%s", br + 1); }
+    else { char *pl = strstr(full, "+0x"); if (pl) *pl = 0; snprintf(nm, n, "%s", full); }
+}
+static void cp_report(void) {
+    FILE *o = fopen("logs/cpuprof.txt", "w");
+    static CpRow rows[CP_HASH];
+    printf("splat_cpuprof: frames %lld..%lld, %d threads seen; full report logs/cpuprof.txt\n", g_cp_from, g_cp_to, g_cp_nthr);
+    for (int t = 0; t < g_cp_nthr; t++) {
+        uint32_t run = g_cp_thr[t].samples - g_cp_thr[t].waits;
+        if (run < 20) continue;
+        char tb[64]; const char *tn = wd_tname(g_cp_thr[t].tid, tb, sizeof tb);
+        if (o) fprintf(o, "\n===== thread %lu %s: %u samples, %u in a wait, %u running\n", (unsigned long)g_cp_thr[t].tid, tn, g_cp_thr[t].samples, g_cp_thr[t].waits, run);
+        printf("splat_cpuprof: thread %lu %s: %u running samples (%.0f %% of its samples)\n", (unsigned long)g_cp_thr[t].tid, tn, run, g_cp_thr[t].samples ? 100.0 * run / g_cp_thr[t].samples : 0.0);
+        for (int pass = 0; pass < 2; pass++) {
+            CpEnt *tab = pass ? g_cp_inc : g_cp_self;
+            int nr = 0;
+            for (int h = 0; h < CP_HASH; h++) if (tab[h].n && tab[h].t == (uint32_t)t) {
+                char nm[200];
+                cp_name(tab[h].key, nm, sizeof nm);
+                int r; for (r = 0; r < nr && strcmp(rows[r].name, nm); r++) {}
+                if (r == nr) { snprintf(rows[nr].name, sizeof rows[nr].name, "%s", nm); rows[nr].n = 0; nr++; }
+                rows[r].n += tab[h].n;
+            }
+            qsort(rows, (size_t)nr, sizeof *rows, cp_row_cmp);
+            if (o) fprintf(o, "--- %s\n", pass ? "inclusive (guest functions anywhere on the stack)" : "self (leaf function)");
+            for (int r = 0; r < nr && r < 40; r++) {
+                if (o) fprintf(o, "%6.2f %%  %6u  %s\n", run ? 100.0 * rows[r].n / run : 0.0, rows[r].n, rows[r].name);
+                if (r < (pass ? 6 : 8) && run >= 200) printf("splat_cpuprof:   %s %5.1f %%  %s\n", pass ? "incl" : "self", run ? 100.0 * rows[r].n / run : 0.0, rows[r].name);
+            }
+        }
+    }
+    if (o) fclose(o);
+}
+static DWORD WINAPI cp_main(void *arg) {
+    (void)arg;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    MODULEINFO mi; memset(&mi, 0, sizeof mi);
+    if (nt) K32GetModuleInformation(GetCurrentProcess(), nt, &mi, sizeof mi);
+    uint64_t nt_lo = (uint64_t)(uintptr_t)nt, nt_hi = nt_lo + mi.SizeOfImage;
+    while (nvn_front_frame_next() < g_cp_from) {
+        if (g_cp_key && (GetAsyncKeyState(VK_F9) & 0x8000)) {      /* SPLAT_CPUPROF=key: F9 profiles the next 600 frames */
+            g_cp_from = nvn_front_frame_next() + 1; g_cp_to = g_cp_from + 600;
+            printf("splat_cpuprof: F9 pressed: profiling frames %lld..%lld%c", g_cp_from, g_cp_to, 10); fflush(stdout);
+            Beep(880, 120);
+        }
+        Sleep(50);
+    }
+    cp_threads();
+    static CONTEXT ctx; static uint64_t pcs[48];
+    int refresh = 0;
+    while (nvn_front_frame_next() < g_cp_to && !g_wd_quit) {
+        if (++refresh % 200 == 0) cp_threads();
+        for (int t = 0; t < g_cp_nthr; t++) {
+            int n = 0;
+            if (SuspendThread(g_cp_thr[t].h) == (DWORD)-1) continue;
+            memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_FULL;
+            if (GetThreadContext(g_cp_thr[t].h, &ctx)) n = wd_walk(&ctx, pcs, 48);
+            ResumeThread(g_cp_thr[t].h);
+            if (!n) continue;
+            g_cp_thr[t].samples++;
+            if (pcs[0] >= nt_lo && pcs[0] < nt_hi) { g_cp_thr[t].waits++; continue; }
+            uint64_t g0 = cp_guest(pcs[0]);
+            cp_add(g_cp_self, g0 ? g0 | 1ULL << 63 : pcs[0], (uint32_t)t);
+            uint64_t seen[48]; int ns = 0;
+            for (int k = 0; k < n; k++) {
+                uint64_t g = cp_guest(pcs[k]); if (!g) continue;
+                int d; for (d = 0; d < ns && seen[d] != g; d++) {}
+                if (d < ns) continue;
+                seen[ns++] = g; cp_add(g_cp_inc, g | 1ULL << 63, (uint32_t)t);
+            }
+        }
+        Sleep(1);
+    }
+    cp_report();
+    return 0;
+}
+static void cp_start(void) {
+    const char *e = getenv("SPLAT_CPUPROF");
+    if (e && !_stricmp(e, "key")) { g_cp_key = 1; g_cp_from = g_cp_to = 1ll << 60; }      /* 2026-11-28: armed, F9 starts it */
+    else if (!e || sscanf(e, "%lld:%lld", &g_cp_from, &g_cp_to) != 2) return;
+    g_cp_self = calloc(CP_HASH, sizeof *g_cp_self); g_cp_inc = calloc(CP_HASH, sizeof *g_cp_inc);
+    g_cp_fn = malloc(sizeof *g_cp_fn * (size_t)fn_table_count);
+    for (int i = 0; i < fn_table_count; i++) { g_cp_fn[i].fn = (void *)fn_table[i].fn; g_cp_fn[i].addr = fn_table[i].addr; }
+    g_cp_nfn = fn_table_count;
+    qsort(g_cp_fn, (size_t)g_cp_nfn, sizeof *g_cp_fn, cp_fn_cmp);
+    HANDLE h = CreateThread(NULL, 0, cp_main, NULL, 0, NULL);
+    if (h) { SetThreadPriority(h, THREAD_PRIORITY_HIGHEST); CloseHandle(h); }
+    printf("splat_cpuprof: sampling every thread from frame %lld to %lld\n", g_cp_from, g_cp_to);
+}
+#else
+static void cp_start(void) {}
+#endif
 static void wd_start(void) {
     static double limit = 1.0;                      /* session 13: was 5 s; the owner's freezes left no report */
+    cp_start();                                    /* SPLAT_CPUPROF (TEST) */
     const char *e = getenv("SSBU_VK_WATCHDOG");
     if (e) limit = atof(e);
     if (limit <= 0 || g_offline) { printf("nvn_vk_watchdog: off (SSBU_VK_WATCHDOG=0)\n"); return; }

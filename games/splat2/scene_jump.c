@@ -1,0 +1,239 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Splat2PC scene jump (2026-11-28, the "save state" of the Testing tab): SPLAT_SCENE=<name> starts the game in that scene
+ * instead of the one the boot sequence picks (PlayerMake for a new save, Plaza later). Names: the game's scene table,
+ * e.g. Tutorial, Plaza, World, ShootingRange, Shop, Customize, PlayerMake, Lobby/Local, Match/Versus, MissionOcta,
+ * BaseCampOcta, StaffRoll, DbgSetting (64 in all, printed at the first scene change). Also set from the options menu's
+ * Testing tab (runtime/testing.c: saved start scene, restart into a scene). SPLAT_SCENELOG=1 prints every scene change.
+ *
+ * Found by reading the game (5.5.2):
+ *  - Scene ids are the scene manager's own list: 0x71019f3f24(id, 0) returns the name (asked once, at the first change).
+ *    (0x71000e53e8 fills another, differently numbered name table at 0x7102d5c5b0: not used.)
+ *  - 0x710197fe88 = the scene manager's "reserve scene change" (x0 mgr, w1 scene id, x2 arg, w3 flag); it moves the id to
+ *    w21, makes an indirect call (return address 0x710197febc) and stores w21 as the next scene at mgr+836. The probe
+ *    runs just before that call, so changing x21 there changes the scene that is loaded.
+ *  - Boot's choice of next scene: 0x71000a9ce8 (PlayerMake on a save without a finished tutorial). The retail game
+ *    ignores GameConfigSetting.xml's FirstScene. */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <windows.h>
+#include "hostrt.h"
+#include "testing.h"
+
+#define ID_TO_NAME  0x71019f3f24ULL      /* (w0 scene id, w1 0) -> x0 name, NULL past the last scene (the scene manager's list) */
+#define RESERVE_LR  0x710197febcULL
+#define MAX_SCENES  64
+
+static void arealog_try(void);
+static char g_map[64];      /* the map a jump loads (map_choose) */
+static int g_target = -1, g_log, g_done, g_n = -1;
+static char g_names[MAX_SCENES][32];
+
+static int printable(const char *s) {
+    MEMORY_BASIC_INFORMATION mi;
+    if (!s || (uintptr_t)s < 0x10000 || !VirtualQuery(s, &mi, sizeof mi) || mi.State != MEM_COMMIT) return 0;
+    for (int k = 0; k < 31; k++) { if (!s[k]) return k > 1; if (s[k] < 0x20 || s[k] > 0x7e) return 0; }
+    return 0;
+}
+static void build_names(Ctx *c) {     /* asks the game for every scene's name once (registers saved and put back) */
+    Ctx keep = *c;
+    g_n = 0;
+    for (int id = 0; id < MAX_SCENES; id++) {
+        c->x[0] = (uint32_t)id; c->x[1] = 0;
+        c->x[30] = 0;      /* call_indirect matches probes by x30: still RESERVE_LR here, which would enter this probe again */
+        call_guest(c, ID_TO_NAME);
+        const char *nm = (const char *)(uintptr_t)c->x[0];
+        if (!nm) break;
+        if (!printable(nm)) { uint64_t q; memcpy(&q, nm, 8); nm = printable((const char *)(uintptr_t)q) ? (const char *)(uintptr_t)q : "?"; }
+        snprintf(g_names[id], sizeof g_names[id], "%s", nm); g_n = id + 1;
+    }
+    *c = keep;
+    printf("scene_jump: %d scenes:", g_n);
+    for (int id = 0; id < g_n; id++) printf(" %d=%s", id, g_names[id]);
+    printf("\n"); fflush(stdout);
+    {   /* the options menu's Testing tab: the game's scenes up to MiniGame are normal ones, DbgSetting and after are
+         * developer / test scenes */
+        const char *list[MAX_SCENES]; int n_main = g_n;
+        for (int id = 0; id < g_n; id++) { list[id] = g_names[id]; if (n_main == g_n && !strcmp(g_names[id], "DbgSetting")) n_main = id; }
+        testing_set_scenes(list, g_n, n_main);
+    }
+}
+static const char *scene_name(uint32_t id) { return (int)id < g_n ? g_names[id] : "?"; }
+static int scene_id(const char *name) { for (int id = 0; id < g_n; id++) if (!_stricmp(g_names[id], name)) return id; return -1; }
+static void reserve_probe(Ctx *c, uint64_t target) {
+    (void)target;
+    uint32_t id = (uint32_t)c->x[21];
+    if (g_n < 0) build_names(c);
+    const char *want = testing_start_scene();      /* SPLAT_SCENE, else the start scene saved in the Testing tab */
+    /* the first change the boot sequence asks for (away from Boot) goes to the wanted scene instead */
+    if (want && *want && !g_done && _stricmp(scene_name(id), "Boot")) {
+        g_done = 1;
+        g_target = scene_id(want);
+        if (g_target >= 0 && (uint32_t)g_target != id) {
+            printf("scene_jump: %s -> %s (SPLAT_SCENE)\n", scene_name(id), want); fflush(stdout);
+            c->x[21] = (uint32_t)g_target; id = (uint32_t)g_target;
+            /* M001/M002 (2026-11-29): the game's "current stage" record [[0x7102cfc000+3976]] holds the map name the scene
+             * loads (a FixedSafeString<256>: vptr +0x48, char* +0x50 -> buffer +0x5c, capacity +0x58) and a flag at +0x40
+             * (1 when a stage is set: the Plaza has "Fld_Plaza00_Plz", 1). A jump leaves it empty (the scene then falls
+             * back to the developer map TestField00). Write the real map there, as the normal entry does. */
+            if (g_map[0] && !getenv("SPLAT_SCENE_NOSTAGEREC")) {
+                uint64_t gp = *(uint64_t *)(uintptr_t)(0x7102cfc000ull + 3976), rec = gp ? *(uint64_t *)(uintptr_t)gp : 0;
+                if (rec && *(uint32_t *)(uintptr_t)(rec + 0x58) == 0x100 && *(uint64_t *)(uintptr_t)(rec + 0x50) == rec + 0x5c) {
+                    snprintf((char *)(uintptr_t)(rec + 0x5c), 0x100, "%s", g_map);
+                    *(uint64_t *)(uintptr_t)(rec + 0x40) = 1;
+                    printf("scene_jump: stage record %llx: map name set to %s%c", (unsigned long long)rec, g_map, 10);
+                } else printf("scene_jump: stage record not in the expected layout (%llx): left alone%c", (unsigned long long)rec, 10);
+                fflush(stdout);
+            }
+        } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
+    }
+    if (g_log) { printf("scene_jump: scene change to %u %s\n", id, scene_name(id)); fflush(stdout); }
+    { void hid_input_mark(const char *); hid_input_mark(scene_name(id)); }      /* input recording/replay: a new segment */
+    {   /* E033 (SPLAT_AREALOG=1, Play.bat -Trace): the scene's argument and the area record that names the entry camera:
+         * area = [[0x7102cfd000+2320]+920]+1192 (read by 0x7100a064ac); a write watch on it (logs: watch lines) */
+        static int al = -1; if (al < 0) al = getenv("SPLAT_AREALOG") && atoi(getenv("SPLAT_AREALOG"));
+        if (al) {
+            uint64_t s0 = *(uint64_t *)(uintptr_t)(0x7102cfd000ull + 2320), o = 0, area = 0;
+            if (s0 && *(uint64_t *)(uintptr_t)s0) o = *(uint64_t *)(uintptr_t)(*(uint64_t *)(uintptr_t)s0 + 920);
+            if (o) area = *(uint64_t *)(uintptr_t)(o + 1192);
+            char hx[400] = ""; int w = 0; uint64_t ar = c->x[2];
+            MEMORY_BASIC_INFORMATION mi;
+            if (ar && VirtualQuery((void *)(uintptr_t)ar, &mi, sizeof mi) && mi.State == MEM_COMMIT)
+                for (int k = 0; k < 64; k += 8) w += snprintf(hx + w, sizeof hx - w, "%016llx ", (unsigned long long)*(uint64_t *)(uintptr_t)(ar + k));
+            printf("scene_jump: arealog: to %s arg x2 %llx w3 %u [%s] info %llx area %llx%c", scene_name(id), (unsigned long long)ar, (unsigned)c->x[3], hx, (unsigned long long)o, (unsigned long long)area, 10);
+            arealog_try();
+            fflush(stdout);
+        }
+    }
+}
+/* 2026-11-28 (E033): a jumped-to scene gets no map from the scene that would have sent the player there, so it loads its
+ * default, the developer map TestField00 (not in the retail files) and crashes on the missing resource. The jump
+ * swaps TestField00 for a real map: SPLAT_SCENE_MAP=<name> (a file of dump/romfs/Map or dump/dlc_romfs/Map, without
+ * the extension), else a default for the scene. Maps with "Oct" in the name come from the DLC (Aoc:). */
+void fs_set_path_hook(const char *(*fn)(const char *));       /* hle_fs.c */
+static const char *safe_str(uint64_t a) { static __declspec(thread) char b[80]; MEMORY_BASIC_INFORMATION mi;
+    if (!a || !VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) || mi.State != MEM_COMMIT) return "(bad)";
+    snprintf(b, sizeof b, "%.70s", (const char *)(uintptr_t)a); return b; }
+
+static int g_arealog = -1;
+static void arealog_try(void) {       /* arm the write watch on the area record as soon as its owner exists */
+    static uint64_t armed;
+    if (g_arealog < 0) g_arealog = getenv("SPLAT_AREALOG") && atoi(getenv("SPLAT_AREALOG"));
+    if (!g_arealog) return;
+    uint64_t s0 = *(uint64_t *)(uintptr_t)(0x7102cfd000ull + 2320), s1 = s0 ? *(uint64_t *)(uintptr_t)s0 : 0;
+    uint64_t o = s1 ? *(uint64_t *)(uintptr_t)(s1 + 920) : 0;
+    if (o && armed != o) {
+        uint64_t rec = *(uint64_t *)(uintptr_t)(o + 1192);
+        if (rec) for (int k = 0; k < 0x200; k += 8) {      /* what the area record holds: strings it points to (or holds inline) */
+            uint64_t w = *(uint64_t *)(uintptr_t)(rec + k);
+            const char *sp = safe_str(w);
+            if (w > 0x10000 && sp[0] >= 0x20 && sp[0] < 0x7f && sp[1] >= 0x20 && sp[1] < 0x7f && sp[2] >= 0x20 && sp[2] < 0x7f) printf("scene_jump: arealog:   rec+0x%x -> '%s'%c", k, sp, 10);
+            else { const char *in = safe_str(rec + k); if (in[0] >= 0x41 && in[1] >= 0x41 && in[2] >= 0x41 && in[3] >= 0x41 && in[0] < 0x7f && in[1] < 0x7f && in[2] < 0x7f) printf("scene_jump: arealog:   rec+0x%x inline '%s'%c", k, in, 10); }
+        }
+    }
+    if (o && armed != o) { armed = o; rt_watch_arm(o + 1192, 8, 16);
+        printf("scene_jump: arealog: watching %llx (area now %llx)%c", (unsigned long long)(o + 1192), (unsigned long long)*(uint64_t *)(uintptr_t)(o + 1192), 10); fflush(stdout); }
+}
+static const char *map_hook(const char *p) {
+    static __declspec(thread) char out[300];
+    arealog_try();
+    if (strstr(p, "(null)")) { Ctx *cx = current_ctx(); uint64_t fp = cx ? cx->x[29] : 0;
+        for (int k = 0; k < 16 && fp; k++) {      /* E033: the frame of 0x710141ab50 (returns to 0x7100034f08): its locals */
+            if (*(uint64_t *)(uintptr_t)(fp + 8) == 0x7100034f08ull) {
+                uint64_t sp = fp - 48 - 960, nm = *(uint64_t *)(uintptr_t)(sp + 144), x8 = *(uint64_t *)(uintptr_t)(sp + 136);
+                printf("scene_jump: e033 name ptr %llx '%s' (pair %llx), consts '%s'", (unsigned long long)nm, safe_str(nm), (unsigned long long)x8, safe_str(0x7102484356ull));
+                printf(" '%s'%c", safe_str(0x7102484368ull), 10); break; }
+            fp = *(uint64_t *)(uintptr_t)fp; }
+    }
+    if (strstr(p, "(null)")) { static int nb; if (nb++ < 4) { char bt[600]; rt_guest_backtrace(bt, sizeof bt); printf("scene_jump: %s asked by %s%c", p, bt, 10); fflush(stdout); } }
+    {   const char *tf = g_map[0] ? strstr(p, "/Model/TestField_") : NULL;     /* the map's main model: Fld_<area> */
+        if (tf) { snprintf(out, sizeof out, "%.*s/Model/Fld_%s", (int)(tf - p), p, tf + 17); return out; } }
+    {   /* the area's sky and lighting: Env/<map without its _Xxx suffix> (Fld_World01_Wld -> Fld_World01), else without its
+         * trailing digits too (Fld_EasyClimb00_Msn -> Fld_EasyClimb), as the normal entry loads; Default otherwise */
+        const char *ed = g_map[0] && getenv("SPLAT_SCENE_ENVSWAP") ? strstr(p, "/Env/Default.szs") : NULL;      /* off: the game reads "Default" entries inside, crash (test only) */
+        if (ed) {
+            static char env[64]; static int tried;
+            if (!tried) { tried = 1;
+                char b[64], f[MAX_PATH]; snprintf(b, sizeof b, "%s", g_map);
+                char *u = strrchr(b, '_'); if (u && u > b + 4) *u = 0;      /* drop the _Wld / _Msn / _Octa... suffix */
+                const char *dirs[2] = {"dump/romfs/Env/", "dump/dlc_romfs/Env/"};
+                for (int pass = 0; pass < 2 && !env[0]; pass++) {
+                    for (int d = 0; d < 2 && !env[0]; d++) { snprintf(f, sizeof f, "%s%s.szs", dirs[d], b); if (GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES) snprintf(env, sizeof env, "%s", b); }
+                    size_t L = strlen(b); while (L && b[L - 1] >= '0' && b[L - 1] <= '9') b[--L] = 0;
+                }
+                printf("scene_jump: sky/lighting %s%c", env[0] ? env : "(none found: Default)", 10); fflush(stdout);
+            }
+            if (env[0]) { snprintf(out, sizeof out, "%.*s/Env/%s.szs", (int)(ed - p), p, env); return out; }
+        }
+    }
+    const char *t = g_map[0] ? strstr(p, "TestField00") : NULL;
+    const char *slash = t ? strstr(p, "/Map/") : NULL;
+    if (!t || !slash || slash > t) return NULL;
+    snprintf(out, sizeof out, "%s%.*s%s%s", strstr(g_map, "Oct") ? "Aoc:" : "content:", (int)(t - slash), slash, g_map, t + 11);
+    return out;
+}
+/* E033: 0x7100164198 (loads Map/%s.szs) gets the map name as a string object in x1; its c_str() virtual call returns to
+ * 0x7100164388 (an indirect call, so a probe sees it): x0 = the object, [x0+8] = the chars. A jumped-to scene asks for
+ * TestField00; the probe points the object at the real map name, so the map's main model ("Field", e.g. Fld_World00)
+ * is found too (the file swap alone left the area-entry camera without a name: Model/(null)). */
+static char g_map_full[64];
+static void mapname_probe(Ctx *c, uint64_t target) {
+    (void)target;
+    uint64_t o = c->x[0], p = o ? *(uint64_t *)(uintptr_t)(o + 8) : 0;
+    if (p && !strcmp(safe_str(p), "TestField00")) {
+        *(uint64_t *)(uintptr_t)(o + 8) = (uint64_t)(uintptr_t)g_map_full;
+        static int n; if (n++ < 3) { printf("scene_jump: map name TestField00 -> %s%c", g_map_full, 10); fflush(stdout); }
+    }
+}
+/* M001 research (SPLAT_ENVLOG=1): the Env/%s.szs loaders 0x71019eea70 / 0x71019ee714 read the name with a c_str()
+ * virtual call (returns to 0x71019eeaf0 / 0x71019ee7a4): log the name and the call chain */
+static void envname_probe(Ctx *c, uint64_t target) {
+    (void)target; static int n; if (n++ >= 24) return;
+    uint64_t o = c->x[0], p = o ? *(uint64_t *)(uintptr_t)(o + 8) : 0;
+    char bt[400]; rt_guest_backtrace(bt, sizeof bt);
+    if (n == 1) {      /* the "current stage" record [[0x7102cfc000+3976]]: its string objects (ptr at +8 of each) */
+        uint64_t g = *(uint64_t *)(uintptr_t)(0x7102cfc000ull + 3976), rec = g ? *(uint64_t *)(uintptr_t)g : 0;
+        printf("scene_jump: envlog: stage record %llx%c", (unsigned long long)rec, 10);
+        if (rec) { printf("scene_jump: envlog: words +0x40..+0x68:"); for (int k = 0x40; k <= 0x68; k += 8) printf(" %016llx", (unsigned long long)*(uint64_t *)(uintptr_t)(rec + k)); printf("%c", 10); }
+        for (int k = 0; rec && k < 0x400; k += 8) {
+            uint64_t w = *(uint64_t *)(uintptr_t)(rec + k), sp = 0;
+            MEMORY_BASIC_INFORMATION mi;
+            if (w > 0x10000 && VirtualQuery((void *)(uintptr_t)w, &mi, sizeof mi) && mi.State == MEM_COMMIT) sp = *(uint64_t *)(uintptr_t)(w + 8);
+            const char *t1 = safe_str(w); char a1[72]; snprintf(a1, sizeof a1, "%s", t1);
+            const char *t2 = sp ? safe_str(sp) : "";
+            int ok1 = a1[0] >= 0x30 && a1[0] < 0x7b && a1[1] >= 0x30 && a1[1] < 0x7b && a1[2] >= 0x30 && a1[2] < 0x7b;
+            int ok2 = t2[0] >= 0x30 && t2[0] < 0x7b && t2[1] >= 0x30 && t2[1] < 0x7b && t2[2] >= 0x30 && t2[2] < 0x7b;
+            if (ok1 || ok2) printf("scene_jump: envlog:   +0x%x: %s%s%s%c", k, ok1 ? a1 : "", ok2 ? " | obj-> " : "", ok2 ? t2 : "", 10);
+        }
+    }
+    printf("scene_jump: envlog: '%s' at %llx, %s%c", safe_str(p), (unsigned long long)c->x[30], bt, 10); fflush(stdout);
+}
+static void map_choose(const char *scene) {
+    const char *e = getenv("SPLAT_SCENE_MAP");
+    static const struct { const char *scene, *map; } def[] = {
+        {"World", "Fld_World01_Wld"}, {"Mission", "Fld_EasyClimb00_Msn"}, {"CentralOcta", "Fld_CentralStation00_Octa_OctCnt"},
+        {"DepartureOcta", "Fld_Departure00_Octa_OctDpt"}, {"BaseCampOcta", "Fld_BaseCamp00_Octa_OctBcp"}, {"MissionOcta", "Fld_OctBomb_OctMsn"} };
+    if (e && *e) snprintf(g_map, sizeof g_map, "%s", e);
+    else for (size_t i = 0; i < sizeof def / sizeof def[0]; i++) if (scene && !_stricmp(scene, def[i].scene)) snprintf(g_map, sizeof g_map, "%s", def[i].map);
+    if (g_map[0]) { snprintf(g_map_full, sizeof g_map_full, "%s", g_map); rt_set_call_probe(0x7100164388ull, mapname_probe);
+                    fs_set_path_hook(map_hook); printf("scene_jump: map %s in place of the developer map TestField00%c", g_map, 10); fflush(stdout); }
+}
+/* 2026-11-28 (E033 part 2): what 0x710141ab50 loads (the Model/(null) request comes from it): x0 of its call to
+ * 0x7100016ddc is a format/name buffer; the name it got from 0x7100a064ac is at [sp+144]; constant strings at
+ * 0x7102484356 and 0x7102484368. SPLAT_E033PROBE=1. */
+static void e033_probe(Ctx *c, uint64_t target) {
+    (void)target; static int n; if (n++ >= 6) return;
+    uint64_t sp = c->x[31], nm = *(uint64_t *)(uintptr_t)(sp + 144), obj = *(uint64_t *)(uintptr_t)(0x7102cfd000ull + 2320);
+    printf("scene_jump: e033 710141ab50 this %llx: name %llx '%s', const1 '%s'", (unsigned long long)c->x[19], (unsigned long long)nm, safe_str(nm), safe_str(0x7102484356ull));
+    printf(" const2 '%s' singleton %llx%c", safe_str(0x7102484368ull), (unsigned long long)obj, 10); fflush(stdout);
+}
+void splat2_scene_jump_init(void) {      /* always on: the probe also learns the scene list for the Testing tab */
+    const char *w = testing_start_scene(), *l = getenv("SPLAT_SCENELOG");
+    g_log = (l && atoi(l)) || w;
+    rt_set_call_probe(RESERVE_LR, reserve_probe);
+    if (w) { printf("scene_jump: start scene %s\n", w); fflush(stdout); }
+    if (w) map_choose(w);
+    if (getenv("SPLAT_ENVLOG")) { rt_set_call_probe(0x71019eeaf0ull, envname_probe); rt_set_call_probe(0x71019ee7a4ull, envname_probe); }
+    if (getenv("SPLAT_AREALOG") && atoi(getenv("SPLAT_AREALOG"))) fs_set_path_hook(map_hook);      /* E033: also arms the area watch */
+    if (getenv("SPLAT_E033PROBE")) rt_set_call_probe(0x710141abb4ull, e033_probe);
+}

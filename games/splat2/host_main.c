@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "hostrt.h"
+#include "testing.h"
 
 int gamedll_load(const char *path);
 int boot_run(int phase_limit);
@@ -25,7 +26,9 @@ void hle_pl_register(void);
 void hle_fontll_register(void);
 void hle_hid_register(void);
 
+
 int main(int argc, char **argv) {
+    { void testing_wait_parent(void); testing_wait_parent(); }       /* a Testing-tab restart: the previous run must be gone first */
     const char *dll = "build\\splat2\\bin\\splat2_game.dll";
     RtConfig cfg = {0};
     cfg.elf = "dump\\elf\\main.elf";
@@ -35,7 +38,25 @@ int main(int argc, char **argv) {
     cfg.romfs = "dump\\romfs";
     cfg.dlc_romfs = "dump\\dlc_romfs";           /* Octo Expansion */
     cfg.save_dir = "saves\\splat2";              /* git-ignored; created on first mount */
+    {   /* M005: the save-slot screen (Play.bat sets SPLAT_PICKER=1) when no slot was named; closing it quits */
+        const char *pk = getenv("SPLAT_PICKER"), *sv = getenv("SPLAT_SAVE");
+        if (pk && atoi(pk) && !(sv && sv[0])) {
+            const char *splat2_save_picker(void);
+            const char *slot = splat2_save_picker();
+            if (!slot || !slot[0]) return 0;
+            char e[80]; snprintf(e, sizeof e, "SPLAT_SAVE=%s", slot); _putenv(e);
+            SetEnvironmentVariableA("SPLAT_SAVE", slot);     /* also for a Testing-tab restart (child process) */
+        }
+    }
+    {   /* SPLAT_SAVE=<name> (Play.bat -Save <name>): save slot saves\<name> instead (testing.c; kept over Testing-tab restarts) */
+        static char slot_dir[96]; const char *slot = testing_save_slot();
+        if (slot[0]) { snprintf(slot_dir, sizeof slot_dir, "saves\\%s", slot); cfg.save_dir = slot_dir; printf("save slot: %s\n", slot_dir); }
+    }
     cfg.language = "en-US";
+    {   /* the dump is the European title 0100F8F0000A2000: its languages (Message/*_EU*.release.szs; NACP not extracted) */
+        static const char *const eu[] = {"en-GB", "fr", "de", "it", "es", "nl", "ru", NULL};
+        cfg.supported_languages = eu;
+    }
     cfg.pl_font_header = 1;                      /* SDK 3.4.1: LoadFont(GetSharedFontAddress() + 8) */
     int phase = 0;
     for (int i = 1; i < argc; i++) {
@@ -47,7 +68,20 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--lang") && i + 1 < argc) cfg.language = argv[++i];
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
     }
+    {   /* Splatoon 2 renderer defaults (2026-11-27, runs 135-141); a value already in the environment wins.
+         * SSBU_VK_HANDOVER=0: no stage library for every program the game sets (Splatoon sets ~8000 per run; each amdvlk
+         * cache hit costs ~46 ms). Only the vertex x fragment pairs recorded by earlier runs are made at start (~8 ms each,
+         * ~1500), the rest at their first draw (look-ahead). Character creation: ~15 -> 23-36 fps, no draw-time holds.
+         * (SSBU_VK_HANDOVER=new, runs 143-144: slower, ~7450 programs looked new every run, crash at exit: not used.)
+         * SSBU_VK_PREWARM_WAIT_MS=15000: the first frame waits up to 15 s for those (~3 s on a warm cache) so the first
+         * screens draw complete; a cold cache starts after 15 s and builds the rest in the background (draws skipped).
+         * SSBU_VK_SCALE=0.6667: the scene at 1280x720 (Splatoon 2's own docked resolution) instead of 1080p. Run 147: character
+         * creation ~32 -> ~55 fps; the AMD laptop GPU was the limit (55 ms GPU wait per frame at 1080p). SSBU_VK_SCALE=1 = 1080p. */
+        static const char *const def[][2] = {{"SSBU_VK_HANDOVER", "0"}, {"SSBU_VK_PREWARM_WAIT_MS", "15000"}, {"SSBU_VK_SCALE", "0.6667"}};
+        for (int i = 0; i < (int)(sizeof def / sizeof def[0]); i++) if (!getenv(def[i][0])) _putenv_s(def[i][0], def[i][1]);
+    }
     setvbuf(stdout, NULL, _IONBF, 0);
+    rt_stdout_async();
     printf("Splat2PC (offline, single-player). Not affiliated with Nintendo.\n");
     if (!gamedll_load(dll)) return 1;
     runtime_init(&cfg);
@@ -67,5 +101,10 @@ int main(int argc, char **argv) {
     hle_hid_register();
     display_init();
     { void splat2_diag_models_init(void); splat2_diag_models_init(); }   /* SPLAT_MODELDUMP=1 (test only, diag_models.c) */
+    { void splat2_scene_jump_init(void); splat2_scene_jump_init(); }
+    { void splat2_ink_scan_init(void); splat2_ink_scan_init(); }
+    { void splat2_prompt_font_init(void); splat2_prompt_font_init(); }   /* M003: the game's button prompts in the player's device (prompt_font.c) */
+    { void splat2_save_snap_init(void); splat2_save_snap_init(); }        /* M005: plaintext save section per slot (save_snap.c) */
+    { void splat2_cheats_init(void); splat2_cheats_init(); }              /* test cheats on the menu's Testing page (cheats.c) */          /* SPLAT_INKSCAN=<frame>: find the ink tank (ink_scan.c, test only) */       /* SPLAT_SCENE=<name>: scene jump (scene_jump.c) */
     return boot_run(phase);
 }

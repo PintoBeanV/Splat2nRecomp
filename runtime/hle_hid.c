@@ -5,6 +5,7 @@
  * DebugPadState 0x20, MouseState 0x28, KeyboardState 0x30 (u64, u32 modifiers, u32 pad, 256-bit keys).
  * ControllerSupportResultInfo: +0 s8 playerCount, +4 s32 selectedId, +8 s32 result.
  * Buttons and sticks come from input_host.c (SDL3 gamepad + keyboard/mouse) through hid_set_pad(). Motion: at rest. */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -28,6 +29,101 @@ void hid_set_pad(uint64_t buttons, int lx, int ly, int rx, int ry) {
     g_buttons = buttons; g_stick[0] = lx; g_stick[1] = ly; g_stick[2] = rx; g_stick[3] = ry;
 }
 
+/* Test aid (2026-11-28): a game module may OR buttons into player 1's pad (e.g. scripted fire for a memory scan).
+ * Called once per GetNpadStates read of player 1, on the game's thread. */
+static uint64_t (*g_hid_button_hook)(void);
+void hid_set_button_hook(uint64_t (*fn)(void)) { g_hid_button_hook = fn; }
+/* ---------------------------------------------------------------- input recording / replay (2026-11-28)
+ * For repeatable playtests (frame-rate runs over a real route): SPLAT_INPUT_RECORD=<file> writes what player 1 does,
+ * SPLAT_INPUT_REPLAY=<file> plays it back instead of the live input.
+ * The clock is the game's own pad read (one GetNpadStates per game frame), but it only starts counting at an ANCHOR the
+ * game layer gives (hid_input_anchor: e.g. the first player update after a scene change), so loading screens of a
+ * different length do not shift the route. hid_input_mark(name) = a scene change: a new segment; the replay keeps segments
+ * in order and waits at each one for its anchor. Before the first anchor of a segment the replay sends nothing (other aids,
+ * like SPLAT_AUTOPRESS, still work there and are switched off by the first anchor).
+ * File (text): "#mark <name>" then one line per frame: buttons(hex) lx ly rx ry gyro_yaw gyro_pitch (revolutions). */
+static FILE *g_rec_f; static int g_rec_mode = -1;          /* 1 record, 2 replay */
+static int g_rec_live;                                     /* anchored: counting frames */
+static double g_rec_gyro[2];                               /* record: gyro consumed since the last pad read */
+typedef struct { uint64_t b; int32_t st[4]; float gy[2]; } RecFrame;
+typedef struct { char name[48]; RecFrame *f; int n, cap; } RecSeg;
+static RecSeg *g_seg; static int g_nseg, g_cur_seg = -1, g_rep_pos;
+static double g_rep_gyro[2];
+static SRWLOCK g_rec_lock = SRWLOCK_INIT;
+extern volatile int g_autopress_stop;
+static void rec_init(void) {
+    if (g_rec_mode >= 0) return;
+    const char *r = getenv("SPLAT_INPUT_RECORD"), *p = getenv("SPLAT_INPUT_REPLAY");
+    g_rec_mode = 0;
+    if (r && *r) { g_rec_f = fopen(r, "w"); if (g_rec_f) { g_rec_mode = 1; fprintf(g_rec_f, "# Splat2PC input recording: buttons lx ly rx ry gyro_yaw gyro_pitch per game frame%c", 10);
+        fprintf(g_rec_f, "#start scene=%s save=%s%c", getenv("SPLAT_SCENE") ? getenv("SPLAT_SCENE") : "", getenv("SPLAT_SAVE") ? getenv("SPLAT_SAVE") : "", 10); fflush(g_rec_f); } }
+    else if (p && *p) {
+        FILE *f = fopen(p, "r"); char ln[256];
+        if (!f) { rt_warn("hid", "input replay: cannot open %s", p); return; }
+        while (fgets(ln, sizeof ln, f)) {
+            if (!strncmp(ln, "#mark ", 6)) { g_seg = realloc(g_seg, sizeof *g_seg * (size_t)(g_nseg + 1)); RecSeg *sg = &g_seg[g_nseg++]; memset(sg, 0, sizeof *sg);
+                sscanf(ln + 6, "%47s", sg->name); continue; }
+            if (ln[0] == '#' || !g_nseg) continue;
+            RecSeg *sg = &g_seg[g_nseg - 1]; RecFrame fr; unsigned long long b; float gy0, gy1;
+            if (sscanf(ln, "%llx %d %d %d %d %f %f", &b, &fr.st[0], &fr.st[1], &fr.st[2], &fr.st[3], &gy0, &gy1) != 7) continue;
+            fr.b = b; fr.gy[0] = gy0; fr.gy[1] = gy1;
+            if (sg->n == sg->cap) { sg->cap = sg->cap ? sg->cap * 2 : 4096; sg->f = realloc(sg->f, sizeof *sg->f * (size_t)sg->cap); }
+            sg->f[sg->n++] = fr;
+        }
+        fclose(f); g_rec_mode = 2;
+        int tot = 0; for (int i = 0; i < g_nseg; i++) tot += g_seg[i].n;
+        rt_log("hid", "input replay: %s, %d segments, %d frames", p, g_nseg, tot);
+        printf("input_replay: %s: %d segments, %d frames%c", p, g_nseg, tot, 10); fflush(stdout);
+    }
+}
+/* the game layer: a scene change (a new segment) and the moment the player can act (frames count from here) */
+void hid_input_mark(const char *name) {
+    rec_init(); if (!g_rec_mode) return;
+    AcquireSRWLockExclusive(&g_rec_lock);
+    g_rec_live = 0;
+    if (g_rec_mode == 1) { fprintf(g_rec_f, "#mark %s%c", name, 10); fflush(g_rec_f); }
+    else {      /* replay: the next segment with this name */
+        int k = g_cur_seg + 1; while (k < g_nseg && _stricmp(g_seg[k].name, name)) k++;
+        if (k < g_nseg) { g_cur_seg = k; g_rep_pos = 0; printf("input_replay: segment %d (%s, %d frames) waits for the player%c", k, name, g_seg[k].n, 10); }
+        else { g_cur_seg = g_nseg; printf("input_replay: scene %s is not next in the recording: replay over%c", name, 10); }
+        fflush(stdout);
+    }
+    ReleaseSRWLockExclusive(&g_rec_lock);
+}
+void hid_input_anchor(void) {
+    if (g_rec_live || g_rec_mode <= 0) return;
+    AcquireSRWLockExclusive(&g_rec_lock);
+    if (!g_rec_live) { g_rec_live = 1; g_rec_gyro[0] = g_rec_gyro[1] = 0;
+        if (g_rec_mode == 2) { g_autopress_stop = 1; printf("input_replay: player active: segment %d starts%c", g_cur_seg, 10); fflush(stdout); }
+        else rt_log("hid", "input record: player active, frames count from here"); }
+    ReleaseSRWLockExclusive(&g_rec_lock);
+}
+/* 1 = the recording is over (all segments played), 2 = the current segment is played out but more follow (the caller
+ * waits a while for the next scene: a replay that went another way never gets there) */
+int hid_input_replay_done(void) {
+    if (g_rec_mode != 2 || g_cur_seg < 0) return 0;
+    if (g_cur_seg >= g_nseg || (g_cur_seg == g_nseg - 1 && g_rep_pos >= g_seg[g_cur_seg].n)) return 1;
+    return g_rec_live && g_rep_pos >= g_seg[g_cur_seg].n ? 2 : 0;
+}
+/* one pad read of the game = one frame: record it, or replace it with the recorded one. Returns 1 when replaced. */
+static int rec_frame(uint64_t *btn, int32_t st[4]) {
+    rec_init(); if (!g_rec_mode || !g_rec_live) return 0;      /* before the anchor: live input and test aids pass */
+    AcquireSRWLockExclusive(&g_rec_lock);
+    int r = 0;
+    if (g_rec_mode == 1) {
+        fprintf(g_rec_f, "%llx %d %d %d %d %.6f %.6f%c", (unsigned long long)*btn, st[0], st[1], st[2], st[3], g_rec_gyro[0], g_rec_gyro[1], 10);
+        g_rec_gyro[0] = g_rec_gyro[1] = 0;
+        { static int nf; if (++nf % 300 == 0) fflush(g_rec_f); }      /* a crash loses at most 5 s */
+    } else if (g_cur_seg >= 0 && g_cur_seg < g_nseg && g_rep_pos < g_seg[g_cur_seg].n) {
+        RecFrame *f = &g_seg[g_cur_seg].f[g_rep_pos++];
+        *btn = f->b; memcpy(st, f->st, 16);
+        g_rep_gyro[0] += f->gy[0]; g_rep_gyro[1] += f->gy[1]; r = 1;
+        if (g_rep_pos % 600 == 0) { long long nvn_front_frame_next(void); printf("input_replay: frame %d of %d (presented %lld)%c", g_rep_pos, g_seg[g_cur_seg].n, nvn_front_frame_next(), 10); fflush(stdout); }
+        if (g_rep_pos == g_seg[g_cur_seg].n) { printf("input_replay: segment %d done%c", g_cur_seg, 10); fflush(stdout); }
+    } else { *btn = 0; memset(st, 0, 16); }
+    ReleaseSRWLockExclusive(&g_rec_lock);
+    return r;
+}
 static void nop(Ctx *c) { (void)c; }
 static void style_set(Ctx *c) { RET(rd32(A0) == NPAD_NO1 ? STYLE_FULLKEY : 0); }      /* GetNpadStyleSet(const NpadIdType &) */
 static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, int count, const NpadIdType &id), newest first */
@@ -58,6 +154,7 @@ static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, in
             /* 2026-11-26: counted in the game's reads, not only in time: a press is held for at least 3 reads and 200 ms,
              * then released for at least 3 reads and the rest of the period (at ~1 fps during a shader rebuild, a 200 ms
              * time window was missed by most reads: the run stuck at skin colour) */
+            if (autopress && g_autopress_stop) autopress = 0;
             if (autopress) {      /* the state advances once per GetNpadStates call (i == 0); every history entry gets it */
                 static uint64_t next_t, press_t, cur; static int held, rel = 3, idx;
                 if (i == 0) {
@@ -70,12 +167,18 @@ static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, in
                 }
                 btn |= cur;
             }
-            wr64(p + 8, btn);
-            for (int k = 0; k < 4; k++) wr32(p + 0x10 + 4 * k, (uint32_t)g_stick[k]);
+            { static uint64_t hb; if (i == 0) hb = g_hid_button_hook ? g_hid_button_hook() : 0; btn |= hb; }
+            {   static uint64_t rb; static int32_t rs[4];      /* input recording / replay: once per read (i == 0), all history entries alike */
+                if (i == 0) { rb = btn; for (int k = 0; k < 4; k++) rs[k] = g_stick[k]; rec_frame(&rb, rs); }
+                btn = rb;
+                wr64(p + 8, btn);
+                for (int k = 0; k < 4; k++) wr32(p + 0x10 + 4 * k, (uint32_t)rs[k]);
+            }
             wr32(p + 0x20, ATTR_CONNECTED_WIRED);
         }
     }
 }
+volatile int g_autopress_stop;
 static void st_fullkey(Ctx *c) { npad_states(c, 1); }
 static void st_other(Ctx *c) { npad_states(c, 0); }
 static void debugpad(Ctx *c) { memset((void *)(uintptr_t)A0, 0, 0x20); wr64(A0, (uint64_t)g_sampling); }   /* not connected */
@@ -99,46 +202,89 @@ static void dev_handles(Ctx *c, int have) {
 }
 /* GetSixAxisSensorStates(SixAxisSensorState *out, int count, const Handle &) -> int. State 0x60: +0 deltaTime, +8 sampling,
  * +0x10 acc[3], +0x1c angVel[3], +0x28 angle[3], +0x34 direction 3x3, +0x58 attributes. At rest, flat: gravity -1 g on z. */
-/* Mouse as gyro (input_host.c adds pixels): yaw about the controller's z axis, pitch about x, in revolutions; the state
- * carries the angular velocity of the interval since the last call, the summed angle, the rotated axes and gravity. */
-static volatile LONG g_gyro_px[2];
+/* Mouse as gyro (input_host.c adds revolutions, scaled and inverted by the input profile): yaw about the controller's z axis,
+ * pitch about x; the state carries the angular velocity of the interval since the last call, the summed angle, the rotated
+ * axes and gravity. */
+static double g_gyro_acc[2];
 static SRWLOCK g_gyro_lock = SRWLOCK_INIT;
-void hid_add_gyro_px(int dx, int dy) { InterlockedAdd(&g_gyro_px[0], dx); InterlockedAdd(&g_gyro_px[1], dy); }
+void hid_add_gyro(double dyaw, double dpitch) { AcquireSRWLockExclusive(&g_gyro_lock); g_gyro_acc[0] += dyaw; g_gyro_acc[1] += dpitch; ReleaseSRWLockExclusive(&g_gyro_lock); }
 static void wrf(uint64_t a, float f) { uint32_t u; memcpy(&u, &f, 4); wr32(a, u); }
+/* The sensor runs at 200 Hz (5 ms) and keeps the last 16 samples; GetSixAxisSensorStates copies up to count of them, newest
+ * first, consecutive sampling numbers (as the console's shared-memory LIFO; Ryujinx / yuzu fill it the same way). Splatoon 2
+ * (sead, 0x71017076f8) asks for 16 and ignores the returned count, so the whole history must be valid. 2026-11-28: was one
+ * state per call with the rest zero, and the game ignored the motion. Each new 5 ms sample carries an equal share of the
+ * turn fed since the last call. */
+#define SIX_HIST 16
+typedef struct { float acc[3], gyro[3], angle[3], dir[9]; int64_t dt, num; } SixSample;
+static SixSample g_six[SIX_HIST];
+static int g_six_n;                                       /* samples made so far (capped at SIX_HIST for reading) */
+static int64_t g_six_num;
+static void six_push(double yaw, double pitch, double wyaw, double wpitch) {      /* angles in revolutions, rates in rev/s */
+    double ty = yaw * 6.283185307179586, tp = pitch * 6.283185307179586;
+    double cy = cos(ty), sy = sin(ty), cp = cos(tp), sp = sin(tp);
+    double R[3][3] = {{cy, -sy * cp, sy * sp}, {sy, cy * cp, -cy * sp}, {0, sp, cp}};      /* Rz(yaw) * Rx(pitch) */
+    memmove(&g_six[1], &g_six[0], sizeof(SixSample) * (SIX_HIST - 1));
+    SixSample *o = &g_six[0];
+    for (int k = 0; k < 3; k++) o->acc[k] = (float)-R[2][k];                            /* gravity (0,0,-1) in controller axes */
+    o->gyro[0] = (float)wpitch; o->gyro[1] = 0.0f; o->gyro[2] = (float)wyaw;
+    o->angle[0] = (float)pitch; o->angle[1] = 0.0f; o->angle[2] = (float)yaw;
+    for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) o->dir[3 * r + k] = (float)R[k][r];
+    o->dt = 5000000; o->num = ++g_six_num;
+    if (g_six_n < SIX_HIST) g_six_n++;
+}
 static void six_states(Ctx *c) {
-    static double yaw, pitch, sens = -1, inv = 1;      /* revolutions */
+    static double yaw, pitch;                             /* revolutions */
     static LARGE_INTEGER last, fq;
-    int n = (int)A1 > 0 ? 1 : 0;
-    if (n) {
-        AcquireSRWLockExclusive(&g_gyro_lock);
-        if (sens < 0) {
-            const char *e = getenv("SPLAT_MOUSE_SENS"); sens = (e ? atof(e) : 1.0) / 4000.0;      /* 4000 px = one turn */
-            inv = getenv("SPLAT_MOUSE_INVERT_Y") && atoi(getenv("SPLAT_MOUSE_INVERT_Y")) ? -1 : 1;
-            QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&last);
+    static double carry;                                  /* time not yet turned into 5 ms samples, s */
+    int want = (int)A1;
+    AcquireSRWLockExclusive(&g_gyro_lock);
+    if (!fq.QuadPart) { QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&last); six_push(0, 0, 0, 0); }
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    double dt = (double)(now.QuadPart - last.QuadPart) / (double)fq.QuadPart;
+    last = now;
+    if (dt > 0.5) dt = 0.5;
+    static double test = -1; static long long calls; static double moved;
+    if (test < 0) { const char *e = getenv("SPLAT_GYRO_TEST"); test = e ? atof(e) : 0; }      /* TEST: constant yaw, revolutions/s */
+    double dyaw = g_gyro_acc[0] + test * dt, dpitch = g_gyro_acc[1];
+    g_gyro_acc[0] = g_gyro_acc[1] = 0;
+    if (g_rec_mode == 1 && g_rec_live) { g_rec_gyro[0] += dyaw; g_rec_gyro[1] += dpitch; }      /* recorded with the next pad read */
+    else if (g_rec_mode == 2) { dyaw = g_rep_gyro[0]; dpitch = g_rep_gyro[1]; g_rep_gyro[0] = g_rep_gyro[1] = 0; }      /* replay: only the recorded turn */
+    {   /* TEST (M004 mouse feel): SPLAT_GYRO_STEP=<call>:<rev>:<calls>[;...]: from that read on, <rev> more yaw per read */
+        static int ns = -1; static long long s_at[8], s_n[8]; static double s_rev[8];
+        if (ns < 0) { ns = 0; const char *e = getenv("SPLAT_GYRO_STEP");
+            while (e && *e && ns < 8) { if (sscanf(e, "%lld:%lf:%lld", &s_at[ns], &s_rev[ns], &s_n[ns]) == 3) ns++; e = strchr(e, ';'); if (e) e++; } }
+        for (int k = 0; k < ns; k++) if (calls + 1 >= s_at[k] && calls + 1 < s_at[k] + s_n[k]) {
+            dyaw += s_rev[k];
+            if (calls + 1 == s_at[k]) printf("hid: gyro step %d at read %lld: %.4f rev x %lld reads\n", k, calls + 1, s_rev[k], s_n[k]);
         }
-        LARGE_INTEGER now; QueryPerformanceCounter(&now);
-        double dt = (double)(now.QuadPart - last.QuadPart) / (double)fq.QuadPart;
-        last = now;
-        if (dt < 0.001) dt = 0.001;
-        if (dt > 0.1) dt = 0.1;
-        LONG dx = InterlockedExchange(&g_gyro_px[0], 0), dy = InterlockedExchange(&g_gyro_px[1], 0);
-        double dyaw = -dx * sens, dpitch = -dy * sens * inv;
-        yaw += dyaw; pitch += dpitch;
-        if (pitch > 0.24) pitch = 0.24; if (pitch < -0.24) pitch = -0.24;
-        double ty = yaw * 6.283185307179586, tp = pitch * 6.283185307179586;
-        double cy = cos(ty), sy = sin(ty), cp = cos(tp), sp = sin(tp);
-        /* R = Rz(yaw) * Rx(pitch), rows = the controller's x, y, z axes in the world */
-        double R[3][3] = {{cy, -sy * cp, sy * sp}, {sy, cy * cp, -cy * sp}, {0, sp, cp}};
-        memset((void *)(uintptr_t)A0, 0, 0x60);
-        wr64(A0, (uint64_t)(dt * 1e9)); wr64(A0 + 8, (uint64_t)InterlockedIncrement64(&g_sampling));
-        for (int k = 0; k < 3; k++) wrf(A0 + 0x10 + 4 * k, (float)-R[2][k]);          /* gravity (0,0,-1) in controller axes */
-        wrf(A0 + 0x1c, (float)(dpitch / dt)); wrf(A0 + 0x20, 0.0f); wrf(A0 + 0x24, (float)(dyaw / dt));
-        wrf(A0 + 0x28, (float)pitch); wrf(A0 + 0x2c, 0.0f); wrf(A0 + 0x30, (float)yaw);
-        for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) wrf(A0 + 0x34 + 16 * r + 4 * k, (float)R[k][r]);
-        wr32(A0 + 0x58, 1);
-        ReleaseSRWLockExclusive(&g_gyro_lock);
     }
-    RET(n);
+    carry += dt;
+    int n = (int)(carry / 0.005);
+    if (n < 1) n = 1;                                     /* at least one new sample per call */
+    carry -= n * 0.005; if (carry < 0) carry = 0;
+    if (n > SIX_HIST) n = SIX_HIST;                       /* older ones would be overwritten anyway */
+    double sy = dyaw / n, sp = dpitch / n;
+    for (int i = 0; i < n; i++) {
+        double p = pitch + sp;
+        if (p > 0.24) p = 0.24; if (p < -0.24) p = -0.24;
+        double wp = (p - pitch) / 0.005;
+        pitch = p; yaw += sy;
+        six_push(yaw, pitch, sy / 0.005, wp);
+    }
+    moved += fabs(dyaw) + fabs(dpitch);
+    if (++calls == 1 || calls % 300 == 0) rt_log("hid", "GetSixAxisSensorStates call %lld: count %d, %d new samples, yaw %.3f pitch %.3f rev, total turn fed %.3f rev", calls, want, n, yaw, pitch, moved);
+    int out = want < g_six_n ? want : g_six_n;
+    if (out < 0) out = 0;
+    for (int i = 0; i < out; i++) {
+        uint64_t a = A0 + 0x60 * (uint64_t)i; SixSample *q = &g_six[i];
+        memset((void *)(uintptr_t)a, 0, 0x60);
+        wr64(a, (uint64_t)q->dt); wr64(a + 8, (uint64_t)q->num);
+        for (int k = 0; k < 3; k++) { wrf(a + 0x10 + 4 * k, q->acc[k]); wrf(a + 0x1c + 4 * k, q->gyro[k]); wrf(a + 0x28 + 4 * k, q->angle[k]); }
+        for (int k = 0; k < 9; k++) wrf(a + 0x34 + 4 * k, q->dir[k]);                  /* 3 x Float3, packed */
+        wr32(a + 0x58, 1);                                /* attributes: connected */
+    }
+    ReleaseSRWLockExclusive(&g_gyro_lock);
+    RET(out);
 }
 static void vib_handles(Ctx *c) { dev_handles(c, 2); }
 static void six_handles(Ctx *c) { dev_handles(c, 1); }

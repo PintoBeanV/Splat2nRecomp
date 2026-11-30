@@ -7,8 +7,10 @@
 # -Phase 1 stops after nninitStartup, -Phase 2 after the constructors. -Strict stops at the first import with no handler.
 # -NoRun only links.  Time: DLL link unknown (guess 1-5 min for ~200 MB of objects), boot run up to -Timeout.
 # Run   : powershell -ExecutionPolicy Bypass -File "C:\ClaudeMods\Splatoon 2\tools\11_link_boot.ps1"
-param([string]$Clang = 'C:\llvm-9.0.0\bin\clang.exe', [string]$Obj = 'build\splat2\obj_O1', [int]$Phase = 0,
+param([string]$Clang = 'C:\llvm-9.0.0\bin\clang.exe', [string]$Obj = '', [int]$Phase = 0,
       [int]$Timeout = 60, [int]$Grace = 20, [switch]$Strict, [switch]$NoRun)
+# 2026-11-27: the -O2 objects (tools/10 -Opt -O2) once that build is complete, else -O1
+if (-not $Obj) { $Obj = if (Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'build\splat2\obj_O2\complete.txt')) { 'build\splat2\obj_O2' } else { 'build\splat2\obj_O1' } }
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot

@@ -42,6 +42,7 @@ typedef struct Tex {
     uint64_t guest;                        /* the NVNtexture */
     size_t storage, data_size;
     int glevels, dirty, uploaded, gpu_written, label_dirty;
+    long long reup_frame; int reup_noted;      /* E035: small pitch tables re-uploaded once per frame (nvn_gl.c) */
     struct Tex *all_next;                  /* every texture ever made (g_all_tex) */
     uint64_t hash;
     uint64_t ww_seen; int ww_hashed;       /* write-watch stamp seen at the last look; hash is a full hash (see ww_newest) */
@@ -51,6 +52,7 @@ typedef struct Tex {
     void *vk;                              /* the Vulkan back end's record of this texture (nvn_vk_draw.c: VTex), NULL until first used */
     uint8_t *packaged_copy;                /* PR #41: owned until the initial upload consumes packaged texels */
     long long ahead_seen;                  /* session 8 (nvn_vk_draw.c tex_ahead): 1 + the frame the render thread first saw this record; -1 = looked at, not taken */
+    long long ta_born;                     /* 2026-11-29 (SPLAT_SPIKELOG): 1 + the frame tex_ahead first found this record (0 = not yet) */
 } Tex;
 Tex *nvn_front_tex_first(void);            /* the newest texture record; ->all_next = the one made before it (records are never freed) */
 typedef struct { Tex *tex; View view; long long miss_gen; } TexPoolEnt;      /* miss_gen: 1 + g_tex_made at the last failed live-texture search (E016) */
@@ -65,6 +67,7 @@ typedef struct {
     uint64_t callback, callback_data, rec_cmd, rec_ctrl;   /* out-of-memory callback; bytes of the current recording */
     int64_t row_stride, image_stride;
     int recording, callback_off, in_callback, dispatches;
+    uint64_t mem_pool, mem_off, rec_start;                 /* the guest command memory block (pool, offset) and where the current recording began in it (list lifetime, E020) */
 } CmdBuf;
 typedef struct { int count, interval, nactive; Tex *tex[8]; int crop[4]; uint64_t native; } Window;
 typedef struct { void *s; volatile LONG dead; } SyncObj;       /* s: GL sync object; Vulkan: the number of the submission the fence follows */
@@ -124,7 +127,8 @@ void nvn_vk_program_set(void *prog);        /* Vulkan, GUEST thread, from nvnPro
 
 /* ---------------------------------------------------------------- front-end services for the Vulkan back end (end of nvn_gl.c) */
 int nvn_front_fmt(int nvn_format, Fmt *f);                                  /* fmt_get */
-uint8_t *nvn_front_list(uint64_t handle, size_t *len);                      /* list_lookup */
+uint8_t *nvn_front_list(uint64_t handle, size_t *len);
+void nvn_front_list_why(uint64_t handle, char *out, size_t n);              /* diagnostics: why a handle is unknown */                      /* list_lookup */
 void nvn_front_batch_begin(void);                                           /* a new submitted batch: texture memory is looked at again once */
 void nvn_front_barrier_texmem(void);                                        /* nvnCommandBufferBarrier bit 0x10 */
 int nvn_front_tex_layers(const Tex *t);
@@ -144,6 +148,9 @@ long long nvn_front_frame_end(long long draws, long long skipped, long long clea
 Tex *nvn_front_tex_live(Tex *t);                                          /* Splat2PC: t if alive, else the live texture over its memory (or NULL) */
 long long nvn_front_apply_deferred_count(void);                           /* Splat2PC: nvnDeviceApplyDeferredFinalizes calls so far */
 int nvn_front_tex_alive(const Tex *t);                                    /* Splat2PC: not dead, or dead but its Vulkan image not dropped yet */
+void nvn_set_diag_tag(unsigned long long a, unsigned long long b);            /* printed by SPLAT_DRAWLOG (diagnostics) */
+unsigned long long nvn_tls_draw_count(void);
+void nvn_drawlog_start_at(long long frame);                                  /* starts SPLAT_DRAWLOG at that frame (diagnostics) */                                /* draw commands recorded so far by this thread (diagnostics) */
 long long nvn_front_frame_next(void);                                       /* number the frame being presented will get */
 /* SSBU_COMPUTE_CMP=<folder> (V1 session 5): a dispatch named by the hash of its inputs; its written ranges saved once landed. */
 void nvn_front_ccmp_dispatch(const Range *ubo, const Range *ssbo, uint32_t written, const uint8_t *code, int code_len, unsigned gx, unsigned gy, unsigned gz);
@@ -155,4 +162,5 @@ const char *nvn_front_op_name(unsigned op);
 void *nvn_front_hwnd(void);
 void nvn_front_shot_step(int step);                                         /* scripted input: a key step begins (SSBU_SHOT_STEPS) */
 int nvn_front_take_step_shot(void);                                         /* present: step + 1 when a step screenshot is due, else 0 */
+#include "nvn_rw.h"                                                          /* SPLAT_SECLOG render split */
 #endif

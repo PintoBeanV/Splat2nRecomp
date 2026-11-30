@@ -30,6 +30,8 @@ def main():
     ap.add_argument('--log', default=None)
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--o0', default='', help='comma-separated files compiled at -O0 whatever --opt says')
+    ap.add_argument('--timeout', type=int, default=0, help='seconds; a file that takes longer at --opt is compiled again at --fallback')
+    ap.add_argument('--fallback', default='-O1', help='optimisation level for a file that hit --timeout')
     a = ap.parse_args()
     os.makedirs(a.obj, exist_ok=True)
     logf = open(a.log, 'w', encoding='utf-8') if a.log else sys.stdout
@@ -46,12 +48,19 @@ def main():
     print('sources: %d   to compile: %d   jobs: %d   %s' % (len(sources), len(todo), a.jobs, a.opt), flush=True)
 
     times = {}
+    fallbacks = []
 
     def one(name):
         t = time.time()
         obj = os.path.join(a.obj, name[:-2] + '.obj')
         f = ['-O0' if (x == a.opt and name in keep_o0) else x for x in flags]
-        r = subprocess.run([a.clang] + f + [os.path.join(a.gen, name), '-o', obj], capture_output=True, text=True)
+        cmd = [a.clang] + f + [os.path.join(a.gen, name), '-o', obj]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout if a.timeout > 0 and a.opt in f else None)
+        except subprocess.TimeoutExpired:      # 2026-11-27: a huge file at -O2: compiled at the fallback level instead
+            fallbacks.append(name)
+            f = [a.fallback if x == a.opt else x for x in f]
+            r = subprocess.run([a.clang] + f + [os.path.join(a.gen, name), '-o', obj], capture_output=True, text=True)
         return name, r.returncode, (r.stderr or '')[-3000:], time.time() - t
 
     def run(names, jobs, label):
@@ -80,6 +89,9 @@ def main():
     logf.write('slowest: %s\n' % ', '.join('%s %.0fs' % kv for kv in slow))
     print('compiled: %d   failed: %d   elapsed: %.0fs' % (len(todo) - len(failed), len(failed), time.time() - t0))
     print('slowest: %s' % ', '.join('%s %.0fs' % kv for kv in slow))
+    if fallbacks:
+        print('compiled at %s after the %d s time-out: %s' % (a.fallback, a.timeout, ', '.join(sorted(fallbacks))))
+        logf.write('fallbacks: %s\n' % ', '.join(sorted(fallbacks)))
     if failed:
         print('failed: %s' % ', '.join(failed[:10]))
     return 1 if failed else 0

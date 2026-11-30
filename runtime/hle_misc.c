@@ -22,8 +22,21 @@
 
 static void ret0(Ctx *c) { RET(0); }
 static void nop(Ctx *c) { (void)c; }
+/* E030 (2026-11-28): the nn::hid vibration classes (VibrationNode and subclasses) are polymorphic; their constructors write a
+ * vtable. With no-op constructors the object kept whatever was in its memory, and a game that destroys one virtually
+ * (Splatoon 2's Lp::Sys vibration pool: o->vtbl[0](o) on every connection) called into garbage: crash on the first rumble
+ * (bomb explosion, sinking into ink). The constructors now write a vtable whose every entry is a no-op host function
+ * (rumble itself is not played). A game subclass writes its own vtable after the base constructor, as on the console. */
+static uint64_t g_vib_vtbl[32];
+static void vib_ctor(Ctx *c) {
+    if (!g_vib_vtbl[0]) { uint64_t f = hostfn_address("nn::hid::VibrationNode virtual (no-op)", nop); for (int i = 0; i < 32; i++) g_vib_vtbl[i] = f; }
+    if (c->x[0]) wr64(c->x[0], (uint64_t)(uintptr_t)g_vib_vtbl);
+}
 
 /* ---------------------------------------------------------------- crypto */
+/* game code can watch AES-CBC plaintext (a save section as it is written or read): crypto_add_observer() */
+static void (*g_crypto_obs)(int enc, const void *plain, size_t n);
+void crypto_add_observer(void (*fn)(int enc, const void *plain, size_t n)) { g_crypto_obs = fn; }
 static size_t aes_cbc(int enc, void *dst, size_t dst_size, const void *key, size_t key_size, const void *iv, size_t iv_size, const void *src, size_t src_size) {
     BCRYPT_ALG_HANDLE alg; BCRYPT_KEY_HANDLE k; ULONG out = 0;
     uint8_t ivc[16];
@@ -32,15 +45,37 @@ static size_t aes_cbc(int enc, void *dst, size_t dst_size, const void *key, size
     src_size &= ~(size_t)15;
     if (key_size != 16 || iv_size != 16 || !src_size) return 0;
     memcpy(ivc, iv, 16);
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, NULL, 0)) return 0;
-    BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_CBC, sizeof(BCRYPT_CHAIN_MODE_CBC), 0);
+    if (enc && g_crypto_obs) g_crypto_obs(1, src, src_size);              /* before an in-place encrypt overwrites it */
+    {   /* 2026-11-29 (save freeze): the provider opened once (opening it per call was a large part of each ~4 s save); BCrypt
+         * algorithm handles may be shared between threads */
+        static BCRYPT_ALG_HANDLE g_alg; static INIT_ONCE once = INIT_ONCE_STATIC_INIT; BOOL pend;
+        if (InitOnceBeginInitialize(&once, 0, &pend, NULL) && pend) {
+            BCRYPT_ALG_HANDLE a = NULL;
+            if (!BCryptOpenAlgorithmProvider(&a, BCRYPT_AES_ALGORITHM, NULL, 0)) BCryptSetProperty(a, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_CBC, sizeof(BCRYPT_CHAIN_MODE_CBC), 0); else a = NULL;
+            g_alg = a; InitOnceComplete(&once, 0, NULL);
+        }
+        if (!g_alg) return 0;
+        alg = g_alg;
+    }
     if (!BCryptGenerateSymmetricKey(alg, &k, NULL, 0, (PUCHAR)key, 16, 0)) {
         NTSTATUS s = enc ? BCryptEncrypt(k, (PUCHAR)src, (ULONG)src_size, NULL, ivc, 16, dst, (ULONG)dst_size, &out, 0)
                          : BCryptDecrypt(k, (PUCHAR)src, (ULONG)src_size, NULL, ivc, 16, dst, (ULONG)dst_size, &out, 0);
         if (s) out = 0;
         BCryptDestroyKey(k);
     }
-    BCryptCloseAlgorithmProvider(alg, 0);
+    if (out && !enc && g_crypto_obs) g_crypto_obs(0, dst, out);           /* decrypted: the plaintext, for game code */
+    {   /* TEST: SPLAT_CRYPTO_DUMP=1: buffers of 64 KB and more in plain form (decrypt: the result; encrypt: the input) */
+        static int dump = -1; static volatile LONG seq;
+        if (dump < 0) dump = getenv("SPLAT_CRYPTO_DUMP") && atoi(getenv("SPLAT_CRYPTO_DUMP"));
+        if (dump && out >= 0x10000) {
+            char path[MAX_PATH]; CreateDirectoryA("logs", NULL); CreateDirectoryA("logs\\crypto", NULL);
+            snprintf(path, sizeof path, "logs\\crypto\\%02ld_%s_%zx.bin", InterlockedIncrement(&seq), enc ? "enc" : "dec", (size_t)out);
+            FILE *f = fopen(path, "wb"); if (f) { fwrite(enc ? src : dst, 1, out, f); fclose(f); }
+            { char bt[512]; rt_guest_backtrace(bt, sizeof bt); printf("crypto dump %s: dst %p src %p, guest calls %s\n", path, dst, src, bt); }
+            strcat(path, ".other"); f = fopen(path, "wb");          /* the other side (decrypt: the input; encrypt: the result) + key + iv */
+            if (f) { fwrite(enc ? dst : src, 1, out, f); fwrite(key, 1, 16, f); fwrite(iv, 1, 16, f); fclose(f); }
+        }
+    }
     return out;
 }
 /* (void *dst, size_t dstSize, const void *key, size_t keySize, const void *iv, size_t ivSize, const void *src, size_t srcSize) -> bytes */
@@ -67,6 +102,16 @@ static void c_aesimpl_enc(Ctx *c) {                      /* (this, void *dst, si
         BCryptEncrypt(k, (PUCHAR)P(3), 16, NULL, NULL, 0, (PUCHAR)P(1), 16, &out, 0);
         BCryptDestroyKey(k);
     }
+    {   /* TEST: SPLAT_CRYPTO_DUMP=1: every block (key, in, out) appended to logs\crypto\aesimpl.bin */
+        static int dump = -1; static FILE *f; static SRWLOCK l = SRWLOCK_INIT;
+        if (dump < 0) dump = getenv("SPLAT_CRYPTO_DUMP") && atoi(getenv("SPLAT_CRYPTO_DUMP"));
+        if (dump) {
+            AcquireSRWLockExclusive(&l);
+            if (!f) { CreateDirectoryA("logs", NULL); CreateDirectoryA("logs\\crypto", NULL); f = fopen("logs\\crypto\\aesimpl.bin", "wb"); }
+            if (f) { fwrite(P(0), 1, 16, f); fwrite(P(3), 1, 16, f); fwrite(P(1), 1, 16, f); fflush(f); }
+            ReleaseSRWLockExclusive(&l);
+        }
+    }
 }
 static void c_random(Ctx *c) { BCryptGenRandom(NULL, P(0), (ULONG)A1, BCRYPT_USE_SYSTEM_PREFERRED_RNG); }
 
@@ -82,12 +127,22 @@ static HashSlot *hslot(uint64_t key, int create) {
     ReleaseSRWLockExclusive(&g_hash_lock);
     return r;
 }
+/* 2026-11-29 (save freeze): one provider per algorithm for the run (it was opened, and left open, at every hash init) */
+static BCRYPT_ALG_HANDLE alg_cached(LPCWSTR name) {
+    static SRWLOCK lk = SRWLOCK_INIT; static struct { LPCWSTR name; BCRYPT_ALG_HANDLE h; } tab[8]; static int n;
+    BCRYPT_ALG_HANDLE h = NULL;
+    AcquireSRWLockExclusive(&lk);
+    for (int i = 0; i < n; i++) if (tab[i].name == name) h = tab[i].h;
+    if (!h && n < 8 && !BCryptOpenAlgorithmProvider(&h, name, NULL, 0)) { tab[n].name = name; tab[n++].h = h; }
+    ReleaseSRWLockExclusive(&lk);
+    return h;
+}
 static void hash_init(Ctx *c, LPCWSTR alg_name) {
     HashSlot *s = hslot(A0, 1);
     if (!s) { rt_warn("crypto", "too many live hash objects"); return; }
     if (s->h) { BCryptDestroyHash(s->h); s->h = NULL; }
-    BCRYPT_ALG_HANDLE alg;
-    if (!BCryptOpenAlgorithmProvider(&alg, alg_name, NULL, 0)) { BCryptCreateHash(alg, &s->h, NULL, 0, NULL, 0, 0); /* the provider stays open for the run */ }
+    BCRYPT_ALG_HANDLE alg = alg_cached(alg_name);
+    if (alg) BCryptCreateHash(alg, &s->h, NULL, 0, NULL, 0, 0);
 }
 static void h_sha256_init(Ctx *c) { hash_init(c, BCRYPT_SHA256_ALGORITHM); }
 static void h_sha1_init(Ctx *c) { hash_init(c, BCRYPT_SHA1_ALGORITHM); }
@@ -105,10 +160,9 @@ static void h_get(Ctx *c) {                                     /* (this, void *
     AcquireSRWLockExclusive(&g_hash_lock); s->key = 0; ReleaseSRWLockExclusive(&g_hash_lock);
 }
 static void c_sha1(Ctx *c) {                                    /* GenerateSha1Hash(void *out, size_t outSize, const void *data, size_t size) */
-    BCRYPT_ALG_HANDLE alg; uint8_t h[20];
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, NULL, 0)) return;
+    BCRYPT_ALG_HANDLE alg = alg_cached(BCRYPT_SHA1_ALGORITHM); uint8_t h[20];
+    if (!alg) return;
     BCryptHash(alg, NULL, 0, P(2), (ULONG)A3, h, 20);
-    BCryptCloseAlgorithmProvider(alg, 0);
     memcpy(P(0), h, A1 < 20 ? A1 : 20);
 }
 
@@ -248,14 +302,14 @@ static const ImportDef defs[] = {
     {"_ZN2nn7account16LoadProfileImageEPmPvmRKNS0_3UidE", a_no_network},
     {"_ZN2nn3aoc16ListAddOnContentEPiii", aoc_list},
     {"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", s_lang_make}, {"_ZN2nn8settingseqERKNS0_12LanguageCodeES3_", s_lang_eq},
-    {"_ZN2nn3hid13VibrationNode6UpdateEv", nop}, {"_ZN2nn3hid14VibrationMixerC2Ev", nop}, {"_ZN2nn3hid14VibrationMixerD2Ev", nop},
-    {"_ZN2nn3hid15VibrationTargetC1Ev", nop}, {"_ZN2nn3hid15VibrationTargetD1Ev", nop},
+    {"_ZN2nn3hid13VibrationNode6UpdateEv", nop}, {"_ZN2nn3hid14VibrationMixerC2Ev", vib_ctor}, {"_ZN2nn3hid14VibrationMixerD2Ev", nop},
+    {"_ZN2nn3hid15VibrationTargetC1Ev", vib_ctor}, {"_ZN2nn3hid15VibrationTargetD1Ev", nop},
     {"_ZN2nn3hid15VibrationTarget24SetVibrationDeviceHandleERKNS0_21VibrationDeviceHandleE", nop},
     {"_ZN2nn3hid15VibrationTarget26UnsetVibrationDeviceHandleEv", nop},
-    {"_ZN2nn3hid23VibrationNodeConnectionC1Ev", nop}, {"_ZN2nn3hid23VibrationNodeConnectionD1Ev", nop},
+    {"_ZN2nn3hid23VibrationNodeConnectionC1Ev", vib_ctor}, {"_ZN2nn3hid23VibrationNodeConnectionD1Ev", nop},
     {"_ZN2nn3hid23VibrationNodeConnection7ConnectEPNS0_13VibrationNodeES3_", nop},
     {"_ZN2nn3hid23VibrationNodeConnection13SetModulationERKNS0_19VibrationModulationE", nop},
-    {"_ZN2nn3hid15VibrationPlayerC2Ev", nop}, {"_ZN2nn3hid15VibrationPlayerD2Ev", nop}, {"_ZN2nn3hid15VibrationWriterC1Ev", nop},
+    {"_ZN2nn3hid15VibrationPlayerC2Ev", vib_ctor}, {"_ZN2nn3hid15VibrationPlayerD2Ev", nop}, {"_ZN2nn3hid15VibrationWriterC1Ev", vib_ctor},
     {"_ZN2nn3hid15VibrationWriter5WriteERKNS0_14VibrationValueE", nop},
     {"_ZN2nn3hid15VibrationPlayer4LoadEPKvm", ret0}, {"_ZN2nn3hid15VibrationPlayer6UnloadEv", nop},
     {"_ZN2nn3hid15VibrationPlayer4PlayEv", nop}, {"_ZN2nn3hid15VibrationPlayer4StopEv", nop},

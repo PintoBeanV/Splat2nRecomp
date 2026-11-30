@@ -54,7 +54,24 @@ static void mkdir_all(const char *d) {
     for (char *q = b + 1; *q; q++) if (*q == '\\' || *q == '/') { char k = *q; *q = 0; CreateDirectoryA(b, NULL); *q = k; }
     CreateDirectoryA(b, NULL);
 }
+/* 2026-11-28: a game may swap a guest path before it is resolved (games/splat2/scene_jump.c: the map of a jumped-to
+ * scene). The hook returns NULL to leave the path alone, or the path to use (in its own storage). */
+static const char *(*g_path_hook)(const char *);
+void fs_set_path_hook(const char *(*fn)(const char *)) { g_path_hook = fn; }
+/* 2026-11-29 (M003): read-only files a game builds itself (games/splat2/prompt_font.c: the button-icon font with other
+ * icons). Each hook gets the path inside the mount ("Font/BmpFont_US.szs") and the host file it resolved to; it returns 1
+ * with another host file in out (MAX_PATH) to read that one instead. The first hook that answers wins. */
+typedef int (*FsRomHook)(const char *rest, const char *host, char *out);
+static FsRomHook g_rom_hooks[8];
+static int g_nrom_hooks;
+void fs_add_rom_hook(FsRomHook fn) { if (fn && g_nrom_hooks < 8) g_rom_hooks[g_nrom_hooks++] = fn; }
+static uint32_t host_path_(const char *p, char *out, int *writable);
 static uint32_t host_path(const char *p, char *out, int *writable) {
+    const char *q = g_path_hook ? g_path_hook(p) : NULL;
+    if (q) { static int n; if (n++ < 8) rt_log("fs", "path %s -> %s (game hook)", p, q); p = q; }
+    return host_path_(p, out, writable);
+}
+static uint32_t host_path_(const char *p, char *out, int *writable) {
     const char *colon = strchr(p, ':');
     if (!colon || colon - p >= 32) return R_NOT_FOUND;
     char name[32];
@@ -68,6 +85,20 @@ static uint32_t host_path(const char *p, char *out, int *writable) {
             for (char *q = out; *q; q++) if (*q == '/') *q = '\\';
             size_t L = strlen(out); while (L > 3 && out[L - 1] == '\\') out[--L] = 0;
             if (writable) *writable = g_mounts[i].writable;
+            if (!g_mounts[i].writable) {      /* SPLAT_ROM_OVERLAY=<dir>: a file there replaces the read-only one at the same path */
+                static const char *ov = (const char *)1;
+                if (ov == (const char *)1) ov = getenv("SPLAT_ROM_OVERLAY");
+                char o[MAX_PATH];
+                if (ov && *ov && snprintf(o, sizeof o, "%s\\%s", ov, rest) < (int)sizeof o) {
+                    for (char *q = o; *q; q++) if (*q == '/') *q = '\\';
+                    DWORD at = GetFileAttributesA(o);
+                    if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) { rt_log("fs", "overlay: %s", o); strcpy(out, o); }
+                }
+                for (int k = 0; k < g_nrom_hooks; k++) {
+                    char o2[MAX_PATH];
+                    if (g_rom_hooks[k](rest, out, o2)) { rt_log("fs", "rom hook: %s -> %s", rest, o2); snprintf(out, MAX_PATH, "%s", o2); break; }
+                }
+            }
             return 0;
         }
     rt_warn("fs", "path on an unknown mount: %s", p);
@@ -113,6 +144,14 @@ static void fs_open(Ctx *c) {                                                   
     ReleaseSRWLockExclusive(&g_lock);
     if (i == MAX_FILES) { CloseHandle(h); rt_warn("fs", "too many open files"); RET(R_FAIL); return; }
     rt_log("fs", "open %s -> %d", gp, i);
+    {   /* SPLAT_AUTOPRESS_UNTIL=<text>: the auto-press test aid stops once a file whose path holds <text> is opened
+         * (e.g. Fld_Tutorial: Play.bat -ToTutorial presses through the start, then hands over) */
+        static const char *until = (const char *)1;
+        if (until == (const char *)1) until = getenv("SPLAT_AUTOPRESS_UNTIL");
+        if (until && *until && !g_autopress_stop && strstr(gp, until)) {
+            g_autopress_stop = 1; printf("autopress: %s opened, auto-press off (your turn)\n", gp); fflush(stdout);
+        }
+    }
     wr64(A0, (uint64_t)i);
     RET(0);
 }

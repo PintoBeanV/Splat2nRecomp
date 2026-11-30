@@ -8,7 +8,7 @@ import argparse, concurrent.futures, os, subprocess, sys, time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 RUNTIME = os.path.join(ROOT, 'runtime')
-HOST_RUNTIME = ['hostrt.c', 'gamedll.c', 'boot.c', 'hle_libc.c', 'hle_os.c', 'hle_time.c', 'os_threads.c', 'hle_fs.c', 'hle_applet.c', 'hle_misc.c', 'hle_audio.c', 'hle_pl.c', 'hle_fontll.c', 'hle_hid.c', 'input_host.c',
+HOST_RUNTIME = ['hostrt.c', 'testing.c', 'input_glyph.c', 'nx_formats.c', 'gamedll.c', 'boot.c', 'hle_libc.c', 'hle_os.c', 'hle_time.c', 'os_threads.c', 'hle_fs.c', 'hle_applet.c', 'hle_misc.c', 'hle_audio.c', 'hle_pl.c', 'hle_fontll.c', 'hle_hid.c', 'input_host.c',
                 # NVN on Vulkan, ported from ssbu-recomp (runtime/nvn/README.md); the nvn_vk_*.c parts are #included by nvn_vk.c
                 'nvn/nvn_gl.c', 'nvn/nvn_c4.c', 'nvn/nvn_c5.c', 'nvn/mx_translate.c', 'nvn/tex_decode.c', 'nvn/gfx_options.c',
                 'nvn/nvn_vk.c', 'nvn/display.c', 'nvn/menu_stub.c', 'nvn/nvn_port.c', 'nvn/nvn_stub.c']
@@ -55,7 +55,11 @@ def main():
 
     # 2. host objects
     game_dir = os.path.join(ROOT, 'games', a.game)
-    srcs = [os.path.join(RUNTIME, n) for n in HOST_RUNTIME] + sorted(os.path.join(game_dir, n) for n in os.listdir(game_dir) if n.endswith('.c'))
+    # U1 options menu: menu.cpp + Dear ImGui (deps/imgui-1.91.9b, MIT) as C++14 when ImGui is there, else menu_stub.c
+    IMGUI = os.path.join(ROOT, 'deps', 'imgui-1.91.9b')
+    use_imgui = os.path.isfile(os.path.join(IMGUI, 'imgui.h'))
+    host_list = [n for n in HOST_RUNTIME if not (use_imgui and n == 'nvn/menu_stub.c')]
+    srcs = [os.path.join(RUNTIME, n) for n in host_list] + sorted(os.path.join(game_dir, n) for n in os.listdir(game_dir) if n.endswith('.c'))
     flags = ['-c', '-O1', '-g', '-Wall', '-fno-strict-aliasing', '-D_CRT_SECURE_NO_WARNINGS', '-I', RUNTIME, '-I', os.path.join(RUNTIME, 'nvn')] + TABLE_MACROS
     vkh = os.path.join(os.path.dirname(RUNTIME), 'deps', 'Vulkan-Headers', 'include')   # tools/16_fetch_gfx_deps.ps1
     if os.path.isdir(vkh): flags += ['-I', vkh]
@@ -74,7 +78,38 @@ def main():
                 print('FAILED %s\n%s' % (os.path.basename(s), out[-3000:]))
             elif warn:
                 print('%s: %d warnings, first: %s' % (os.path.basename(s), len(warn), warn[0]))
-    print('host files: %d compiled, %d failed' % (len(jobs), failed))
+    if use_imgui:   # (ssbu-recomp tools/lifter/build.py CXX_FLAGS)
+        cxx = os.path.join(os.path.dirname(a.clang), 'clang++.exe')
+        cxx_flags = ['-c', '-x', 'c++', '-std=c++14', '-O1', '-g', '-w', '-fno-exceptions', '-fno-rtti', '-D_CRT_SECURE_NO_WARNINGS',
+                     '-DIMGUI_USER_CONFIG="menu_imconfig.h"', '-I', NVN, '-I', RUNTIME, '-I', IMGUI]
+        cjobs = []
+        for s in [os.path.join(NVN, 'menu.cpp')] + [os.path.join(IMGUI, n) for n in ('imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp')]:
+            o = os.path.join(hobj, os.path.splitext(os.path.basename(s))[0] + '_cpp.obj')
+            objs.append(o)
+            if newer(o, [s] + headers + nvn_inc):
+                cjobs.append((s, o))
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for (s, o), (code, out) in zip(cjobs, pool.map(lambda j: run([cxx] + cxx_flags + [j[0], '-o', j[1]]), cjobs)):
+                if code:
+                    failed += 1
+                    print('FAILED %s\n%s' % (os.path.basename(s), out[-3000:]))
+        jobs += cjobs
+    # game C++ files (games/<game>/*.cpp: Direct2D screens such as the save picker)
+    gcxx = os.path.join(os.path.dirname(a.clang), 'clang++.exe')
+    gjobs = []
+    for n in sorted(os.listdir(game_dir)):
+        if not n.endswith('.cpp'): continue
+        s = os.path.join(game_dir, n); o = os.path.join(hobj, n[:-4] + '_gcpp.obj')
+        objs.append(o)
+        if newer(o, [s] + headers): gjobs.append((s, o))
+    gflags = ['-c', '-x', 'c++', '-std=c++14', '-O1', '-g', '-w', '-fno-exceptions', '-fno-rtti', '-D_CRT_SECURE_NO_WARNINGS', '-I', RUNTIME, '-I', NVN]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for (s, o), (code, out) in zip(gjobs, pool.map(lambda j: run([gcxx] + gflags + [j[0], '-o', j[1]]), gjobs)):
+            if code:
+                failed += 1
+                print('FAILED %s\n%s' % (os.path.basename(s), out[-3000:]))
+    jobs += gjobs
+    print('host files: %d compiled, %d failed%s' % (len(jobs), failed, '' if use_imgui else ' (no deps/imgui-1.91.9b: menu off)'))
     if failed:
         return 1
     if a.compile_only:
@@ -101,7 +136,7 @@ def main():
     if newer(exe, objs):
         base = os.path.splitext(exe)[0]
         code, out = run([a.clang] + objs + ['-o', exe, '-Wl,/DEBUG', '-Wl,/PDB:' + base + '.pdb', '-Wl,/PDBALTPATH:%_PDB%', '-Wl,/MAP:' + base + '.map',
-                                            '-Wl,/OPT:REF', '-Wl,/INCREMENTAL:NO', '-luser32', '-lbcrypt', '-lgdi32', '-lpsapi', '-lopengl32', '-lwinmm', '-lshell32', '-lole32'])
+                                            '-Wl,/OPT:REF', '-Wl,/INCREMENTAL:NO', '-luser32', '-lbcrypt', '-lgdi32', '-lpsapi', '-lopengl32', '-lwinmm', '-lshell32', '-lole32', '-lgdiplus', '-ld2d1', '-ldwrite', '-lwindowscodecs', '-luuid'])
         if code:
             print('FAILED to link the exe\n' + out[-4000:]); return 1
         print('linked %s' % os.path.basename(exe))
@@ -113,6 +148,33 @@ def main():
         import shutil
         shutil.copy2(sdl, os.path.dirname(exe))
         print('copied SDL3.dll')
+    # 6. input prompt glyphs (runtime/input_glyph.c): Kenney Input Prompts 1.5 (CC0) fonts + name maps, when the pack is there
+    kp = os.path.join(ROOT, 'kenney_input-prompts_1.5')
+    if os.path.isdir(kp):
+        import shutil
+        dst_root = os.path.join(os.path.dirname(exe), 'assets', 'kenney_input')
+        n = 0
+        for fam in ('Keyboard & Mouse', 'Xbox Series', 'PlayStation Series', 'Nintendo Switch'):
+            src = os.path.join(kp, fam, 'Fonts')
+            if not os.path.isdir(src):
+                continue
+            dst = os.path.join(dst_root, fam, 'Fonts')
+            os.makedirs(dst, exist_ok=True)
+            for f in os.listdir(src):
+                if (f.endswith('.ttf') or f.endswith('_map.txt')) and newer(os.path.join(dst, f), [os.path.join(src, f)]):
+                    shutil.copy2(os.path.join(src, f), dst); n += 1
+            srcd = os.path.join(kp, fam, 'Double')          # 128 px PNGs: the game's own prompts (games/splat2/prompt_font.c)
+            if os.path.isdir(srcd):
+                dstd = os.path.join(dst_root, fam, 'Double')
+                os.makedirs(dstd, exist_ok=True)
+                for f in os.listdir(srcd):
+                    if f.endswith('.png') and not f.endswith('_outline.png') and newer(os.path.join(dstd, f), [os.path.join(srcd, f)]):
+                        shutil.copy2(os.path.join(srcd, f), dstd); n += 1
+        lic = os.path.join(kp, 'License.txt')
+        if os.path.isfile(lic) and newer(os.path.join(dst_root, 'License.txt'), [lic]):
+            shutil.copy2(lic, dst_root); n += 1
+        if n:
+            print('copied %d input prompt files (Kenney, CC0)' % n)
     return rc
 
 

@@ -39,17 +39,20 @@ public class PltImports extends GhidraScript {
             for (long c = strtab + nameOff; ; c++) { byte b = mem.getByte(A(c)); if (b == 0) break; sb.append((char) b); }
             gotToSym.put(base + off, sb.toString());
         }
-        // original imported (mangled) name -> external location
+        // original imported (mangled) name -> external location. E002 (2026-11-29): walk EVERY external symbol, not only
+        // the named libraries: the externals this script makes live in Library.UNKNOWN (<EXTERNAL>), which
+        // getExternalLibraryNames() does not list, so each run missed the last run's ~616 and made duplicates.
         ExternalManager em = currentProgram.getExternalManager();
         Map<String, ExternalLocation> ext = new HashMap<>();
-        for (String lib : em.getExternalLibraryNames()) {
-            ExternalLocationIterator it = em.getExternalLocations(lib);
-            while (it.hasNext()) {
-                ExternalLocation l = it.next();
-                String o = l.getOriginalImportedName();
-                ext.put(o != null ? o : l.getLabel(), l);
-                ext.putIfAbsent(l.getLabel(), l);
-            }
+        int known = 0;
+        SymbolIterator si = currentProgram.getSymbolTable().getExternalSymbols();
+        while (si.hasNext()) {
+            ExternalLocation l = em.getExternalLocation(si.next());
+            if (l == null) continue;
+            known++;
+            String o = l.getOriginalImportedName();
+            ext.putIfAbsent(o != null ? o : l.getLabel(), l);
+            ext.putIfAbsent(l.getLabel(), l);
         }
         // Scan the raw .text bytes (not Ghidra's function list: some stubs are not functions yet).
         MemoryBlock tb = mem.getBlock(".text");
@@ -88,6 +91,6 @@ public class PltImports extends GhidraScript {
             }
         }
         println("PltImports: " + gotToSym.size() + " JMPREL slots, " + stubs + " PLT stubs, " + newFuncs + " stub functions created, "
-                + created + " externals created, " + linked + " stubs linked");
+                + known + " externals found, " + created + " externals created (0 on a re-run), " + linked + " stubs linked");
     }
 }

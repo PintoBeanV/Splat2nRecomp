@@ -39,6 +39,7 @@ static int g_nfree;
 static SRWLOCK g_heap_lock = SRWLOCK_INIT;
 static uint64_t program_used(void) { return g_main.image_size + 0x800000ULL /* sdk + rtld, approx. */ + g_cfg.main_stack_size; }
 
+void os_heap_range(uint64_t *base, uint64_t *size) { *base = g_heap_base; *size = g_heap_size; }      /* test aids (memory scans) */
 static void o_set_heap(Ctx *c) {
     uint64_t size = c->x[0];
     rt_log("os", "SetMemoryHeapSize(%#llx)", (unsigned long long)size);
@@ -50,7 +51,11 @@ static void o_set_heap(Ctx *c) {
         return;
     }
     if (!g_heap_base && size) {
-        void *p = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
+        /* 2026-11-28 (perf): reserved with MEM_WRITE_WATCH, so the renderer's texture check (nvn_gl.c ww_newest) can ask
+         * which pages the game wrote instead of hashing every bound texture every frame (~380 static textures per tutorial
+         * frame were hashed: ~30% of the render thread). SPLAT_HEAP_WW=0: plain reserve as before. */
+        const char *ww = getenv("SPLAT_HEAP_WW");
+        void *p = VirtualAlloc(NULL, size, MEM_RESERVE | (ww && !atoi(ww) ? 0 : MEM_WRITE_WATCH), PAGE_READWRITE);
         if (!p) { ReleaseSRWLockExclusive(&g_heap_lock); rt_warn("os", "cannot reserve a heap of %#llx", (unsigned long long)size); c->x[0] = RESULT_OS_OOM; return; }
         g_heap_base = (uint64_t)(uintptr_t)p; g_heap_size = size;
         g_free[0].a = g_heap_base; g_free[0].n = size; g_nfree = 1;

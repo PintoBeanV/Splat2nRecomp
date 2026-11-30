@@ -1133,12 +1133,16 @@ static void fe_AcquireGlyphmap(Ctx *c) {
     Engine *e = engine(A0);
     uint8_t *map = make_glyphmap(e, (uint32_t)A1, (unsigned)A2 & 0xffff);
     e->error = map ? (current(e) ? 0 : ERR_NO_FONT) : 0xc9;
+    if ((uint32_t)A1 >= 0xe000 && (uint32_t)A1 <= 0xe0ff) {      /* M003: which button-icon glyphs the game draws (one line per code) */
+        static volatile LONG seen[256]; if (!InterlockedExchange(&seen[A1 & 0xff], 1)) rt_log("font", "button icon glyph U+%04X drawn (font %d)", (unsigned)A1, e->current);
+    }
     if (map && flog(L_GLYPH)) {
         int16_t v[4];
         memcpy(v, map + 0xc, 4); memcpy(v + 2, map + 0x1c, 4);
         printf("fontll: AcquireGlyphmap engine %llx font %d size %d code %x flags %x outline %d -> %dx%d lo_x %d hi_y %d\n", (unsigned long long)A0, e->current,
                e->scale[0] >> 16, (unsigned)A1, e->flags, e->outline, v[2], v[3], v[0], v[1]);
     }
+    if (!map) { static volatile LONG nf; if (InterlockedIncrement(&nf) <= 40) printf("fontll: AcquireGlyphmap FAILED engine %llx font %d size %d code %x type %x flags %x outline %d\n", (unsigned long long)A0, e->current, e->scale[0] >> 16, (unsigned)A1, (unsigned)A2 & 0xffff, e->flags, e->outline); }
     RET((uint64_t)(uintptr_t)map);
 }
 static void fe_ReleasesGlyph(Ctx *c) { free(HOST(A1)); engine(A0)->error = 0; RET(0); }

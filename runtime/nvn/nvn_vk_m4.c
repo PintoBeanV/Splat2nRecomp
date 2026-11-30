@@ -118,6 +118,7 @@ static uint64_t ssrc_hb(const SSrc *o) {
     if (o->stage == 5) { h = fnv(h, o->local, sizeof o->local); h = fnv(h, &o->smem, 4); h = fnv(h, &o->lmem, 4); }
     if (o->cdata) h = fnv(h ^ o->cdata_size, o->cdata, o->cdata_size);
     if (o->stage == 1 && RS_ON) h = fnv(h, "rs1", 3);      /* track O: the fragment stages of a run with an internal resolution scale are another translation (MxIn.screen_scale); at 1.0 the hash is the one it always was */
+    if ((o->stage == 0 || o->stage == 1) && ryu_wanted()) h = fnv(h, o->stage == 0 && !getenv("SPLAT_RYU_ATTRS_OLD") ? "ryu3" : "ryu2", 4);      /* ryu3 (2026-11-29, E035): vertex stages with typed integer inputs */      /* the shader helper's stages: records of their own (ryu2: DebugMode output; the optimised GLSL has float - bool errors) */
     return fnv(h, &ver, 4);
 }
 static VkShaderModule module_from_spv(uint64_t h) {              /* any thread; NULL when the file is not there */
@@ -149,8 +150,61 @@ static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *
     VkShaderModule mod = NULL;
     uint64_t h = fnv(0xcbf29ce484222325ULL ^ (uint64_t)stage ^ 0x5601, glsl, strlen(glsl));
     *spv_hash = h; glsl_dump(what, h, glsl);
-    if ((mod = module_from_spv(h)) != NULL) { InterlockedIncrement64(&R.modules); return mod; }
-    if (!g_glsl_to_spirv(stage, glsl, &words, &count, log, sizeof log)) { printf("nvn_vk: %s: glslang rejected the translated text: %s\n", what, log); fflush(stdout); return NULL; }
+    /* TEST aid (2026-11-28, E024): SPLAT_NAN_PROBE=<spv hash>: that stage writes NaN outputs as bright magenta instead of
+     * 0 (the SPLAT_FRAG_FINITE text), so a NaN shows on screen. Needs a translation (SPLAT_GLSL_DUMP + SSBU_VK_PREWARM=0). */
+    char *probe = NULL;
+    {   const char *e = getenv("SPLAT_NAN_PROBE"), *pat = "vec4(0.0), isnan(", *rep = "vec4(64.0, 0.0, 64.0, 1.0), isnan(";
+        if (e && strtoull(e, NULL, 16) == h && (probe = malloc(strlen(glsl) * 2 + 64)) != NULL) {
+            char *o = probe; int n = 0;
+            for (const char *s = glsl; *s; ) { if (!strncmp(s, pat, strlen(pat))) { o += sprintf(o, "%s", rep); s += strlen(pat); n++; } else *o++ = *s++; }
+            *o = 0; glsl = probe; h = fnv(0xcbf29ce484222325ULL ^ (uint64_t)stage ^ 0x5601, glsl, strlen(glsl));
+            printf("nvn_vk: SPLAT_NAN_PROBE: %s patched (%d outputs), new spv %016llx\n", what, n, (unsigned long long)h); fflush(stdout);
+        }
+    }
+    /* TEST aid (E024): SPLAT_GLSL_TINT=<hash>,<hash>,..: the n-th listed stage paints a flat colour (red, green, blue,
+     * yellow, magenta, cyan, white, orange): which shader draws what. */
+    {   const char *e = getenv("SPLAT_GLSL_TINT"), *pat = "frag0 = vec4(F(r0), F(r1), F(r2), F(r3));";
+        static const char *const col[8] = {"1.0, 0.0, 0.0", "0.0, 1.0, 0.0", "0.0, 0.0, 1.0", "1.0, 1.0, 0.0", "1.0, 0.0, 1.0", "0.0, 1.0, 1.0", "1.0, 1.0, 1.0", "1.0, 0.5, 0.0"};
+        int k = 0;
+        for (const char *s = e; !probe && s && *s && k < 8; k++) {
+            if (strtoull(s, NULL, 16) == h && (probe = malloc(strlen(glsl) * 2 + 64)) != NULL) {
+                char *o = probe; int n = 0;
+                for (const char *t = glsl; *t; ) { if (!strncmp(t, pat, strlen(pat))) { o += sprintf(o, "frag0 = vec4(%s, F(r3));", col[k]); t += strlen(pat); n++; } else *o++ = *t++; }
+                *o = 0; glsl = probe; h = fnv(0xcbf29ce484222325ULL ^ (uint64_t)stage ^ 0x5601, glsl, strlen(glsl));
+                printf("nvn_vk: SPLAT_GLSL_TINT: %s tinted with colour %d (%d outputs)\n", what, k, n); fflush(stdout);
+            }
+            s = strchr(s, ','); if (s) s++;
+        }
+    }
+    /* TEST aid (E024): SPLAT_GLSL_OVERRIDE=<spv hash>=<file>: that stage is compiled from the file instead (a hand-edited
+     * SPLAT_GLSL_DUMP text, e.g. writing an intermediate value as the colour). Same translation needs as SPLAT_NAN_PROBE. */
+    {   const char *e = getenv("SPLAT_GLSL_OVERRIDE"), *eq = NULL;      /* 2026-11-28: a list, <hash>=<file>;<hash>=<file>;... */
+        char ofile[400] = "";
+        for (const char *t = e; t && *t && !probe; ) {
+            const char *end = strchr(t, ';'); size_t len = end ? (size_t)(end - t) : strlen(t);
+            const char *q = memchr(t, '=', len);
+            if (q && strtoull(t, NULL, 16) == h && (size_t)(t + len - q - 1) < sizeof ofile) { memcpy(ofile, q + 1, (size_t)(t + len - q - 1)); ofile[t + len - q - 1] = 0; eq = ofile - 1; break; }
+            t = end ? end + 1 : NULL;
+        }
+        {   const char *dir = getenv("SPLAT_GLSL_DIR");          /* 2026-11-28: <dir>/<spv hash>.glsl, when there, replaces the stage
+                                                                  * (tools/32_ryu_batch.py: Ryujinx translations of our machine code) */
+            if (!probe && !eq && dir) { snprintf(ofile, sizeof ofile, "%s/%016llx.glsl", dir, (unsigned long long)h);
+                                        if (GetFileAttributesA(ofile) != INVALID_FILE_ATTRIBUTES) eq = ofile - 1; } }
+        if (!probe && eq) {
+            FILE *of = fopen(eq + 1, "rb"); long n = 0;
+            if (of) { fseek(of, 0, SEEK_END); n = ftell(of); fseek(of, 0, SEEK_SET); }
+            if (of && n > 0 && (probe = malloc((size_t)n + 1)) != NULL) {
+                probe[fread(probe, 1, (size_t)n, of)] = 0; glsl = probe;
+                h = fnv(0xcbf29ce484222325ULL ^ (uint64_t)stage ^ 0x5601, glsl, strlen(glsl));
+                printf("nvn_vk: SPLAT_GLSL_OVERRIDE: %s from %s, new spv %016llx\n", what, eq + 1, (unsigned long long)h); fflush(stdout);
+            } else { printf("nvn_vk: SPLAT_GLSL_OVERRIDE: %s cannot be read\n", eq + 1); fflush(stdout); }
+            if (of) fclose(of);
+        }
+    }
+    if (!probe && (mod = module_from_spv(h)) != NULL) { InterlockedIncrement64(&R.modules); return mod; }
+    int spv_ok = g_glsl_to_spirv(stage, glsl, &words, &count, log, sizeof log);
+    free(probe);
+    if (!spv_ok) { printf("nvn_vk: %s: glslang rejected the translated text: %s\n", what, log); fflush(stdout); return NULL; }
     snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)h);
     FILE *fp = fopen(path, "wb");
     if (fp) { fwrite(words, 4, count, fp); fclose(fp); }
@@ -208,7 +262,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
     char path[128];
     StageRec r;
     snprintf(path, sizeof path, "%s/stage/%d_%016llx.var", vkc_dir(), s, (unsigned long long)v->hb);
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = getenv("SPLAT_GLSL_DUMP") || getenv("SPLAT_NAN_PROBE") || getenv("SPLAT_GLSL_OVERRIDE") || getenv("SPLAT_GLSL_DIR") || getenv("SPLAT_GLSL_TINT") ? NULL : fopen(path, "rb");      /* Splat2PC: dumping/probing = translate again (SPIR-V still cached by its hash) */
     if (fp) {
         VarRec e;
         while (!done && fread(&e, 1, sizeof e, fp) == sizeof e) {
@@ -237,7 +291,18 @@ static void vstage_build(VStage *v, const SSrc *src) {
         else {
             uint64_t spv_hash = 0;
             if (in.screen_scale) { InterlockedIncrement64(&g_rs_stages); if (strstr(out.glsl, "mx_fcs)")) InterlockedIncrement64(&g_rs_fcs); if (strstr(out.glsl, "mx_tf(")) InterlockedIncrement64(&g_rs_tf); }
-            v->mod = module_from_glsl(s, out.glsl, what, &spv_hash); v->spvh = spv_hash;
+            char *rg = (s == 0 || s == 1) && ryu_wants_text(out.glsl) ? ryu_translate(s, src->code, src->code_len, s == 0 && in.depth_minus_w, what) : NULL;
+            if (rg && s == 0 && !getenv("SPLAT_RYU_ATTRS_OLD")) rg = ryu_fix_attrs(rg, in.int_attrs, in.sint_attrs);      /* E035: integer / packed inputs */
+            v->mod = module_from_glsl(s, rg ? rg : out.glsl, what, &spv_hash); v->spvh = spv_hash;
+            if (rg && !v->mod) {                       /* glslang or the driver refused the helper's text: ours */
+                InterlockedIncrement64(&g_ryu_fail); printf("nvn_vk_ryu: %s: the helper's text was refused, mx_translate's used\n", what); fflush(stdout);
+                v->mod = module_from_glsl(s, out.glsl, what, &spv_hash); v->spvh = spv_hash;
+            }
+            free(rg);
+            {   const char *dd = getenv("SPLAT_GLSL_DUMP");      /* Splat2PC 2026-11-28: the machine code too (header + code), for
+                                                                  * Ryujinx.ShaderTools (refs/ryujinx-src) to translate the same stage */
+                if (dd && s != 5) { char rp[400]; snprintf(rp, sizeof rp, "%s/raw_%016llx.bin", dd, (unsigned long long)spv_hash);
+                                    FILE *rf = fopen(rp, "wb"); if (rf) { fwrite(src->code, 1, (size_t)src->code_len, rf); fclose(rf); } } }
             v->cbufs = out.cbufs; v->ssbos = out.ssbos; v->ssbo_w = out.ssbo_written; v->images = out.images; v->in_attr = out.in_attr; v->out_attr = out.out_attr;
             v->dep = s == 0 ? out.int_dep : 0; v->tex_units = out.tex_units; v->uses_alpha = out.uses_alpha; v->nsmp = out.nsmp;
             for (int i = 0; i < out.nsmp && i < 64; i++) {
@@ -652,6 +717,9 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     }
     LONG64 dt = tk() - t0;
     fb_note(0, &fb_all, dt);
+    if ((fb_all.flags & 1) && !(fb_all.flags & 2)) {      /* 2026-11-27: every stage the driver compiles (not in its cache), to compare runs */
+        static LONG nmiss; if (InterlockedIncrement(&nmiss) <= 200) printf("splat_stagemiss: %s spv %016llx%s compiled by the driver in %.0f ms\n", isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone ? " alone" : "", (double)fb_all.duration / 1e6);
+    }
     EnterCriticalSection(&g_sh_lock);
     *state = 2;
     WakeAllConditionVariable(&g_sh_cv);
@@ -935,6 +1003,8 @@ static void skip_queue_stage(const SSrc *src, const uint32_t *key, uint32_t fo) 
 }
 static void gpl_opt_push(Pipe *p) { Job *j = calloc(1, sizeof *j); j->kind = 6; j->pipe = p; g_gpl_opt_q++; job_push_bg(j); }
 static int g_m4_on, g_m4_quit, g_scan_on;
+static LONG64 g_m4_known, g_m4_new;
+static int g_m4_newonly;                          /* SSBU_VK_HANDOVER=new: only programs with a stage never translated before (no .var record) */
 static LONG64 g_scan_jobs, g_scan_pipes, g_cs_pairs;
 static volatile LONG g_in_fight;
 static struct { int w, h, ncol, cf, df, lv; long long n, fight, first; } g_rtlog[256];      /* SSBU_VK_RTLOG=1: render-target sizes (nvn_vk_draw.c, where a pass begins) */
@@ -1110,7 +1180,9 @@ static VStage *pw_stage(int s, uint64_t vh) {
     pw_unlock(held);
     StageRec r;
     VkShaderModule mod = NULL;
-    if (stage_rec_read(s, vh, &r)) mod = module_from_spv(r.spv);      /* the files and the module: without the lock */
+    static int no_rec = -1;      /* 2026-11-29: the shader test switches see every stage (records skipped), as vstage_build does */
+    if (no_rec < 0) no_rec = getenv("SPLAT_GLSL_DUMP") || getenv("SPLAT_NAN_PROBE") || getenv("SPLAT_GLSL_OVERRIDE") || getenv("SPLAT_GLSL_DIR") || getenv("SPLAT_GLSL_TINT");
+    if (!no_rec && stage_rec_read(s, vh, &r)) mod = module_from_spv(r.spv);      /* the files and the module: without the lock */
     held = pw_lock();
     while (mod && !(v = pw_stage_find(s, vh))) {   /* not published meanwhile: is the game's own path making or holding it? */
         VStage *busy, *g = vstage_find(r.hb, s, r.code_len, r.key, r.fo, &busy);
@@ -1589,12 +1661,24 @@ static void stage_copy(Stage *st, int s) {
 void nvn_vk_program_set(void *prog) {
     Prog *p = prog;
     SSrc s[3];
-    if (!g_m4_on || p->st[2].state || p->st[3].state || p->st[4].state) return;
+    if ((!g_m4_on && !g_m4_newonly) || p->st[2].state || p->st[3].state || p->st[4].state) return;
     {   static int on = -1;
         if (on < 0) on = getenv("SSBU_VK_STAGECOPY") && atoi(getenv("SSBU_VK_STAGECOPY"));
         if (on) { EnterCriticalSection(&g_sh_lock); stage_copy(&p->st[0], 0); stage_copy(&p->st[1], 1); stage_copy(&p->st[5], 5); LeaveCriticalSection(&g_sh_lock); }
     }
     int has[3] = {ssrc_of(&s[0], p, 0), ssrc_of(&s[1], p, 1), ssrc_of(&s[2], p, 5)};
+    if (!g_m4_on && g_m4_newonly) {      /* 2026-11-27: a program whose every stage was translated by an earlier run is not handed over:
+                                          * its stages are cache hits made at the first draw that needs them (pairs listed in
+                                          * pipes.bin at start); a NEW stage is compiled now, while the game loads */
+        int known = 1;
+        for (int i = 0; i < 3 && known; i++) if (has[i]) {
+            char path[160];
+            snprintf(path, sizeof path, "%s/stage/%d_%016llx.var", vkc_dir(), s[i].stage, (unsigned long long)ssrc_hb(&s[i]));
+            if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) known = 0;
+        }
+        if (known) { g_m4_known++; return; }
+        g_m4_new++;
+    }
     if (!has[0] && !has[2] && has[1]) {
         /* Session 7, SSBU_VK_FRAGONLY=1 (written at the end of the session, compiled, NOT RUN: off by default). A program
          * with a fragment stage and no vertex stage (the game binds stages of different programs) was never handed over:
@@ -1650,7 +1734,10 @@ static DWORD WINAPI pcache_periodic(void *arg) {      /* Splat2PC: the pipeline 
     (void)arg;
     int s = getenv("SPLAT_PCSAVE_S") ? atoi(getenv("SPLAT_PCSAVE_S")) : 90;
     if (s <= 0) return 0;
-    for (;;) { Sleep((DWORD)s * 1000u); pcache_save_at(2, 0); }
+    for (;;) {      /* 2026-11-27 (performance): only when enough was compiled since the last save (serialising ~0.6 GB stalls play 1.5-2.3 s) */
+        Sleep((DWORD)s * 1000u);
+        if (g_pc_dirty - g_pc_dirty_saved >= 32) pcache_save_at(2, 0);
+    }
 }
 static void prewarm_start(void) {
     InitializeCriticalSection(&g_sh_lock); InitializeCriticalSection(&g_gpl_lock);
@@ -1703,6 +1790,10 @@ static void prewarm_start(void) {
     g_pw_nthread = (int)si.dwNumberOfProcessors - 2;
     if (g_pw_nthread < 1) g_pw_nthread = 1;
     if (g_pw_nthread > 16) g_pw_nthread = 16;
+    /* Splat2PC (2026-11-27, runs 135-137): at most 4 by default. 14 workers on an 8-core AMD laptop fought over the driver's
+     * pipeline-cache lock: ~5000 stage libraries (mostly cache HITS) cost 830 s of driver time in a 3-minute run and the game
+     * ran at ~15 fps in character creation; with 4: 190 s and ~25 fps. SSBU_VK_WORKERS=<n> overrides. */
+    if (g_pw_nthread > 4) g_pw_nthread = 4;
     if (getenv("SSBU_VK_WORKERS") && atoi(getenv("SSBU_VK_WORKERS")) > 0 && atoi(getenv("SSBU_VK_WORKERS")) <= 16) g_pw_nthread = atoi(getenv("SSBU_VK_WORKERS"));
     g_pw_gate = CreateEventA(NULL, TRUE, FALSE, NULL);
     g_pw_left = g_pw_nthread;
@@ -1711,8 +1802,9 @@ static void prewarm_start(void) {
     g_pw_t0 = tk();
     for (int i = 0; i < g_pw_nthread; i++) g_pw_thread[i] = CreateThread(NULL, 0, pw_main, (void *)(uintptr_t)i, 0, NULL);
     g_m4_on = !(getenv("SSBU_VK_HANDOVER") && !atoi(getenv("SSBU_VK_HANDOVER")));
+    g_m4_newonly = getenv("SSBU_VK_HANDOVER") && !strcmp(getenv("SSBU_VK_HANDOVER"), "new");
     printf("nvn_vk: %d pipelines listed in ../cache/vk/pipes.bin; %d worker threads; programs are handed to them when the game sets their shaders: %s; key prediction: %s\n", g_pw_n, g_pw_nthread,
-           g_m4_on ? "yes" : "no (SSBU_VK_HANDOVER=0)", g_predict ? "blind (SSBU_VK_PREDICT=1)" : g_scan_on ? "look-ahead of every batch" : D.has_eds3 ? "none (SSBU_VK_LOOKAHEAD=0)" : "none (blend state is part of the key on this GPU)");
+           g_m4_on ? "yes" : g_m4_newonly ? "only those with a stage never translated before (SSBU_VK_HANDOVER=new)" : "no (SSBU_VK_HANDOVER=0)", g_predict ? "blind (SSBU_VK_PREDICT=1)" : g_scan_on ? "look-ahead of every batch" : D.has_eds3 ? "none (SSBU_VK_LOOKAHEAD=0)" : "none (blend state is part of the key on this GPU)");
     if (!(getenv("SSBU_VK_PREWARM_BENCH") && atoi(getenv("SSBU_VK_PREWARM_BENCH")))) prep_start();      /* PR #33: the bench measures the prewarm alone (vkd_init) */
 }
 /* ---------------------------------------------------------------- look-ahead: what a batch will draw, before it is replayed
@@ -1825,10 +1917,11 @@ static void prewarm_wait(void) {                   /* render thread, before its 
     g_pw_waited = 1;
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     LONG64 t0 = tk();
-    if (async_shaders() && WaitForSingleObject(g_pw_gate, 2000) == WAIT_TIMEOUT) {
+    DWORD wait_ms = getenv("SSBU_VK_PREWARM_WAIT_MS") ? (DWORD)atoi(getenv("SSBU_VK_PREWARM_WAIT_MS")) : 2000;      /* 2026-11-27: how long the first frame waits for the listed pipelines */
+    if (async_shaders() && WaitForSingleObject(g_pw_gate, wait_ms) == WAIT_TIMEOUT) {
         /* Splat2PC: AMD takes ~20 s per whole pipeline on a cold cache; do not hold the first frame for all of them. The
          * workers go on (their records stay allocated); a draw whose pipeline is not made yet is left out (skip_active) */
-        printf("nvn_vk: pipelines made ahead: not finished after 2 s (%lld of %d): the game starts, the rest are made in the background\n", (long long)g_pw_pipes, g_pw_n);
+        printf("nvn_vk: pipelines made ahead: not finished after the wait (%lld of %d; SSBU_VK_PREWARM_WAIT_MS): the game starts, the rest are made in the background\n", (long long)g_pw_pipes, g_pw_n);
         fflush(stdout);
         return;
     }
@@ -1871,6 +1964,7 @@ static void m4_report(void) {
            (long long)n, (double)t * k, (double)g_hold_max * k, (long long)g_hold_n[0], (double)g_hold_tk[0] * k, (long long)g_hold_n[1], (double)g_hold_tk[1] * k, (long long)g_hold_n[2], (double)g_hold_tk[2] * k, (long long)g_hold_n[3], (double)g_hold_tk[3] * k);
     printf("nvn_vk_m4: workers: %lld programs handed over, %lld stages made by them, %lld pipelines made by them; look-ahead: %lld pipelines and %lld draws with stages still to make sent ahead, %.0f ms of reading in all; blind prediction: %lld keys, %lld used; pass signatures %d; nvnProgramSetShaders held its caller %lld times, %.0f ms in all\n",
            (long long)g_w_progs, (long long)g_w_stages, (long long)g_w_pipes, (long long)g_scan_pipes, (long long)g_scan_jobs, (double)g_tm[9] * k, (long long)g_pred_made, (long long)g_pred_used, g_nsig, (long long)g_set_held, (double)g_set_held_tk * k);
+    if (g_m4_newonly) printf("nvn_vk_m4: hand-over of new programs only: %lld programs set with every stage known (left to their first draw), %lld with a new stage (handed over)\n", (long long)g_m4_known, (long long)g_m4_new);
     printf("nvn_vk_cscan: searches for a container header: %lld made (%lld given up at their time budget); answered by an interval a failed search had proved empty: %lld at once, %lld after looking at the steps above it\n", (long long)g_cs_search, (long long)g_cs_gaveup, (long long)g_cs_neg_hit, (long long)g_cs_neg_ext);
     printf("nvn_vk_cscan: container scan %s: %lld containers scanned (%d known), %lld variations, %lld handed to the workers (%lld KB of code copied), %lld pairs found, %.0f ms of the guest threads' time; pipelines made for a container's pass signatures: %lld (counted in the keys above), background jobs %lld queued / %lld done\n",
            g_cscan ? "on" : "off (SSBU_VK_CSCAN=0)", (long long)g_cs_scans, g_ncont, (long long)g_cs_vars, (long long)g_cs_jobs, (long long)(g_cs_bytes >> 10), (long long)g_cs_pairs, (double)g_cs_tk * k, (long long)g_cs_pred, (long long)g_bq_queued, (long long)g_bq_done);
@@ -1976,7 +2070,7 @@ static void pcache_save_at(int where, int marker) {
     g_pc_dirty_saved = g_pc_dirty;
     if (g_pcw_thread) { WaitForSingleObject(g_pcw_thread, where ? 0 : 60000); if (where && WaitForSingleObject(g_pcw_thread, 0) != WAIT_OBJECT_0) return; CloseHandle(g_pcw_thread); g_pcw_thread = NULL; }
     HANDLE probe = NULL, ready = NULL;
-    if (where == 2) { ready = CreateEventA(NULL, TRUE, FALSE, NULL); g_pcprobe_stop = 0; probe = CreateThread(NULL, 0, pcprobe_main, ready, 0, NULL); WaitForSingleObject(ready, 3000); }
+    if (where == 2 && getenv("SSBU_VK_PCSAVE") && !strcmp(getenv("SSBU_VK_PCSAVE"), "prep")) { ready = CreateEventA(NULL, TRUE, FALSE, NULL);      /* the TEST probe: only in its comparison mode */ g_pcprobe_stop = 0; probe = CreateThread(NULL, 0, pcprobe_main, ready, 0, NULL); WaitForSingleObject(ready, 3000); }
     g_gap_max = 0;
     LONG64 t0 = tk();
     if (where != 2) {                             /* one call: the buffer is sized from the file of the last save */

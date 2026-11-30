@@ -93,6 +93,7 @@ static volatile LONG g_planned;
 volatile LONG g_display_close;                         /* the window was closed (WM_CLOSE): nvn_vk_m4.c ends its first-run hold */
 volatile LONG g_display_holding;                      /* hitch.c: the render thread is holding a finished frame for its tick = pacing */
 static volatile LONG64 g_hold_ticks, g_hold_n, g_hold_late;
+static volatile LONG64 g_adaptive_late;     /* late frames that did not hold the game for the next tick (display_present_plan) */
 /* what the screen got */
 #define PS_HIST 6
 static struct { LONG64 n, hist[PS_HIST]; double sum, sum2, mn, mx; } g_ps[2], g_ps_last[2];      /* [0] all frames, [1] fight frames */
@@ -397,6 +398,15 @@ static void shader_timer(void) {
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (la_wndproc(h, m, w)) return 0;
     if (m == WM_TIMER && w == SHADER_TIMER) { shader_timer(); return 0; }
+    if (m == WM_INPUT) {                             /* M004: relative mouse counts (input_host.c input_mouse_raw) */
+        RAWINPUT ri; UINT sz = sizeof ri;
+        if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE
+            && !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) && (ri.data.mouse.lLastX || ri.data.mouse.lLastY)) {
+            void input_mouse_raw(long dx, long dy);
+            input_mouse_raw(ri.data.mouse.lLastX, ri.data.mouse.lLastY);
+        }
+        return DefWindowProcA(h, m, w, l);
+    }
     if (m == WM_CLOSE) {                             /* the exit request: nn::oe decides (nnmisc.c oe_exit_request) whether the game ends now or after its exit-request handling section */
         { static LONG once; if (!InterlockedExchange(&once, 1)) CloseHandle(CreateThread(NULL, 0, close_watchdog, NULL, 0, NULL)); }
         printf("\nwindow closed by the user after %lld frames\n", (long long)g_frames);
@@ -487,6 +497,10 @@ static DWORD WINAPI window_thread(LPVOID arg) {
         ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
     }
     SetTimer(g_hwnd, SHADER_TIMER, 500, NULL);
+    {   /* M004: raw mouse counts (WM_INPUT) for the Direct mouse feel; the legacy mouse messages stay */
+        RAWINPUTDEVICE rid = {0x01, 0x02, 0, g_hwnd};
+        if (!RegisterRawInputDevices(&rid, 1, sizeof rid)) printf("display: raw mouse input unavailable (error %lu): use the Classic mouse feel%c", GetLastError(), 10);
+    }
     g_hwnd_menu = g_hwnd; g_topmost = go->window_mode == 2;      /* U1 (settings menu) */
     la_start(g_hwnd, visible);                                   /* U3: the loading animation (loading_anim.c) */
     InterlockedExchange(&g_ready, 1);
@@ -963,8 +977,18 @@ void display_present_plan(int vulkan) {
     int on_time = iv && now_n < prev + iv && prev + iv - now_n <= 6;
     if (!iv) at = now_n;
     else if (at < prev + iv) at = prev + iv;
+    /* 2026-11-28 (Splat2PC perf, adaptive vsync): a frame queued after the tick it was due at is presented at once (below),
+     * but the game was still made to wait for the NEXT tick before its next frame: a frame 1 ms late cost a whole refresh,
+     * and a game whose frames take ~17-18 ms alternated 16.7 / 33 ms (tutorial 37-41 fps; with the clock pacing 55-56).
+     * Now a late frame does not hold the game: it goes on at once (its logic steps by the refreshes it counts, so its speed
+     * stays right). On-time frames are held for their tick as before. SPLAT_PACE_LATE_WAIT=1: wait for the next tick. */
+    {
+        static int late_wait = -1;
+        if (late_wait < 0) late_wait = getenv("SPLAT_PACE_LATE_WAIT") && atoi(getenv("SPLAT_PACE_LATE_WAIT"));
+        if (iv && !late_wait && now_n >= prev + iv) { at = now_n; g_adaptive_late++; }
+    }
     g_latch = at;
-    InterlockedExchange(&g_latch_pending, iv != 0);
+    InterlockedExchange(&g_latch_pending, iv != 0 && at > now_n);
     if (iv && !on_time) g_hold_late++;
     l1_plan(iv && !on_time && now_n > prev + iv);      /* L1 (a frame queued after the tick it was due at = late) */
     InterlockedExchange64(&g_hold_target, on_time && g_hold_on && !g_lockstep ? at : 0);
@@ -1180,6 +1204,7 @@ void display_report(FILE *out) {
     if (g_vb_state == 2) {
         fprintf(out, "display: refresh %.3f Hz measured; %s; presents held for their tick %lld, late frames presented at once %lld\n", (double)g_freq.QuadPart / g_vb_period,
                 g_lock_k ? "DISPLAY LOCK (the tick is the display's vblank)" : "our own 60.000 Hz clock", (long long)g_hold_n, (long long)g_hold_late);
+        fprintf(out, "display: late frames that did not hold the game for the next tick (adaptive vsync; SPLAT_PACE_LATE_WAIT=1 = old wait): %lld%c", (long long)g_adaptive_late, 10);
         pace_stat_line(out, "all frames", 0, 0);
         pace_stat_line(out, "fight frames", 1, 0);
         fprintf(out, "display-timing: presents by tenth of a refresh after the vblank before them: %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\n", (long long)g_ps_phase[0], (long long)g_ps_phase[1], (long long)g_ps_phase[2], (long long)g_ps_phase[3],
