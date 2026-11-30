@@ -164,6 +164,7 @@ static void scan(int startup) {
     if (dirty && dir_exists(g_root)) save_ini();
 }
 
+static void build_packs(void);
 static BOOL CALLBACK init_once(PINIT_ONCE o, PVOID a, PVOID *c) {
     (void)o; (void)a; (void)c;
     const char *env = getenv("SPLAT_MODS_DIR");            /* another mods folder (tests) */
@@ -177,9 +178,159 @@ static BOOL CALLBACK init_once(PINIT_ONCE o, PVOID a, PVOID *c) {
             snprintf(g_act_name[g_act_n], 64, "%s", g_list[i].folder);
             g_act_n++;
         }
+    build_packs();
     return TRUE;
 }
 static void init(void) { InitOnceExecuteOnce(&g_once, init_once, NULL, NULL); }
+
+/* ---------------------------------------------------------------- packs (2026-11-30)
+ * Many games load whole folders from one archive read at start (Splatoon 2: all 275 maps are in Pack/Map.pack; a loose
+ * Map/x.szs is only read for names the pack lacks). So a mod file whose path is an entry of a pack under <root>\Pack\
+ * (a SARC) goes INTO a merged copy of that pack: cache\mods\<sub>\Pack\<name>, rebuilt when the inputs change (a .sig
+ * file beside it). Entries keep their names, order and alignment; only their data changes. Packs are matched by entry
+ * path, so new files (not in any pack) stay loose files. */
+typedef struct { char sub[16]; char rest[MAX_PATH]; char host[MAX_PATH]; } MergedPack;
+static MergedPack g_packs[16];
+static int g_npacks;
+
+static uint8_t *read_all(const char *p, size_t *n) {
+    HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    LARGE_INTEGER s; GetFileSizeEx(h, &s);
+    uint8_t *b = (uint8_t *)malloc((size_t)s.QuadPart + 1); DWORD got = 0; size_t tot = 0;
+    while (b && tot < (size_t)s.QuadPart && ReadFile(h, b + tot, (DWORD)min((size_t)s.QuadPart - tot, (size_t)0x40000000), &got, NULL) && got) tot += got;
+    CloseHandle(h);
+    if (!b || tot != (size_t)s.QuadPart) { free(b); return NULL; }
+    *n = tot; return b;
+}
+static int64_t file_stamp(const char *p, int64_t *size) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(p, GetFileExInfoStandard, &a)) { *size = -1; return 0; }
+    *size = ((int64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    return ((int64_t)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+}
+static uint32_t rd32le(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static void wr32le(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+
+/* one game pack: which entries an active mod replaces; builds the merged copy if needed */
+static void merge_pack(const char *sub, const char *root, const char *pack_name) {
+    char pack_rest[MAX_PATH], pack_host[MAX_PATH];
+    snprintf(pack_rest, sizeof pack_rest, "Pack/%s", pack_name);
+    snprintf(pack_host, sizeof pack_host, "%s\\Pack\\%s", root, pack_name);
+    /* the header part only (up to the data offset) to learn the entry names */
+    HANDLE h = CreateFileA(pack_host, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    uint8_t hd[0x14]; DWORD got = 0;
+    if (!ReadFile(h, hd, sizeof hd, &got, NULL) || got != sizeof hd || memcmp(hd, "SARC", 4) || hd[6] != 0xff || hd[7] != 0xfe) { CloseHandle(h); return; }   /* little-endian SARC only */
+    uint32_t doff = rd32le(hd + 0xc);
+    uint8_t *meta = (uint8_t *)malloc(doff); SetFilePointer(h, 0, NULL, FILE_BEGIN);
+    int ok = meta && ReadFile(h, meta, doff, &got, NULL) && got == doff;
+    CloseHandle(h);
+    if (!ok) { free(meta); return; }
+    uint32_t hl = meta[4] | meta[5] << 8, nodes = hl + 0xc;
+    if (memcmp(meta + hl, "SFAT", 4)) { free(meta); return; }
+    int n = meta[hl + 6] | meta[hl + 7] << 8;
+    uint32_t sfnt = nodes + (uint32_t)n * 16;
+    if (sfnt + 8 > doff || memcmp(meta + sfnt, "SFNT", 4)) { free(meta); return; }
+    /* each entry: the mod file that replaces it (highest priority), if any; plus the build signature */
+    char **repl = (char **)calloc((size_t)n, sizeof(char *));
+    int nrepl = 0;
+    char sig[8192]; int sl = 0; int64_t sz, st = file_stamp(pack_host, &sz);
+    sl += snprintf(sig + sl, sizeof sig - sl, "v1 %s %lld %lld\n", pack_host, (long long)sz, (long long)st);
+    for (int i = 0; i < n; i++) {
+        uint32_t attr = rd32le(meta + nodes + i * 16 + 4);
+        if (!(attr >> 24)) continue;                       /* unnamed entry */
+        uint32_t no = sfnt + 8 + (attr & 0xffff) * 4;
+        if (no >= doff) continue;
+        const char *nm = (const char *)meta + no;
+        for (int a = 0; a < g_act_n; a++) {
+            char p[MAX_PATH];
+            if (snprintf(p, sizeof p, "%s\\%s\\%s", g_act[a], sub, nm) >= (int)sizeof p) continue;
+            slashes(p);
+            DWORD at = GetFileAttributesA(p);
+            if (at == INVALID_FILE_ATTRIBUTES || (at & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            repl[i] = _strdup(p); nrepl++;
+            st = file_stamp(p, &sz);
+            if (sl < (int)sizeof sig - 400) sl += snprintf(sig + sl, sizeof sig - sl, "%s %lld %lld\n", p, (long long)sz, (long long)st);
+            break;
+        }
+    }
+    if (nrepl) {
+        char out[MAX_PATH], sigp[MAX_PATH];
+        snprintf(out, sizeof out, "cache\\mods\\%s\\Pack\\%s", sub, pack_name);
+        GetFullPathNameA(out, MAX_PATH, out, NULL);
+        snprintf(sigp, sizeof sigp, "%s.sig", out);
+        size_t oldn = 0; uint8_t *old = read_all(sigp, &oldn);
+        int fresh = old && oldn == (size_t)sl && !memcmp(old, sig, (size_t)sl) && GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
+        free(old);
+        if (!fresh) {
+            DWORD t0 = GetTickCount();
+            size_t pn = 0; uint8_t *src = read_all(pack_host, &pn);
+            uint8_t **data = (uint8_t **)calloc((size_t)n, sizeof(uint8_t *)); size_t *dlen = (size_t *)calloc((size_t)n, sizeof(size_t));
+            int *ord = (int *)malloc((size_t)n * sizeof(int));
+            size_t total = doff;
+            ok = src != NULL;
+            for (int i = 0; ok && i < n; i++) {
+                uint32_t s = rd32le(meta + nodes + i * 16 + 8), e = rd32le(meta + nodes + i * 16 + 12);
+                if (repl[i]) { data[i] = read_all(repl[i], &dlen[i]); if (!data[i]) ok = 0; }
+                else if ((size_t)doff + e <= pn && s <= e) { dlen[i] = e - s; }
+                else ok = 0;
+                ord[i] = i;
+            }
+            /* keep the original data order (by start offset) and each entry's alignment */
+            for (int i = 1; ok && i < n; i++) { int k = ord[i], j = i;
+                while (j > 0 && rd32le(meta + nodes + ord[j - 1] * 16 + 8) > rd32le(meta + nodes + k * 16 + 8)) { ord[j] = ord[j - 1]; j--; }
+                ord[j] = k; }
+            uint32_t *ns = (uint32_t *)malloc((size_t)n * 4);
+            for (int q = 0; ok && q < n; q++) {
+                int i = ord[q]; uint32_t s = rd32le(meta + nodes + i * 16 + 8);
+                uint32_t al = 4; while (al < 0x2000 && !(((size_t)doff + s) & al)) al <<= 1;   /* largest power of two dividing the old place */
+                total = (total + al - 1) & ~(size_t)(al - 1);
+                ns[i] = (uint32_t)(total - doff); total += dlen[i];
+            }
+            uint8_t *dst = ok ? (uint8_t *)calloc(1, total) : NULL;
+            if (dst) {
+                memcpy(dst, meta, doff);
+                wr32le(dst + 8, (uint32_t)total);
+                for (int i = 0; i < n; i++) {
+                    uint32_t s = rd32le(meta + nodes + i * 16 + 8);
+                    memcpy(dst + doff + ns[i], repl[i] ? data[i] : src + doff + s, dlen[i]);
+                    wr32le(dst + nodes + i * 16 + 8, ns[i]); wr32le(dst + nodes + i * 16 + 12, ns[i] + (uint32_t)dlen[i]);
+                }
+                char dir[MAX_PATH]; snprintf(dir, sizeof dir, "%s", out); *strrchr(dir, '\\') = 0;
+                for (char *q = dir + 3; *q; q++) if (*q == '\\') { *q = 0; CreateDirectoryA(dir, NULL); *q = '\\'; }
+                CreateDirectoryA(dir, NULL);
+                FILE *f = fopen(out, "wb"); size_t w = f ? fwrite(dst, 1, total, f) : 0; if (f) fclose(f);
+                if (w == total) { f = fopen(sigp, "wb"); if (f) { fwrite(sig, 1, (size_t)sl, f); fclose(f); } }
+                else { ok = 0; DeleteFileA(out); }
+            } else ok = 0;
+            free(dst); free(ns); free(ord); free(src);
+            for (int i = 0; i < n; i++) free(data[i]);
+            free(data); free(dlen);
+            rt_log("mods", "%s: %s merged pack (%d entr%s from mods) in %lu ms", pack_rest, ok ? "built" : "FAILED to build", nrepl, nrepl == 1 ? "y" : "ies", GetTickCount() - t0);
+            if (ok) { printf("mods: %s rebuilt with %d mod file%s\n", pack_rest, nrepl, nrepl == 1 ? "" : "s"); fflush(stdout); }
+        } else { rt_log("mods", "%s: merged pack up to date (%d entr%s from mods)", pack_rest, nrepl, nrepl == 1 ? "y" : "ies"); ok = 1; }
+        if (ok && g_npacks < 16) {
+            MergedPack *m = &g_packs[g_npacks++];
+            snprintf(m->sub, sizeof m->sub, "%s", sub); snprintf(m->rest, sizeof m->rest, "%s", pack_rest); snprintf(m->host, sizeof m->host, "%s", out);
+        }
+    }
+    for (int i = 0; i < n; i++) free(repl[i]);
+    free(repl); free(meta);
+}
+static void build_packs(void) {
+    if (!g_act_n) return;
+    const char *roots[2] = {g_cfg.romfs, g_cfg.dlc_romfs}, *subs[2] = {"romfs", "dlc_romfs"};
+    for (int r = 0; r < 2; r++) {
+        if (!roots[r]) continue;
+        char pat[MAX_PATH]; WIN32_FIND_DATAA fd;
+        snprintf(pat, sizeof pat, "%s\\Pack\\*.pack", roots[r]);
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do merge_pack(subs[r], roots[r], fd.cFileName); while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+}
 
 int mods_resolve(const char *sub, const char *rest, char *out, int out_n) {
     init();
@@ -190,6 +341,8 @@ int mods_resolve(const char *sub, const char *rest, char *out, int out_n) {
         size_t L = strlen(p); while (L > 3 && p[L - 1] == '\\') p[--L] = 0;
         if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) { snprintf(out, (size_t)out_n, "%s", p); return 1; }
     }
+    for (int i = 0; i < g_npacks; i++)
+        if (!strcmp(g_packs[i].sub, sub) && !_stricmp(g_packs[i].rest, rest)) { snprintf(out, (size_t)out_n, "%s", g_packs[i].host); return 1; }
     return 0;
 }
 void mods_each_dir(const char *sub, const char *rest, void (*fn)(const char *, void *), void *ctx) {
