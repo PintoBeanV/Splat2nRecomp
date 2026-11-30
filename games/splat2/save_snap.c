@@ -56,6 +56,10 @@ static void history(const char *dir, const char *kind, const void *d, size_t n) 
     snprintf(path, sizeof path, "%s\\%04ld_%02d%02d%02d_%s.bin", hd, InterlockedIncrement(&seq), t.wHour, t.wMinute, t.wSecond, kind);
     write_file(path, d, n);
 }
+/* the game's save data: the guest buffer the writer encrypts from and the reader decrypts into (one block, BODY bytes) */
+static unsigned char *volatile g_live;
+unsigned char *splat2_save_live(void) { return g_live; }
+void splat2_campaign_saved(const unsigned char *d, size_t n);      /* campaign.c: level-clear detection */
 static int by_addr(const void *a, const void *b) { const Piece *x = a, *y = b; return x->at < y->at ? -1 : x->at > y->at; }
 /* put the pieces back in order: a run of pieces lying end to end over exactly one body length */
 static int assemble(Set *s, int enc) {
@@ -66,8 +70,13 @@ static int assemble(Set *s, int enc) {
         if (tot != BODY) continue;
         char dir[MAX_PATH], path[MAX_PATH]; slot_dir(dir, sizeof dir);
         unsigned char *d = malloc(BODY); size_t o = 0; int ok = 0;
+        if ((unsigned char *)s->p[a].at != g_live) {
+            g_live = (unsigned char *)s->p[a].at;
+            printf("save snapshot: game save data at %p (%s)\n", (void *)g_live, enc ? "save" : "load");
+        }
         if (d) {
             for (int i = a; i <= b; i++) { memcpy(d + o, s->p[i].copy, s->p[i].n); o += s->p[i].n; }
+            if (enc) splat2_campaign_saved(d, BODY);
             snprintf(path, sizeof path, "%s\\%s", dir, enc ? "progress.bin" : "progress_load.bin");
             ok = write_file(path, d, BODY);
             if (ok) history(dir, enc ? "save" : "load", d, BODY);

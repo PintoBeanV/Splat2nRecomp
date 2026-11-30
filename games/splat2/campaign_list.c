@@ -16,7 +16,7 @@
  *     colour=      card colour as above (default: the campaign's; a game map: its own area colour)
  *     picture=     card picture: the game's level pictures 1-33 (default: a game map's own; none for new maps)
  * Trackers (read here for in_order; written once level clears are detected): <save slot>\trackers\<Mod>_Trackers.ini,
- *   section = campaign folder, key <map>.cleared=1.
+ *   section = campaign folder, keys <map>.cleared / .best_frames / .scroll / .sardinium (campaign.c sees the clear).
  * The picker: runtime card chooser (menu_pick_wait) on the thread that asked for the kettle's map, so the game waits
  * while the player chooses. One campaign: its level list at once; several: campaigns first, B goes back to them. */
 #include <stdio.h>
@@ -128,17 +128,34 @@ static void scan(void) {      /* again at each kettle entry: a campaign file edi
     mods_each_dir("campaigns", "", scan_mod, NULL);
 }
 
-/* ------------------------------------------------------------------ trackers (read side) */
-static void tracker_path(const Camp *c, char *out, int n) {
+/* ------------------------------------------------------------------ trackers
+ * [<campaign folder>] <map>.cleared=1, <map>.best_frames=<n> (60 per second), <map>.scroll=1, <map>.sardinium=1 */
+static void tracker_path_mod(const char *mod, char *out, int n) {
     char rel[MAX_PATH];
-    snprintf(rel, sizeof rel, "%s\\trackers\\%s_Trackers.ini", g_cfg.save_dir ? g_cfg.save_dir : "saves\\splat2", c->mod);
+    snprintf(rel, sizeof rel, "%s\\trackers\\%s_Trackers.ini", g_cfg.save_dir ? g_cfg.save_dir : "saves\\splat2", mod);
     if (!GetFullPathNameA(rel, (DWORD)n, out, NULL)) snprintf(out, n, "%s", rel);      /* the profile API needs a full path */
 }
-static int level_cleared(const Camp *c, int i) {
+static void tracker_path(const Camp *c, char *out, int n) { tracker_path_mod(c->mod, out, n); }
+static int level_key(const Camp *c, int i, const char *what) {
     char p[MAX_PATH], key[96];
     tracker_path(c, p, sizeof p);
-    snprintf(key, sizeof key, "%s.cleared", c->lv[i].map);
-    return GetPrivateProfileIntA(c->id, key, 0, p) != 0;
+    snprintf(key, sizeof key, "%s.%s", c->lv[i].map, what);
+    return GetPrivateProfileIntA(c->id, key, 0, p);
+}
+static int level_cleared(const Camp *c, int i) { return level_key(c, i, "cleared") != 0; }
+static struct { char mod[64], id[64], map[64]; } g_last;      /* the level the kettle started (for the clear) */
+void splat2_campaign_cleared(unsigned frames, unsigned pickups) {
+    if (!g_last.map[0]) return;
+    char p[MAX_PATH], key[96], val[24];
+    tracker_path_mod(g_last.mod, p, sizeof p);
+    { char dir[MAX_PATH]; snprintf(dir, sizeof dir, "%s", p); char *s = strrchr(dir, '\\'); if (s) { *s = 0; CreateDirectoryA(dir, NULL); } }
+    snprintf(key, sizeof key, "%s.cleared", g_last.map); WritePrivateProfileStringA(g_last.id, key, "1", p);
+    snprintf(key, sizeof key, "%s.best_frames", g_last.map);
+    unsigned old = GetPrivateProfileIntA(g_last.id, key, 0, p);
+    if (frames && frames != 0xffffffffu && (!old || frames < old)) { snprintf(val, sizeof val, "%u", frames); WritePrivateProfileStringA(g_last.id, key, val, p); }
+    if (pickups & 1) { snprintf(key, sizeof key, "%s.scroll", g_last.map); WritePrivateProfileStringA(g_last.id, key, "1", p); }
+    if (pickups & 2) { snprintf(key, sizeof key, "%s.sardinium", g_last.map); WritePrivateProfileStringA(g_last.id, key, "1", p); }
+    printf("campaign: tracker %s [%s] %s cleared (time %u, best before %u, pickups %u)\n", p, g_last.id, g_last.map, frames, old, pickups); fflush(stdout);
 }
 
 /* ------------------------------------------------------------------ the game's level card (tools/42 -> cache\ui\levelcard)
@@ -196,7 +213,7 @@ static int game_stage(const char *map, const char **title) {
     return 0;
 }
 static int stage_area(int st) { return st <= 3 ? 1 : st <= 9 ? 2 : st <= 15 ? 3 : st <= 21 ? 4 : 5; }      /* the game's rule (f_71000e60d8) */
-static void card_art(MenuCard *k, const Lvl *lv, int index, int cleared) {
+static void card_art(MenuCard *k, const Lvl *lv, int index, int cleared, int scroll, int sardinium) {
     const char *gt = NULL; int st = game_stage(lv->map, &gt);
     if (!lv->name[0] && gt && *gt) snprintf(k->title, sizeof k->title, "%s", gt);
     if (!g_card.ok) return;
@@ -208,8 +225,8 @@ static void card_art(MenuCard *k, const Lvl *lv, int index, int cleared) {
     if (pic > 0) { snprintf(nm, sizeof nm, cleared ? "pic%02d" : "pic%02ds", pic - 1); card_layer(k, nm); }
     card_layer(k, "badge");
     if (cleared) card_layer(k, "badge_clear");
-    card_layer(k, "scroll");
-    card_layer(k, "sardinium");
+    card_layer(k, scroll ? "scroll_got" : "scroll");
+    card_layer(k, sardinium ? "sardinium_got" : "sardinium");
     memcpy(&k->text[0].cx, g_card.text[0], sizeof g_card.text[0]);
     memcpy(&k->text[1].cx, g_card.text[1], sizeof g_card.text[1]);
     snprintf(k->number, sizeof k->number, "%02d", index + 1);
@@ -233,7 +250,7 @@ static int pick_level(const Camp *c, int can_back) {
     for (int i = 0; i < c->nlv; i++) {
         MenuCard *k = &cards[i]; memset(k, 0, sizeof *k);
         snprintf(k->title, sizeof k->title, "%s", c->lv[i].name);
-        card_art(k, &c->lv[i], i, level_cleared(c, i));
+        card_art(k, &c->lv[i], i, level_cleared(c, i), level_key(c, i, "scroll"), level_key(c, i, "sardinium"));
         if (!k->title[0]) pretty_map(c->lv[i].map, k->title, sizeof k->title);
         snprintf(k->sub, sizeof k->sub, "%s", c->lv[i].map);
         k->rgb = c->lv[i].rgb;
@@ -276,6 +293,8 @@ int splat2_campaign_choose(char *out, int n) {
         if (li == -2) continue;
         if (li < 0 || li >= c->nlv) continue;
         snprintf(out, n, "%s", c->lv[li].map);
+        snprintf(g_last.mod, sizeof g_last.mod, "%s", c->mod); snprintf(g_last.id, sizeof g_last.id, "%s", c->id);
+        snprintf(g_last.map, sizeof g_last.map, "%s", c->lv[li].map);
         printf("campaign: chose '%s' level %d '%s' (%s)\n", c->name, li + 1, c->lv[li].name, out); fflush(stdout);
         return 1;
     }

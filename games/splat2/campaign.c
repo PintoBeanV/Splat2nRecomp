@@ -10,13 +10,82 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <windows.h>
+#include "hostrt.h"
+static int readable(uint64_t a, size_t n);
 
 #define KETTLE_MAP "Fld_CampaignKettle_Msn"     /* tools/40 MARK (game naming, so its card title is found) */
 
 static char g_level[64];      /* the level the kettle started (empty: none) */
 
 int splat2_campaign_choose(char *out, int n);     /* campaign_list.c: waits for the player's choice */
+void splat2_campaign_cleared(unsigned frames, unsigned pickups);      /* campaign_list.c: writes the tracker */
+unsigned char *splat2_save_live(void);
+
+/* ---------------------------------------------------------------- level clears (2026-11-30)
+ * The game plays the chosen map as the kettle's own stage, so a clear lands in the kettle's Hero Mode record (save data
+ * 0x3ad48 + r * 0x3c, +0 stage no. = 28, +4 state 3 = cleared / 2 = open, +8 pickups bit 0 scroll / bit 1 sardinium,
+ * +0x18.. best time in frames per hero weapon, 0xffffffff = none). A replay that is not a best time changes nothing,
+ * so the record is put back to "open" when a level starts; the next save with state 3 = the level was cleared.
+ * Without the live record (not found): the game saves at a clear and (as far as seen) not when
+ * a level is left, so the first save during the level or up to 60 s after leaving it counts as the clear; time and
+ * pickups then only when they differ from the record at the start (the record is shared by every campaign level). */
+#define REC_BASE 0x3ad48
+#define REC_SIZE 0x3c
+#define REC_END  0x3cb9c
+#define KETTLE_STAGE 28
+static volatile int g_watch;      /* a level started from the kettle and not credited yet */
+static unsigned char *kettle_record(unsigned char *blk) {
+    if (!blk) return NULL;
+    for (size_t o = REC_BASE; o + REC_SIZE <= REC_END; o += REC_SIZE) if (*(int32_t *)(blk + o) == KETTLE_STAGE) return blk + o;
+    return NULL;
+}
+/* The live record, found the way the game finds it (2026-11-30: it lies in the buffer the last load decrypted into; the
+ * save at boot re-writes the loaded data as is, so a mark there showed only in later saves).
+ * The game's own lookup (the hub card fill 0x7101347958 calls it) is f_710030d018(hero, stage): hero =
+ * [[[0x7102cfd000 + 1160]] + 48], records = [hero + 16], 128 records of 0x3c bytes, +0 = stage no. (none: hero + 24). */
+#define HERO_ROOT 0x7102cfd488ull      /* 0x7102cfd000 + 1160 */
+static uint64_t rd64s(uint64_t a) { return readable(a, 8) ? *(const uint64_t *)(uintptr_t)a : 0; }
+static unsigned char *live_records(void) {
+    uint64_t hero = rd64s(rd64s(rd64s(HERO_ROOT)) + 48), tbl = hero ? rd64s(hero + 16) : 0;
+    if (!tbl || !readable(tbl, 128 * REC_SIZE)) return NULL;
+    for (int i = 0; i < 128; i++) if (*(const int32_t *)(uintptr_t)(tbl + (uint64_t)i * REC_SIZE) == KETTLE_STAGE) return (unsigned char *)(uintptr_t)(tbl + (uint64_t)i * REC_SIZE);
+    return NULL;
+}
+static uint32_t g_rec0[REC_SIZE / 4];     /* the kettle record in the latest snapshot when the level started */
+static int g_reset;                       /* the live record was put back to open at the start */
+static volatile ULONGLONG g_left_ms;      /* when the player left the level (0: still in it) */
+static void kettle_record_open(const char *why) {
+    unsigned char *r = live_records();
+    if (!r) { printf("campaign: kettle save record not found (%s): the first save after the level counts as its clear\n", why); fflush(stdout); g_reset = 0; return; }
+    uint32_t *w = (uint32_t *)r;
+    printf("campaign: kettle record at %p (%s): state %u pickups %u time %u -> open\n", (void *)r, why, w[1], w[2], w[6]); fflush(stdout);
+    w[1] = 2; w[2] = 0; w[3] = 0; w[4] = 0; w[5] = 0;
+    for (int i = 6; i < REC_SIZE / 4; i++) w[i] = 0xffffffffu;
+    g_reset = 1;
+}
+static unsigned rec_best(const uint32_t *w) { unsigned b = 0xffffffffu; for (int i = 6; i < REC_SIZE / 4; i++) if (w[i] < b) b = w[i]; return b; }
+void splat2_campaign_saved(const unsigned char *d, size_t n) {
+    if (!g_watch || n < REC_END) return;
+    const uint32_t *w = (const uint32_t *)kettle_record((unsigned char *)d);
+    if (!w) return;
+    unsigned best, pick;
+    if (g_reset) {
+        if (w[1] != 3) return;
+        best = rec_best(w); pick = w[2];
+    } else {
+        if (g_left_ms && GetTickCount64() - g_left_ms > 60000) { g_watch = 0; return; }      /* left without a clear */
+        unsigned b0 = rec_best(g_rec0); best = rec_best(w);
+        if (w[1] == 3 && g_rec0[1] == 3 && best == b0) best = 0;      /* not a best time: this run's time is not in the save */
+        pick = w[2] & ~g_rec0[2];      /* new pickups only (bits already set may be another level's) */
+    }
+    g_watch = 0;
+    printf("campaign: level cleared (%s): time %u frames, pickups %u\n", g_reset ? "kettle record" : "first save after the level", best, pick); fflush(stdout);
+    splat2_campaign_cleared(best, pick);
+    if (g_reset) kettle_record_open("after the clear");      /* the kettle stays open: the next clear shows again */
+}
+
 const char *splat2_campaign_kettle(const char *stage) {
     if (!stage || _stricmp(stage, KETTLE_MAP)) return NULL;
     if (g_level[0]) return g_level;      /* asked again during the same entry (first Env load, then the map loader) */
@@ -27,6 +96,9 @@ const char *splat2_campaign_kettle(const char *stage) {
         if (!splat2_campaign_choose(g_level, sizeof g_level)) snprintf(g_level, sizeof g_level, "Fld_EasyHide00_Msn");
     }
     printf("campaign: kettle entered -> %s\n", g_level); fflush(stdout);
+    {   const unsigned char *sr = kettle_record(splat2_save_live());
+        if (sr) memcpy(g_rec0, sr, sizeof g_rec0); else memset(g_rec0, 0, sizeof g_rec0); }
+    kettle_record_open("level start"); g_left_ms = 0; g_watch = 1;
     return g_level;
 }
 
@@ -34,7 +106,7 @@ const char *splat2_campaign_kettle(const char *stage) {
 const char *splat2_campaign_return(const char *stage, const char *to_scene) {
     if (!g_level[0] || !to_scene || !_stricmp(to_scene, "Mission")) return NULL;     /* a retry reloads the level: keep it */
     int back = stage && !_stricmp(stage, g_level) && !_stricmp(to_scene, "World");
-    g_level[0] = 0;      /* any other way out (Plaza, title) ends the entry too */
+    g_level[0] = 0; g_left_ms = GetTickCount64();      /* any other way out (Plaza, title) ends the entry too */
     return back ? KETTLE_MAP : NULL;
 }
 
@@ -50,8 +122,6 @@ const char *splat2_campaign_return(const char *stage, const char *to_scene) {
  * zero padding, skipping the layout file copy (its section header sits 0xC before the name). Hidden by scale 0 (the
  * Scale pair 1.0,1.0 closest before the name) and the visible bit (bit 0 of the flag byte after Size).
  * SPLAT_CARDLOG=1: what was found (hex dump). SPLAT_CARD_OFF=1: leave the card alone. */
-#include <windows.h>
-#include "hostrt.h"
 
 #define LOOKUP_PROBE_LR 0x710007e498ull
 #define CARD_UPDATE_LR  0x7101349108ull
