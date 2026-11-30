@@ -138,6 +138,7 @@ static ImGuiKey vk_key(int vk) {                         /* (ssbu-recomp menu.cp
 /* ------------------------------------------------------------------ ImGui setup */
 static int g_im_ready, g_font_w, g_font_h;
 static ImFont *g_gfont[GLYPH_NSET];                      /* M003: input prompt icon fonts (Kenney, CC0) */
+static ImFont *g_fbold, *g_fhuge;                        /* the card chooser: Segoe UI Black at the sizes it is drawn (no scaling = sharp) */
 static void utf8_cp(uint32_t cp, char o[5]) {
     if (cp < 0x80) { o[0] = (char)cp; o[1] = 0; }
     else if (cp < 0x800) { o[0] = (char)(0xC0 | (cp >> 6)); o[1] = (char)(0x80 | (cp & 0x3F)); o[2] = 0; }
@@ -210,6 +211,14 @@ static void im_init(int h) {
         }
     }
     int bpp = 0;
+    {   char bf[MAX_PATH]; UINT bn = GetWindowsDirectoryA(bf, MAX_PATH);
+        snprintf(bf + bn, sizeof bf - bn, "\\Fonts\\seguibl.ttf");
+        if (GetFileAttributesA(bf) == INVALID_FILE_ATTRIBUTES) { bf[bn] = 0; snprintf(bf + bn, sizeof bf - bn, "\\Fonts\\segoeuib.ttf"); }
+        ImFontConfig fc; fc.OversampleH = 2; fc.OversampleV = 2;
+        if (GetFileAttributesA(bf) != INVALID_FILE_ATTRIBUTES) {
+            g_fbold = io.Fonts->AddFontFromFileTTF(bf, px * 1.45f, &fc);
+            g_fhuge = io.Fonts->AddFontFromFileTTF(bf, px * 3.2f, &fc);
+        } }
     io.Fonts->GetTexDataAsRGBA32(&g_font_px, &g_font_w, &g_font_h, &bpp);
     io.Fonts->SetTexID((ImTextureID)1);
     QueryPerformanceFrequency(&g_qpf);
@@ -813,13 +822,17 @@ static void draw_pick(int width, int height) {
     float fs = ImGui::GetFontSize(), pad = height * 0.04f;
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImFont *font = ImGui::GetFont();
+    float gs = io.FontGlobalScale;
+    ImFont *fb = g_fbold ? g_fbold : font, *fh = g_fhuge ? g_fhuge : font;
     {   /* title: big text on a slanted ink stripe */
-        float th = fs * 2.2f, y = pad;
+        float th = fh->FontSize * gs * 0.75f, y = pad;
+        font = fh;
         float tw = font->CalcTextSizeA(th, FLT_MAX, 0.0f, g_pk_title).x;
         ImVec2 a(pad, y), z(pad + tw + fs * 2.0f, y + th * 1.25f);
         dl->AddQuadFilled(ImVec2(a.x - fs, z.y), ImVec2(a.x, a.y), ImVec2(z.x + fs, a.y), ImVec2(z.x, z.y), IM_COL32(236, 72, 168, 235));
         dl->AddText(font, th, ImVec2(a.x + fs * 0.6f, y + th * 0.12f), IM_COL32(255, 255, 255, 255), g_pk_title);
         ImGui::SetCursorPos(ImVec2(pad, z.y + pad * 0.6f)); }
+    font = ImGui::GetFont();
     float hint_h = fs * 3.4f;
     ImGui::BeginChild("##cards", ImVec2((float)width - pad * 2.0f, (float)height - ImGui::GetCursorPosY() - hint_h - pad), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav);
     float aw = ImGui::GetContentRegionAvail().x, gap = fs * 1.2f;
@@ -850,12 +863,12 @@ static void draw_pick(int width, int height) {
         cl->AddRectFilledMultiColor(ImVec2(a.x + rr * 0.3f, a.y + rr * 0.3f), ImVec2(z.x - rr * 0.3f, z.y - ch * 0.34f),
                                     pk_col(c.rgb, 1.15f * dim), pk_col(c.rgb, 1.0f * dim), pk_col(c.rgb, 0.7f * dim), pk_col(c.rgb, 0.8f * dim));
         {   char num[8]; snprintf(num, sizeof num, "%d", i + 1);      /* big number in the top part, like a level badge */
-            cl->AddText(font, ch * 0.30f, ImVec2(a.x + fs * 0.8f, a.y + fs * 0.3f), IM_COL32(255, 255, 255, c.locked ? 70 : 160), num); }
+            cl->AddText(fh, fh->FontSize * gs, ImVec2(a.x + fs * 0.8f, a.y + fs * 0.3f), IM_COL32(255, 255, 255, c.locked ? 70 : 160), num); }
         float band = ch * 0.34f;      /* name band */
         cl->AddRectFilled(ImVec2(a.x, z.y - band), z, IM_COL32(10, 10, 16, 210), rr, ImDrawFlags_RoundCornersBottom);
-        float tsz = fs * 1.35f;
-        cl->AddText(font, tsz, ImVec2(a.x + fs * 0.7f, z.y - band + fs * 0.45f), c.locked ? IM_COL32(170, 170, 170, 255) : IM_COL32(255, 255, 255, 255), c.title, NULL, cw - fs * 1.4f);
-        if (c.sub[0]) cl->AddText(font, fs * 0.9f, ImVec2(a.x + fs * 0.7f, z.y - band + fs * 0.6f + tsz * 1.15f), IM_COL32(205, 205, 215, 255), c.sub, NULL, cw - fs * 1.4f);
+        float tsz = fb->FontSize * gs;
+        cl->AddText(fb, tsz, ImVec2(a.x + fs * 0.7f, z.y - band + fs * 0.45f), c.locked ? IM_COL32(170, 170, 170, 255) : IM_COL32(255, 255, 255, 255), c.title, NULL, cw - fs * 1.4f);
+        if (c.sub[0]) cl->AddText(font, fs, ImVec2(a.x + fs * 0.7f, z.y - band + fs * 0.6f + tsz * 1.15f), IM_COL32(205, 205, 215, 255), c.sub, NULL, cw - fs * 1.4f);
         if (c.badge[0]) {      /* corner tag */
             ImVec2 ts = ImGui::CalcTextSize(c.badge);
             ImVec2 b0(z.x - ts.x - fs * 1.4f, a.y + fs * 0.6f), b1(z.x - fs * 0.6f, a.y + fs * 0.6f + ts.y + fs * 0.4f);
