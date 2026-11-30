@@ -54,7 +54,7 @@ void os_heap_range(uint64_t *base, uint64_t *size);      /* hle_os.c */
 #define MAX_PANES 96
 static const char *const PANE_NAMES[] = {"N_NumStage_00", "N_OldDoc_00", "N_Recipe_00",      /* large form: badge, scroll, sardinium */
     "P_ClearLargeBase_01", "T_NumStage_01", "P_ClearIconMini_01", "N_ClearMini_01",                  /* small form: N_Mini_01's badge parts */
-    "N_Large_01"};                       /* its L_Request_00: the "Sheldon Request!" banner (shown while the kettle has no save record) */
+    "N_Request_00"};    /* in part L_Request_00 (WdmRequest_00): the "Sheldon Request!" banner; its T_Stage_00 = the name stays */
 #define NPN (int)(sizeof PANE_NAMES / sizeof PANE_NAMES[0])
 static uint64_t g_pane[MAX_PANES], g_scale_at[MAX_PANES];
 static float g_saved_scale[MAX_PANES][2];
