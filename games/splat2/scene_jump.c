@@ -54,6 +54,13 @@ static const char *stage_record_name(void) {       /* the map name now in the st
 }
 /* 2026-11-30 (campaigns): the next scene loads <map> instead of what the stage record holds (written now and again at the
  * new scene's first Env load, as for a jump). games/splat2/campaign.c uses it when the campaign kettle is entered. */
+static void stage_record_put(const char *name) {      /* only the name: the hub reads it to find the kettle to come out of */
+    uint64_t gp = *(uint64_t *)(uintptr_t)(0x7102cfc000ull + 3976), rec = gp ? *(uint64_t *)(uintptr_t)gp : 0;
+    if (!rec || *(uint32_t *)(uintptr_t)(rec + 0x58) != 0x100 || *(uint64_t *)(uintptr_t)(rec + 0x50) != rec + 0x5c) return;
+    snprintf((char *)(uintptr_t)(rec + 0x5c), 0x100, "%s", name);
+    printf("scene_jump: stage record name -> %s (back to the campaign kettle)\n", name); fflush(stdout);
+}
+const char *splat2_campaign_return(const char *stage, const char *to_scene);      /* campaign.c */
 void splat2_stage_redirect(const char *map) {
     snprintf(g_map, sizeof g_map, "%s", map);
     stage_record_set("redirect"); g_rec_pending = 1;
@@ -117,8 +124,12 @@ static void reserve_probe(Ctx *c, uint64_t target) {
         if (sw && rec) { rt_log("watch", "scene change to %s, stage '%s', x2 %llx w3 %u", scene_name(id), stage_record_name(), (unsigned long long)c->x[2], (unsigned)c->x[3]);
                          rt_watch_arm(rec + 0x40, 0x30, 64); }
     }
-    {   const char *to = splat2_campaign_kettle(stage_record_name());      /* the campaign kettle was entered */
-        if (to) splat2_stage_redirect(to); }
+    {   /* leaving a level the campaign kettle started: the hub places the player at the kettle whose destination is the
+         * stage record's name (the level just left), so the kettle's own name goes back in first (user test 2026-11-30:
+         * without it the player came out of Mission 1's kettle) */
+        const char *back = splat2_campaign_return(stage_record_name(), scene_name(id));
+        if (back) stage_record_put(back);
+    }
     { void hid_input_mark(const char *); hid_input_mark(scene_name(id)); }      /* input recording/replay: a new segment */
     {   /* E033 (SPLAT_AREALOG=1, Play.bat -Trace): the scene's argument and the area record that names the entry camera:
          * area = [[0x7102cfd000+2320]+920]+1192 (read by 0x7100a064ac); a write watch on it (logs: watch lines) */
