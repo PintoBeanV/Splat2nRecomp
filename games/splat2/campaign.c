@@ -46,7 +46,6 @@ const char *splat2_campaign_return(const char *stage, const char *to_scene) {
  * SPLAT_CARDLOG=1: what was found (hex dump). SPLAT_CARD_OFF=1: leave the card alone. */
 #include <windows.h>
 #include "hostrt.h"
-void os_heap_range(uint64_t *base, uint64_t *size);      /* hle_os.c */
 
 #define LOOKUP_PROBE_LR 0x710007e498ull
 #define CARD_UPDATE_LR  0x7101349108ull
@@ -75,8 +74,11 @@ static int name_at(uint64_t q, const char *nm) {      /* nm then zeros to 24 byt
     for (size_t k = l + 1; k < 24; k++) if (((const uint8_t *)(uintptr_t)q)[k]) return 0;
     return 1;
 }
-static void find_panes(void) {
-    uint64_t base, size; os_heap_range(&base, &size);
+/* search only near the card: its layout's panes follow the card object (seen +0x5578 .. +0x25000); a whole-heap search
+ * took ~2 s and froze the game at every hub load (user report 2026-11-30) */
+#define CARD_WINDOW 0x60000
+static void find_panes(uint64_t card) {
+    uint64_t base = card, size = CARD_WINDOW;
     ULONGLONG t0 = GetTickCount64(); int n = 0;
     uint64_t first8[NPN];
     for (int k = 0; k < NPN; k++) { char b[8] = {0}; memcpy(b, PANE_NAMES[k], 8); memcpy(&first8[k], b, 8); }
@@ -156,13 +158,13 @@ static void lookup_probe(Ctx *c, uint64_t target) {
         int ours = s && !_stricmp((const char *)(uintptr_t)s, KETTLE_MAP);
         if (g_cardlog) { printf("campaign: card %llx filled with %s\n", (unsigned long long)card, s ? (const char *)(uintptr_t)s : "?"); fflush(stdout); }
         if (ours) {
-            if (g_npane < 0) find_panes();
+            find_panes(card);
             g_card = card; g_ours_hidden = 0; pick_group(card);
         } else if (card == g_card && g_group_lo) { ours_show(1); g_card = 0; g_group_lo = 0; }   /* our card now shows another kettle */
     }
     if (g_group_lo) {                                                  /* keep ours hidden (animations may set them again) */
         ours_show(0);
-        if (!g_group_lo && g_card) { find_panes(); pick_group(g_card); g_ours_hidden = 0; ours_show(0); }
+        if (!g_group_lo && g_card) { find_panes(g_card); pick_group(g_card); g_ours_hidden = 0; ours_show(0); }
     }
 }
 void splat2_campaign_init(void) {
