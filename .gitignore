@@ -49,3 +49,6 @@ passlog_*.bmp
 
 # Input recordings for replay perf runs (tools/36): personal play data, kept local
 recordings/
+
+# Mod folders (may hold files made from game data)
+mods/

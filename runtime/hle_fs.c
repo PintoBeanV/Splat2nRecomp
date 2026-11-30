@@ -9,6 +9,7 @@
 #include <string.h>
 #include <windows.h>
 #include "hostrt.h"
+#include "mods.h"
 
 #define A0 (c->x[0])
 #define A1 (c->x[1])
@@ -20,7 +21,7 @@
 #define R_EXISTS    0x402
 #define R_FAIL      0x7d402
 
-typedef struct { char name[32]; char root[MAX_PATH]; int writable; } Mount;
+typedef struct { char name[32]; char root[MAX_PATH]; int writable; char ovl[16]; } Mount;   /* ovl: mods/<mod>/<ovl>/ subfolder (F1) */
 static Mount g_mounts[16];
 static SRWLOCK g_lock = SRWLOCK_INIT;
 
@@ -31,7 +32,7 @@ typedef struct { int used, n, pos; struct { char name[0x301]; int dir; int64_t s
 #define MAX_DIRS 64
 static DirSlot g_dirs[MAX_DIRS];
 
-static void add_mount(const char *name, const char *root, int writable) {
+static void add_mount(const char *name, const char *root, int writable, const char *ovl) {
     AcquireSRWLockExclusive(&g_lock);
     int free_i = -1;
     for (int i = 0; i < 16; i++) {
@@ -42,9 +43,11 @@ static void add_mount(const char *name, const char *root, int writable) {
         snprintf(g_mounts[free_i].name, sizeof g_mounts[free_i].name, "%s", name);
         GetFullPathNameA(root, MAX_PATH, g_mounts[free_i].root, NULL);
         g_mounts[free_i].writable = writable;
+        snprintf(g_mounts[free_i].ovl, sizeof g_mounts[free_i].ovl, "%s", ovl ? ovl : "");
     }
     ReleaseSRWLockExclusive(&g_lock);
     rt_log("fs", "mount %s: -> %s%s", name, root, writable ? " (writable)" : "");
+    if (ovl) mods_log_summary();
 }
 /* guest path -> host path; 0 on success, else a Result. *writable says whether the mount allows writes */
 /* 2026-11-26: CreateDirectoryA makes one level only; with "saves" missing, "saves\splat2" was never made and every
@@ -65,13 +68,17 @@ typedef int (*FsRomHook)(const char *rest, const char *host, char *out);
 static FsRomHook g_rom_hooks[8];
 static int g_nrom_hooks;
 void fs_add_rom_hook(FsRomHook fn) { if (fn && g_nrom_hooks < 8) g_rom_hooks[g_nrom_hooks++] = fn; }
-static uint32_t host_path_(const char *p, char *out, int *writable);
-static uint32_t host_path(const char *p, char *out, int *writable) {
+/* ovl / base (optional): a read-only mount's mod subfolder ("" if none) and the path inside the mount, plus the unmodded
+ * host path (for merged folder listings) */
+typedef struct { char ovl[16]; char rest[MAX_PATH]; char base[MAX_PATH]; } PathInfo;
+static uint32_t host_path_(const char *p, char *out, int *writable, PathInfo *pi);
+static uint32_t host_path2(const char *p, char *out, int *writable, PathInfo *pi) {
     const char *q = g_path_hook ? g_path_hook(p) : NULL;
     if (q) { static int n; if (n++ < 8) rt_log("fs", "path %s -> %s (game hook)", p, q); p = q; }
-    return host_path_(p, out, writable);
+    return host_path_(p, out, writable, pi);
 }
-static uint32_t host_path_(const char *p, char *out, int *writable) {
+static uint32_t host_path(const char *p, char *out, int *writable) { return host_path2(p, out, writable, NULL); }
+static uint32_t host_path_(const char *p, char *out, int *writable, PathInfo *pi) {
     const char *colon = strchr(p, ':');
     if (!colon || colon - p >= 32) return R_NOT_FOUND;
     char name[32];
@@ -85,6 +92,10 @@ static uint32_t host_path_(const char *p, char *out, int *writable) {
             for (char *q = out; *q; q++) if (*q == '/') *q = '\\';
             size_t L = strlen(out); while (L > 3 && out[L - 1] == '\\') out[--L] = 0;
             if (writable) *writable = g_mounts[i].writable;
+            if (pi) {
+                snprintf(pi->ovl, sizeof pi->ovl, "%s", g_mounts[i].writable ? "" : g_mounts[i].ovl);
+                snprintf(pi->rest, sizeof pi->rest, "%s", rest); snprintf(pi->base, sizeof pi->base, "%s", out);
+            }
             if (!g_mounts[i].writable) {      /* SPLAT_ROM_OVERLAY=<dir>: a file there replaces the read-only one at the same path */
                 static const char *ov = (const char *)1;
                 if (ov == (const char *)1) ov = getenv("SPLAT_ROM_OVERLAY");
@@ -92,8 +103,17 @@ static uint32_t host_path_(const char *p, char *out, int *writable) {
                 if (ov && *ov && snprintf(o, sizeof o, "%s\\%s", ov, rest) < (int)sizeof o) {
                     for (char *q = o; *q; q++) if (*q == '/') *q = '\\';
                     DWORD at = GetFileAttributesA(o);
-                    if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) { rt_log("fs", "overlay: %s", o); strcpy(out, o); }
+                    if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) { rt_log("fs", "overlay: %s", o); strcpy(out, o); goto hooks; }
                 }
+                if (g_mounts[i].ovl[0]) {     /* F1 mod folders: a mod file wins; a folder only a mod has is used (game folders stay) */
+                    DWORD at = GetFileAttributesA(out);
+                    char o[MAX_PATH];
+                    if (!(at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)) && mods_resolve(g_mounts[i].ovl, rest, o, sizeof o)) {
+                        static LONG nlog; if (InterlockedIncrement(&nlog) <= 200) rt_log("fs", "mod file: %s", o);
+                        snprintf(out, MAX_PATH, "%s", o);
+                    }
+                }
+            hooks:
                 for (int k = 0; k < g_nrom_hooks; k++) {
                     char o2[MAX_PATH];
                     if (g_rom_hooks[k](rest, out, o2)) { rt_log("fs", "rom hook: %s -> %s", rest, o2); snprintf(out, MAX_PATH, "%s", o2); break; }
@@ -107,17 +127,17 @@ static uint32_t host_path_(const char *p, char *out, int *writable) {
 
 /* mounts */
 static void fs_rom_cache(Ctx *c) { wr64(A0, 0); RET(0); }                       /* QueryMountRomCacheSize(size_t *) */
-static void fs_mount_rom(Ctx *c) { add_mount((const char *)(uintptr_t)A0, g_cfg.romfs, 0); RET(0); }
+static void fs_mount_rom(Ctx *c) { add_mount((const char *)(uintptr_t)A0, g_cfg.romfs, 0, "romfs"); RET(0); }
 static void fs_aoc_cache(Ctx *c) { wr64(A0, 0); RET(0); }
 static void fs_mount_aoc(Ctx *c) {                                              /* (name, int index, cache, size) */
     if (!g_cfg.dlc_romfs) { RET(R_NOT_FOUND); return; }
-    add_mount((const char *)(uintptr_t)A0, g_cfg.dlc_romfs, 0); RET(0);
+    add_mount((const char *)(uintptr_t)A0, g_cfg.dlc_romfs, 0, "dlc_romfs"); RET(0);
 }
 static void fs_mount_save(Ctx *c) {                                             /* (name, const Uid &) */
     mkdir_all(g_cfg.save_dir);
-    add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 1); RET(0);
+    add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 1, NULL); RET(0);
 }
-static void fs_mount_save_ro(Ctx *c) { mkdir_all(g_cfg.save_dir); add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 0); RET(0); }
+static void fs_mount_save_ro(Ctx *c) { mkdir_all(g_cfg.save_dir); add_mount((const char *)(uintptr_t)A0, g_cfg.save_dir, 0, NULL); RET(0); }
 static void fs_save_exists(Ctx *c) { RET(1); }        /* (ApplicationId, const Uid &) -> bool: the save folder is created on mount */
 static void fs_unmount(Ctx *c) {
     AcquireSRWLockExclusive(&g_lock);
@@ -231,34 +251,47 @@ static void fs_mkdir(Ctx *c) {
 }
 
 /* directories: the listing is taken at open. DirectoryEntry: char name[0x301]; +0x304 s8 type; +0x308 s64 size (0x310 bytes) */
-static void fs_opendir(Ctx *c) {                                                /* (DirectoryHandle *out, path, int mode: 1 dirs, 2 files) */
-    char p[MAX_PATH], pat[MAX_PATH];
-    uint32_t r = host_path((const char *)(uintptr_t)A1, p, NULL);
-    if (r) { RET(r); return; }
-    snprintf(pat, sizeof pat, "%s\\*", p);
-    WIN32_FIND_DATAA fd;
+/* adds the entries of one host folder; dedupe: skip names already listed (merged mod listings, F1) */
+static void list_into(DirSlot *d, const char *host, int mode, int dedupe, int *cap) {
+    char pat[MAX_PATH]; WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof pat, "%s\\*", host);
     HANDLE h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) { RET(R_NOT_FOUND); return; }
-    AcquireSRWLockExclusive(&g_lock);
-    int i;
-    for (i = 1; i < MAX_DIRS && g_dirs[i].used; i++) {}
-    if (i < MAX_DIRS) g_dirs[i].used = 1;
-    ReleaseSRWLockExclusive(&g_lock);
-    if (i == MAX_DIRS) { FindClose(h); RET(R_FAIL); return; }
-    DirSlot *d = &g_dirs[i];
-    d->n = d->pos = 0; d->e = NULL;
-    int cap = 0, mode = (int)A2;
+    if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
         int dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if ((dir && !(mode & 1)) || (!dir && !(mode & 2))) continue;
-        if (d->n == cap) { cap = cap ? cap * 2 : 64; d->e = realloc(d->e, (size_t)cap * sizeof *d->e); }
+        if (dedupe) { int k; for (k = 0; k < d->n && _stricmp(d->e[k].name, fd.cFileName); k++) {} if (k < d->n) continue; }
+        if (d->n == *cap) { *cap = *cap ? *cap * 2 : 64; d->e = realloc(d->e, (size_t)*cap * sizeof *d->e); }
         snprintf(d->e[d->n].name, sizeof d->e[d->n].name, "%s", fd.cFileName);
         d->e[d->n].dir = dir;
         d->e[d->n].size = dir ? 0 : (int64_t)(((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
         d->n++;
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+}
+typedef struct { DirSlot *d; int mode, *cap; } ListCtx;
+static void list_mod_dir(const char *host, void *ctx) { ListCtx *l = (ListCtx *)ctx; list_into(l->d, host, l->mode, 1, l->cap); }
+static void fs_opendir(Ctx *c) {                                                /* (DirectoryHandle *out, path, int mode: 1 dirs, 2 files) */
+    char p[MAX_PATH]; PathInfo pi;
+    uint32_t r = host_path2((const char *)(uintptr_t)A1, p, NULL, &pi);
+    if (r) { RET(r); return; }
+    DWORD at = GetFileAttributesA(p);
+    if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) { RET(R_NOT_FOUND); return; }
+    AcquireSRWLockExclusive(&g_lock);
+    int i;
+    for (i = 1; i < MAX_DIRS && g_dirs[i].used; i++) {}
+    if (i < MAX_DIRS) g_dirs[i].used = 1;
+    ReleaseSRWLockExclusive(&g_lock);
+    if (i == MAX_DIRS) { RET(R_FAIL); return; }
+    DirSlot *d = &g_dirs[i];
+    d->n = d->pos = 0; d->e = NULL;
+    int cap = 0, mode = (int)A2;
+    if (pi.ovl[0]) {          /* the game's folder (if any) plus the same folder of every active mod, first name wins */
+        list_into(d, pi.base, mode, 0, &cap);
+        ListCtx l = {d, mode, &cap};
+        mods_each_dir(pi.ovl, pi.rest, list_mod_dir, &l);
+    } else list_into(d, p, mode, 0, &cap);
     wr64(A0, (uint64_t)i);
     RET(0);
 }

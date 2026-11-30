@@ -27,6 +27,7 @@ extern "C" {
 #include "input_map.h"
 #include "input_glyph.h"
 #include "testing.h"
+#include "mods.h"
 }
 
 /* ------------------------------------------------------------------ state shared between threads */
@@ -624,6 +625,66 @@ static void page_cheats(void) {
         ImGui::Spacing();
     }
 }
+/* Mods tab (F6, 2026-11-30): the folders in mods\ (runtime/mods.c), on/off and order. Saved to mods\mods.ini at once;
+ * the game reads files as it goes, so a change applies on the next start (button below restarts). */
+static int g_mod_sel = -1;
+static void page_mods(void) {
+    ImGui::TextColored(ACC2, "Mods replace or add game files: maps, textures, models, text, parameters. Single player, offline only.");
+    ImGui::TextDisabled("Put each mod in its own folder: mods\\<name>\\romfs\\... (same paths as the game's files). Higher in the list wins when two mods change the same file.");
+    ImGui::Text("Mods folder: %s", mods_root());
+    if (ImGui::SmallButton("Open the mods folder")) ShellExecuteA(NULL, "open", mods_root(), NULL, NULL, SW_SHOWNORMAL);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Look for new mods")) { mods_rescan(); status("Mod list read again: %d mod%s.", mods_count(), mods_count() == 1 ? "" : "s"); }
+    if (mods_pending()) {
+        ImGui::TextColored(WARN, "Changes apply after a restart.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Restart now")) testing_restart("");
+    }
+    if (g_status[0] && GetTickCount64() - g_status_at < 6000) ImGui::TextColored(ACC2, "%s", g_status);
+    ImGui::Separator();
+    int n = mods_count();
+    if (n <= 0) { ImGui::TextDisabled("No mods installed. Make a folder in the mods folder, then press \"Look for new mods\"."); return; }
+    if (ImGui::BeginTable("mods", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("On"); ImGui::TableSetupColumn("Mod", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Version"); ImGui::TableSetupColumn("Files"); ImGui::TableSetupColumn("Order");
+        ImGui::TableHeadersRow();
+        for (int i = 0; i < n; i++) {
+            const ModInfo *m = mods_get(i);
+            ImGui::PushID(i);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            bool on = m->enabled != 0;
+            if (ImGui::Checkbox("##on", &on)) { mods_set_enabled(i, on); status("%s %s (on the next start).", m->name, on ? "on" : "off"); }
+            ImGui::TableNextColumn();
+            if (ImGui::Selectable(m->name, g_mod_sel == i, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) g_mod_sel = i;
+            if (m->author[0]) { ImGui::SameLine(); ImGui::TextDisabled("by %s", m->author); }
+            if (m->added) { ImGui::SameLine(); ImGui::TextColored(WARN, "(new: next start)"); }
+            else if (m->active && !m->enabled) { ImGui::SameLine(); ImGui::TextColored(WARN, "(still on until restart)"); }
+            else if (!m->active && m->enabled) { ImGui::SameLine(); ImGui::TextColored(WARN, "(on after restart)"); }
+            if (m->hidden) { ImGui::SameLine(); ImGui::TextColored(WARN, "(%d file%s overridden)", m->hidden, m->hidden == 1 ? "" : "s"); }
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(m->version[0] ? m->version : "-");
+            ImGui::TableNextColumn(); ImGui::Text("%d", m->files);
+            ImGui::TableNextColumn();
+            ImGui::BeginDisabled(i == 0);
+            if (ImGui::ArrowButton("##up", ImGuiDir_Up)) { mods_move(i, -1); if (g_mod_sel == i) g_mod_sel--; else if (g_mod_sel == i - 1) g_mod_sel++; }
+            ImGui::EndDisabled(); ImGui::SameLine();
+            ImGui::BeginDisabled(i == n - 1);
+            if (ImGui::ArrowButton("##dn", ImGuiDir_Down)) { mods_move(i, 1); if (g_mod_sel == i) g_mod_sel++; else if (g_mod_sel == i + 1) g_mod_sel--; }
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    const ModInfo *m = mods_get(g_mod_sel);
+    if (m) {
+        ImGui::Separator();
+        ImGui::TextColored(ACC, "%s", m->name);
+        ImGui::TextDisabled("Folder: mods\\%s   Files: %d", m->folder, m->files);
+        if (m->desc[0]) ImGui::TextWrapped("%s", m->desc);
+        if (!m->files) ImGui::TextColored(WARN, "This mod has no files in romfs\\ or dlc_romfs\\, so it changes nothing.");
+        if (m->hidden) ImGui::TextColored(WARN, "%d of its files are also in %s, which is higher in the list and wins (e.g. %s).", m->hidden, m->hidden_by, m->hidden_example);
+    }
+}
 static void page_testing(void) {
     int n_main = 0, n = testing_scene_count(&n_main);
     const char *saved = testing_saved_scene();
@@ -675,6 +736,9 @@ static void draw_menu(int width, int height) {
         if (tab_env < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_env = e && !_stricmp(e, "Testing") ? 1 : 0; }
         static int tab_ch = -1;       /* SPLAT_MENU_TAB=Cheats (test aid) */
         if (tab_ch < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_ch = e && !_stricmp(e, "Cheats") ? 1 : 0; }
+        static int tab_mod = -1;      /* SPLAT_MENU_TAB=Mods (test aid) */
+        if (tab_mod < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_mod = e && !_stricmp(e, "Mods") ? 1 : 0; }
+        if (ImGui::BeginTabItem("Mods", NULL, tab_mod == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_mod = 2; page_mods(); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Cheats", NULL, tab_ch == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_ch = 2; page_cheats(); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Testing", NULL, tab_env == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_env = 2; page_testing(); ImGui::EndTabItem(); }
         ImGui::EndTabBar();
