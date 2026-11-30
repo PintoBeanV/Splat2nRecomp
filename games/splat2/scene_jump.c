@@ -47,6 +47,18 @@ static void stage_record_set(const char *when) {
     fflush(stdout);
 }
 static void env_first_probe(Ctx *c, uint64_t target);
+static const char *stage_record_name(void) {       /* the map name now in the stage record ("" if none / unexpected) */
+    uint64_t gp = *(uint64_t *)(uintptr_t)(0x7102cfc000ull + 3976), rec = gp ? *(uint64_t *)(uintptr_t)gp : 0;
+    if (!rec || *(uint32_t *)(uintptr_t)(rec + 0x58) != 0x100 || *(uint64_t *)(uintptr_t)(rec + 0x50) != rec + 0x5c) return "";
+    return (const char *)(uintptr_t)(rec + 0x5c);
+}
+/* 2026-11-30 (campaigns): the next scene loads <map> instead of what the stage record holds (written now and again at the
+ * new scene's first Env load, as for a jump). games/splat2/campaign.c uses it when the campaign kettle is entered. */
+void splat2_stage_redirect(const char *map) {
+    snprintf(g_map, sizeof g_map, "%s", map);
+    stage_record_set("redirect"); g_rec_pending = 1;
+}
+const char *splat2_campaign_kettle(const char *stage);     /* campaign.c: the map to load instead, or NULL */
 static int printable(const char *s) {
     MEMORY_BASIC_INFORMATION mi;
     if (!s || (uintptr_t)s < 0x10000 || !VirtualQuery(s, &mi, sizeof mi) || mi.State != MEM_COMMIT) return 0;
@@ -97,7 +109,9 @@ static void reserve_probe(Ctx *c, uint64_t target) {
             if (g_map[0] && !getenv("SPLAT_SCENE_NOSTAGEREC")) { stage_record_set("jump"); g_rec_pending = 1; }
         } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
     }
-    if (g_log) { printf("scene_jump: scene change to %u %s\n", id, scene_name(id)); fflush(stdout); }
+    if (g_log) { printf("scene_jump: scene change to %u %s (stage '%s')\n", id, scene_name(id), stage_record_name()); fflush(stdout); }
+    {   const char *to = splat2_campaign_kettle(stage_record_name());      /* the campaign kettle was entered */
+        if (to) splat2_stage_redirect(to); }
     { void hid_input_mark(const char *); hid_input_mark(scene_name(id)); }      /* input recording/replay: a new segment */
     {   /* E033 (SPLAT_AREALOG=1, Play.bat -Trace): the scene's argument and the area record that names the entry camera:
          * area = [[0x7102cfd000+2320]+920]+1192 (read by 0x7100a064ac); a write watch on it (logs: watch lines) */
@@ -221,7 +235,7 @@ static void envname_probe(Ctx *c, uint64_t target) {
 }
 static void env_first_probe(Ctx *c, uint64_t target) {      /* the jumped-to scene's first Env load: stage record again */
     (void)c; (void)target;
-    if (g_rec_pending && g_target >= 0) { g_rec_pending = 0; stage_record_set("scene start"); }
+    if (g_rec_pending) { g_rec_pending = 0; stage_record_set("scene start"); }
 }
 static void map_choose(const char *scene) {
     const char *e = getenv("SPLAT_SCENE_MAP");
@@ -249,7 +263,7 @@ void splat2_scene_jump_init(void) {      /* always on: the probe also learns the
     if (w) { printf("scene_jump: start scene %s\n", w); fflush(stdout); }
     if (w) map_choose(w);
     if (getenv("SPLAT_ENVLOG")) { rt_set_call_probe(0x71019eeaf0ull, envname_probe); rt_set_call_probe(0x71019ee7a4ull, envname_probe); }
-    else if (w) rt_set_call_probe(0x71019ee7a4ull, env_first_probe);
+    else rt_set_call_probe(0x71019ee7a4ull, env_first_probe);      /* jumps and campaign redirects (cheap when idle) */
     if (getenv("SPLAT_AREALOG") && atoi(getenv("SPLAT_AREALOG"))) fs_set_path_hook(map_hook);      /* E033: also arms the area watch */
     if (getenv("SPLAT_E033PROBE")) rt_set_call_probe(0x710141abb4ull, e033_probe);
 }
