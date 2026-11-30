@@ -243,7 +243,7 @@ void splat2_campaign_font(void) {
 }
 
 /* ------------------------------------------------------------------ the picker */
-static int pick_level(const Camp *c, int can_back) {
+static int pick_level(const Camp *c, const char *back_hint) {
     MenuCard cards[MAX_LVL];
     int start = 0, first_open = -1;
     card_load();
@@ -260,7 +260,22 @@ static int pick_level(const Camp *c, int can_back) {
         if (!k->locked && !done && first_open < 0) first_open = i;
     }
     if (first_open >= 0) start = first_open;      /* the next level to play */
-    return menu_pick_wait(c->name, can_back ? "Campaigns" : "Back (choose a level to go on)", cards, c->nlv, start, MENU_PICK_LEVELS);
+    return menu_pick_wait(c->name, back_hint, cards, c->nlv, start, MENU_PICK_LEVELS);
+}
+/* After a level of the campaign the kettle started (user 2026-11-30): a campaign without a hub and with several levels
+ * shows its level list again. 1 = a level was chosen (out), 0 = the player leaves the kettle, -1 = not such a campaign. */
+int splat2_campaign_next(char *out, int n) {
+    if (!g_last.map[0]) return -1;
+    scan();
+    const Camp *c = NULL;
+    for (int i = 0; i < g_nc && !c; i++) if (!_stricmp(g_c[i].mod, g_last.mod) && !_stricmp(g_c[i].id, g_last.id)) c = &g_c[i];
+    if (!c || c->hub[0] || c->nlv < 2) return -1;
+    int li = pick_level(c, "Leave the kettle");
+    if (li < 0 || li >= c->nlv) { printf("campaign: after the level: leaving the kettle\n"); fflush(stdout); return 0; }
+    snprintf(out, n, "%s", c->lv[li].map);
+    snprintf(g_last.map, sizeof g_last.map, "%s", c->lv[li].map);
+    printf("campaign: after the level: '%s' level %d (%s)\n", c->name, li + 1, out); fflush(stdout);
+    return 1;
 }
 /* 1 = a map was chosen (out). Waits for the player. */
 int splat2_campaign_choose(char *out, int n) {
@@ -289,7 +304,7 @@ int splat2_campaign_choose(char *out, int n) {
             if (ci < 0) continue;      /* the kettle cannot be left from here yet: the game is already loading a level */
         } else if (g_c[0].hub[0] || !g_c[0].nlv) { menu_popup("Campaign Kettle", "This campaign cannot be played yet (hub campaigns come later)."); return 0; }
         const Camp *c = &g_c[ci];
-        int li = pick_level(c, g_nc > 1);
+        int li = pick_level(c, g_nc > 1 ? "Campaigns" : "Back (choose a level to go on)");
         if (li == -2) continue;
         if (li < 0 || li >= c->nlv) continue;
         snprintf(out, n, "%s", c->lv[li].map);

@@ -20,6 +20,7 @@ static int readable(uint64_t a, size_t n);
 static char g_level[64];      /* the level the kettle started (empty: none) */
 
 int splat2_campaign_choose(char *out, int n);     /* campaign_list.c: waits for the player's choice */
+int splat2_campaign_next(char *out, int n);       /* campaign_list.c: the level list again after a level (hub-less) */
 void splat2_campaign_cleared(unsigned frames, unsigned pickups);      /* campaign_list.c: writes the tracker */
 unsigned char *splat2_save_live(void);
 
@@ -66,6 +67,38 @@ static void kettle_record_open(const char *why) {
     g_reset = 1;
 }
 static unsigned rec_best(const uint32_t *w) { unsigned b = 0xffffffffu; for (int i = 6; i < REC_SIZE / 4; i++) if (w[i] < b) b = w[i]; return b; }
+/* The game's clear handler f_7100ef5e90 copies the level's record (memcpy 0x3c, returns to 0x7100ef5f70), sets its
+ * state to 3 and writes it back: the probe marks that a clear happened during the level (a second signal, and the log
+ * shows when it runs). */
+#define CLEAR_HANDLER_LR 0x7100ef5f70ull
+static volatile int g_clear_seen;
+static void clear_probe(Ctx *c, uint64_t target) {
+    (void)c; (void)target;
+    if (!g_watch) return;
+    g_clear_seen = 1;
+    printf("campaign: the game's clear handler ran (level %s)\n", g_level[0] ? g_level : "?"); fflush(stdout);
+}
+/* leaving the level: the live record already says cleared (the clear handler runs in the level), so the clear counts
+ * even when the hub is skipped for the picker */
+static void clear_check_live(void) {
+    if (!g_watch || !g_reset) return;
+    const uint32_t *w = (const uint32_t *)live_records();
+    if (!w) return;
+    printf("campaign: leaving the level: kettle record state %u pickups %u time %u, clear handler %s\n", w[1], w[2], rec_best(w), g_clear_seen ? "ran" : "did not run"); fflush(stdout);
+    if (w[1] != 3 && !g_clear_seen) return;
+    if (w[1] != 3) { printf("campaign: the clear handler ran but the record is not marked yet: counted as cleared\n"); fflush(stdout); }
+    unsigned best = rec_best(w), pick = w[2];
+    g_watch = 0;
+    printf("campaign: level cleared (live record): time %u frames, pickups %u\n", best, pick); fflush(stdout);
+    splat2_campaign_cleared(best, pick);
+    kettle_record_open("after the clear");
+}
+static void start_level(const char *map) {
+    snprintf(g_level, sizeof g_level, "%s", map);
+    const unsigned char *sr = kettle_record(splat2_save_live());
+    if (sr) memcpy(g_rec0, sr, sizeof g_rec0); else memset(g_rec0, 0, sizeof g_rec0);
+    kettle_record_open("level start"); g_left_ms = 0; g_clear_seen = 0; g_watch = 1;
+}
 void splat2_campaign_saved(const unsigned char *d, size_t n) {
     if (!g_watch || n < REC_END) return;
     const uint32_t *w = (const uint32_t *)kettle_record((unsigned char *)d);
@@ -90,22 +123,29 @@ const char *splat2_campaign_kettle(const char *stage) {
     if (!stage || _stricmp(stage, KETTLE_MAP)) return NULL;
     if (g_level[0]) return g_level;      /* asked again during the same entry (first Env load, then the map loader) */
     const char *t = getenv("SPLAT_CAMPAIGN_TEST_MAP");
-    if (t && *t) snprintf(g_level, sizeof g_level, "%s", t);
+    char map[64];
+    if (t && *t) snprintf(map, sizeof map, "%s", t);
     else {
         printf("campaign: kettle entered (thread %lu): picker\n", GetCurrentThreadId()); fflush(stdout);
-        if (!splat2_campaign_choose(g_level, sizeof g_level)) snprintf(g_level, sizeof g_level, "Fld_EasyHide00_Msn");
+        if (!splat2_campaign_choose(map, sizeof map)) snprintf(map, sizeof map, "Fld_EasyHide00_Msn");
     }
-    printf("campaign: kettle entered -> %s\n", g_level); fflush(stdout);
-    {   const unsigned char *sr = kettle_record(splat2_save_live());
-        if (sr) memcpy(g_rec0, sr, sizeof g_rec0); else memset(g_rec0, 0, sizeof g_rec0); }
-    kettle_record_open("level start"); g_left_ms = 0; g_watch = 1;
+    printf("campaign: kettle entered -> %s\n", map); fflush(stdout);
+    start_level(map);
     return g_level;
 }
 
-/* at a scene change: leaving the kettle's level for the hub -> the kettle's name, so the player comes out of it */
-const char *splat2_campaign_return(const char *stage, const char *to_scene) {
+/* at a scene change: leaving the kettle's level for the hub -> the kettle's name, so the player comes out of it.
+ * A hub-less campaign with several levels shows its level list first (campaign_list.c splat2_campaign_next): a chosen
+ * level -> *to_mission = 1 (the scene becomes Mission, through the kettle again), Back -> out of the kettle. */
+const char *splat2_campaign_return(const char *stage, const char *to_scene, int *to_mission) {
+    if (to_mission) *to_mission = 0;
     if (!g_level[0] || !to_scene || !_stricmp(to_scene, "Mission")) return NULL;     /* a retry reloads the level: keep it */
     int back = stage && !_stricmp(stage, g_level) && !_stricmp(to_scene, "World");
+    clear_check_live();
+    if (back && to_mission) {
+        char next[64];
+        if (splat2_campaign_next(next, sizeof next) == 1) { start_level(next); *to_mission = 1; return KETTLE_MAP; }
+    }
     g_level[0] = 0; g_left_ms = GetTickCount64();      /* any other way out (Plaza, title) ends the entry too */
     return back ? KETTLE_MAP : NULL;
 }
@@ -263,6 +303,7 @@ static void picture_frame_probe(Ctx *c, uint64_t target) {
 void splat2_campaign_init(void) {
     { void splat2_campaign_font(void); splat2_campaign_font(); }      /* campaign_list.c: the game's font for the picker's cards */
     g_cardlog = getenv("SPLAT_CARDLOG") != NULL;
+    rt_set_call_probe(CLEAR_HANDLER_LR, clear_probe);      /* level clears (campaign trackers) */
     if (getenv("SPLAT_CARD_OFF")) return;
     rt_set_call_probe(LOOKUP_PROBE_LR, lookup_probe);
     rt_set_call_probe(PICTURE_FRAME_LR, picture_frame_probe);

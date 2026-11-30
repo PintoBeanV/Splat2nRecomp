@@ -60,7 +60,7 @@ static void stage_record_put(const char *name) {      /* only the name: the hub 
     snprintf((char *)(uintptr_t)(rec + 0x5c), 0x100, "%s", name);
     printf("scene_jump: stage record name -> %s (back to the campaign kettle)\n", name); fflush(stdout);
 }
-const char *splat2_campaign_return(const char *stage, const char *to_scene);      /* campaign.c */
+const char *splat2_campaign_return(const char *stage, const char *to_scene, int *to_mission);      /* campaign.c */
 void splat2_stage_redirect(const char *map) {
     snprintf(g_map, sizeof g_map, "%s", map);
     stage_record_set("redirect"); g_rec_pending = 1;
@@ -131,7 +131,13 @@ static void reserve_probe(Ctx *c, uint64_t target) {
     {   /* leaving a level the campaign kettle started: the hub places the player at the kettle whose destination is the
          * stage record's name (the level just left), so the kettle's own name goes back in first (user test 2026-11-30:
          * without it the player came out of Mission 1's kettle) */
-        const char *back = splat2_campaign_return(stage_record_name(), scene_name(id));
+        int to_mission = 0;
+        const char *back = splat2_campaign_return(stage_record_name(), scene_name(id), &to_mission);
+        int m = to_mission ? scene_id("Mission") : -1;
+        if (m >= 0) {      /* the next campaign level (picker after a level): Mission again, through the kettle's name */
+            printf("scene_jump: %s -> Mission (next campaign level)\n", scene_name(id)); fflush(stdout);
+            c->x[21] = (uint32_t)m; id = (uint32_t)m; g_in_mission = 1;
+        }
         if (back) stage_record_put(back);
     }
     { void hid_input_mark(const char *); hid_input_mark(scene_name(id)); }      /* input recording/replay: a new segment */
