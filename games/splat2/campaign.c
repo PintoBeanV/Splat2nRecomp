@@ -57,8 +57,10 @@ static void leave_diag(Ctx *c, uint64_t target) {
     printf("campaign: leavediag: obj %llx [+988] %d [+1260] %d [+1184] %d\n", (unsigned long long)o, f,
            *(int32_t *)(uintptr_t)(o + 1260), *(int32_t *)(uintptr_t)(o + 1184)); fflush(stdout);
 }
+static void show_level(void), show_end(void);      /* E044, below */
 static void start_level(const char *map) {
     snprintf(g_level, sizeof g_level, "%s", map);
+    show_level();
     g_frames = 0; g_cleared = 0; g_after = 0; g_watch = 1;
 }
 void splat2_campaign_saved(const unsigned char *d, size_t n) { (void)d; (void)n; }      /* save_snap.c hook: unused now */
@@ -70,6 +72,7 @@ const char *splat2_campaign_kettle(const char *stage) {
     char map[64];
     if (t && *t) snprintf(map, sizeof map, "%s", t);
     else {
+        { void splat2_campaign_name_scan(void); splat2_campaign_name_scan(); }      /* E044 */
         printf("campaign: kettle entered (thread %lu): picker\n", GetCurrentThreadId()); fflush(stdout);
         if (!splat2_campaign_choose(map, sizeof map)) snprintf(map, sizeof map, "Fld_EasyHide00_Msn");
     }
@@ -91,6 +94,7 @@ const char *splat2_campaign_return(const char *stage, const char *to_scene) {
     int back = stage && !_stricmp(stage, g_level) && !_stricmp(to_scene, "World");
     if (g_watch) { printf("campaign: left %s without a clear\n", g_level); fflush(stdout); }
     g_level[0] = 0; g_watch = 0;      /* any other way out (Plaza, title) ends the entry too */
+    show_end();
     g_after = back && g_cleared && splat2_campaign_has_list();
     if (g_after) { printf("campaign: cleared: the level list opens at the hub's first frame\n"); fflush(stdout); }
     return back ? KETTLE_MAP : NULL;
@@ -125,6 +129,9 @@ void splat2_campaign_frame(Ctx *c) {
  * SPLAT_CARDLOG=1: what was found (hex dump). SPLAT_CARD_OFF=1: leave the card alone. */
 
 #define LOOKUP_PROBE_LR 0x710007e498ull
+static int g_show_on;                                   /* E044 (below): a campaign level's card data is in use */
+static uint64_t g_fake_name[3];                         /* E044: a string object (vtable, char*) naming the kettle's map */
+static int is_display_lookup(uint64_t lr);
 #define CARD_UPDATE_LR  0x7101349108ull
 #define CARD_FILL_LR    0x7101347938ull
 #define MAX_PANES 96
@@ -226,8 +233,20 @@ static void ours_show(int show) {
     g_ours_hidden = !show;
 }
 static void lookup_probe(Ctx *c, uint64_t target) {
-    (void)target;
     uint64_t lr = *(const uint64_t *)(uintptr_t)(c->x[31] + 0x178);
+    (void)target;
+    if (g_show_on && is_display_lookup(lr) && c->x[24]) {      /* E044: this lookup gets the kettle's entry (x24 is callee-saved) */
+        static char kn[64];      /* writable: a buffer string's c_str() writes its terminator */
+        snprintf(kn, sizeof kn, "%s", KETTLE_MAP);
+        memcpy(g_fake_name, (const void *)(uintptr_t)c->x[24], sizeof g_fake_name);      /* vtable, char*, buffer size */
+        g_fake_name[1] = (uint64_t)(uintptr_t)kn;
+        if ((uint32_t)g_fake_name[2]) g_fake_name[2] = (g_fake_name[2] & ~0xffffffffull) | (uint32_t)sizeof kn;
+        c->x[24] = c->x[0] = (uint64_t)(uintptr_t)g_fake_name;
+        static int once; if (!once++) { printf("campaign: level card lookups use the kettle's entry\n"); fflush(stdout); }
+    }
+    {   static int ml = -1; if (ml < 0) ml = getenv("SPLAT_MAPINFOLOG") != NULL;      /* research: every MapInfo lookup */
+        if (ml) { uint64_t ss = c->x[24], s = ss ? *(const uint64_t *)(uintptr_t)(ss + 8) : 0; char bt[300]; rt_guest_backtrace(bt, sizeof bt);
+                  printf("campaign: mapinfo lookup '%s' LR %llx, %s\n", s ? (const char *)(uintptr_t)s : "?", (unsigned long long)lr, bt); fflush(stdout); } }
     if (lr != CARD_FILL_LR && lr != CARD_UPDATE_LR) return;           /* every other MapInfo lookup: nothing to do */
     if (lr == CARD_FILL_LR) {                                          /* a card is being filled: x19 of the caller = the card */
         uint64_t ss = c->x[24], s = ss ? *(const uint64_t *)(uintptr_t)(ss + 8) : 0;
@@ -264,9 +283,109 @@ static void picture_frame_probe(Ctx *c, uint64_t target) {
     *(uint32_t *)(uintptr_t)(g_card + 1152) = 1; *(uint32_t *)(uintptr_t)(g_card + 1488) = 1;
     if (g_cardlog) { printf("campaign: our card %llx: picture frame 32, shown in colour\n", (unsigned long long)g_card); fflush(stdout); }
 }
+/* ---------------------------------------------------------------- E044: the level's own card in the level (2026-11-30)
+ * The in-level card (its fill f_71012ab7xx, lookups returning to 0x71012a9d88 / 0x71012aa240 / 0x71012ab84c) and the
+ * result screen (f_71012a77d4, lookup returning to 0x71012a781c) look the stage record's map up in MapInfo; a campaign
+ * map has no entry, so both kept their layout defaults ("Stage Name", number 1). For those lookups only, the name the
+ * lookup reads (SafeString c_str(), the indirect call at 0x710007e498) becomes the kettle's map, whose entry exists;
+ * then what it would show is replaced by the campaign level's own (campaign_list.c splat2_campaign_level_info):
+ *   number : f_7100426f84 (badge digits) reads it from [x3+8]; probe at its first indirect call (LR 0x7100426fcc,
+ *            x20 = x3), only when called for the in-level card (0x71012ab8e4) or the result screen (0x71012a7da0);
+ *   colour : the in-level card sets the area frame with f_7101998058 (tail call to the frame setter) at LR 0x71012ab900;
+ *            the result screen keeps stage / area at obj+1272 / +1276 (set before its indirect call at 0x71012a78b4);
+ *   picture: frame calls at LR 0x71012ab91c (card) and 0x71012a7dcc (result): picture-1, or 32 (the kettle's) if none;
+ *   name   : the kettle's MissionName message ("Campaign Kettle" + tools/40's 80 spare UTF-16 zeros) is found in memory
+ *            and holds the level's name while the level runs (put back when it ends). */
+#define LOOKUP_CSTR_LR   0x710007e498ull
+#define NUMBER_PROBE_LR  0x7100426fccull
+#define CARD_NUMBER_RET  0x71012ab8e4ull
+#define RESULT_NUMBER_RET 0x71012a7da0ull
+#define CARD_AREA_LR     0x71012ab900ull
+#define CARD_PIC_LR      0x71012ab91cull
+#define RESULT_PIC_LR    0x71012a7dccull
+#define RESULT_SET_LR    0x71012a78b4ull
+#define NAME_ROOM        80
+static int g_show_num, g_show_area, g_show_pic;
+static char g_show_name[96];
+static uint64_t g_msg_at[4]; static int g_nmsg = -1;
+static int is_display_lookup(uint64_t lr) { return lr == 0x71012a9d88ull || lr == 0x71012aa240ull || lr == 0x71012ab84cull || lr == 0x71012a781cull; }
+static void msg_find(void) {         /* the kettle's name message in the loaded MissionName.msbt */
+    static const char nm[] = "Campaign Kettle";
+    uint16_t pat[sizeof nm + 8]; size_t L = strlen(nm);
+    for (size_t i = 0; i < L; i++) pat[i] = (uint16_t)nm[i];
+    for (size_t i = L; i < L + 9; i++) pat[i] = 0;
+    void os_heap_range(uint64_t *base, uint64_t *size);
+    uint64_t base, size; os_heap_range(&base, &size);
+    ULONGLONG t0 = GetTickCount64(); g_nmsg = 0;
+    for (uint64_t p = base; p < base + size && g_nmsg < 4; ) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void *)(uintptr_t)p, &mi, sizeof mi)) break;
+        uint64_t end = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize; if (end > base + size) end = base + size;
+        if (mi.State == MEM_COMMIT && (mi.Protect & PAGE_READWRITE) && !(mi.Protect & PAGE_GUARD))
+            for (uint64_t q = (p + 1) & ~1ull; q + (L + NAME_ROOM) * 2 <= end && g_nmsg < 4; q += 2)
+                if (*(const uint16_t *)(uintptr_t)q == 'C' && !memcmp((const void *)(uintptr_t)q, pat, sizeof pat)) g_msg_at[g_nmsg++] = q;
+        p = end;
+    }
+    printf("campaign: kettle name message: %d found in %llu ms\n", g_nmsg, (unsigned long long)(GetTickCount64() - t0)); fflush(stdout);
+}
+static HANDLE g_scan;
+static DWORD WINAPI scan_thread(LPVOID p) { (void)p; msg_find(); return 0; }
+void splat2_campaign_name_scan(void) {      /* at the kettle entry: the scan (a few s) runs while the picker is open */
+    if (g_nmsg < 0 && !g_scan) g_scan = CreateThread(NULL, 0, scan_thread, NULL, 0, NULL);
+}
+static void msg_write(const char *utf8) {      /* NAME_ROOM + the kettle name's own length, zero-filled */
+    if (g_scan) { WaitForSingleObject(g_scan, INFINITE); CloseHandle(g_scan); g_scan = NULL; }
+    if (g_nmsg < 0) msg_find();
+    wchar_t w[NAME_ROOM + 16]; int cap = NAME_ROOM + 15;
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, cap); if (n <= 0) { w[0] = 0; n = 1; }
+    w[cap - 1] = 0;
+    for (int i = 0; i < g_nmsg; i++) {
+        uint16_t *d = (uint16_t *)(uintptr_t)g_msg_at[i];
+        memset(d, 0, (size_t)cap * 2);
+        for (int k = 0; k < cap && w[k]; k++) d[k] = (uint16_t)w[k];
+    }
+}
+static void show_level(void) {      /* start_level: what the level's card shows */
+    int splat2_campaign_level_info(int *number, int *area, int *picture, char *name, int n);
+    g_show_on = splat2_campaign_level_info(&g_show_num, &g_show_area, &g_show_pic, g_show_name, sizeof g_show_name);
+    if (!g_show_on) return;
+    if (g_show_area < 1 || g_show_area > 5) g_show_area = 1;
+    msg_write(g_show_name);
+    printf("campaign: level card: %d '%s', colour %d, picture %d\n", g_show_num, g_show_name, g_show_area, g_show_pic); fflush(stdout);
+}
+static void show_end(void) { if (g_show_on) { g_show_on = 0; msg_write("Campaign Kettle"); } }
+static float show_pic_frame(void) { return g_show_pic > 0 ? (float)(g_show_pic - 1) : 32.0f; }
+static void number_probe(Ctx *c, uint64_t target) {
+    (void)target;
+    if (!g_show_on) return;
+    if (!rt_guest_called_from(CARD_NUMBER_RET, 4) && !rt_guest_called_from(RESULT_NUMBER_RET, 4)) return;
+    *(uint32_t *)(uintptr_t)(c->x[20] + 8) = (uint32_t)g_show_num;
+}
+static void frame_probe(Ctx *c, uint64_t target) {      /* f_7101998058's tail call to the frame setter */
+    if (!g_show_on || target != 0x71019aef48ull) return;
+    uint64_t lr = c->x[30];
+    float f = lr == CARD_AREA_LR ? (float)(g_show_area - 1) : show_pic_frame();
+    vzero(&c->v[0]); c->v[0].f[0] = f;
+    static int once; if (!once++) { printf("campaign: level card frames set (LR %llx)\n", (unsigned long long)lr); fflush(stdout); }
+}
+static void result_probe(Ctx *c, uint64_t target) {
+    (void)target;
+    if (!g_show_on) return;
+    *(uint32_t *)(uintptr_t)(c->x[19] + 1272) = (uint32_t)g_show_num;
+    *(uint32_t *)(uintptr_t)(c->x[19] + 1276) = (uint32_t)g_show_area;
+}
+static void display_init(void) {
+    rt_set_call_probe(NUMBER_PROBE_LR, number_probe);
+    rt_set_call_probe(CARD_AREA_LR, frame_probe);
+    rt_set_call_probe(CARD_PIC_LR, frame_probe);
+    rt_set_call_probe(RESULT_PIC_LR, frame_probe);
+    rt_set_call_probe(RESULT_SET_LR, result_probe);
+}
+
 void splat2_campaign_init(void) {
     { void splat2_campaign_font(void); splat2_campaign_font(); }      /* campaign_list.c: the game's font for the picker's cards */
     g_cardlog = getenv("SPLAT_CARDLOG") != NULL;
+    display_init();      /* E044 */
     rt_set_call_probe(GOAL_STATE_LR, getenv("SPLAT_CLEARDIAG") ? leave_diag : goal_probe);      /* level clears (campaign trackers) */
     if (getenv("SPLAT_CARD_OFF")) return;
     rt_set_call_probe(LOOKUP_PROBE_LR, lookup_probe);

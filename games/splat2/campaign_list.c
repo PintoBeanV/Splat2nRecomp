@@ -271,6 +271,23 @@ static const Camp *last_camp(void) {
     return NULL;
 }
 int splat2_campaign_has_list(void) { const Camp *c = last_camp(); return c && !c->hub[0] && c->nlv >= 2; }
+/* E044: what the level's in-game card and result screen show, as on its picker card: number (1-based in the campaign),
+ * area colour 1-5, picture 1-33 (0 = none) and name. 0 = no campaign level running. */
+int splat2_campaign_level_info(int *number, int *area, int *picture, char *name, int n) {
+    const Camp *c = last_camp();
+    if (!c) return 0;
+    for (int li = 0; li < c->nlv; li++) {
+        const Lvl *lv = &c->lv[li];
+        if (_stricmp(lv->map, g_last.map)) continue;
+        const char *gt = NULL; int st = game_stage(lv->map, &gt);
+        *number = li + 1;
+        *area = lv->area ? lv->area : st ? stage_area(st) : 1;
+        *picture = lv->picture ? lv->picture : st;
+        snprintf(name, n, "%s", lv->name[0] ? lv->name : gt && *gt ? gt : lv->map);
+        return 1;
+    }
+    return 0;
+}
 int splat2_campaign_next(char *out, int n) {
     const Camp *c = last_camp();
     if (!c || c->hub[0] || c->nlv < 2) return -1;

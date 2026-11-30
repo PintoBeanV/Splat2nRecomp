@@ -228,9 +228,9 @@ static int readable(uint64_t a) {
            !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && a + 8 <= (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize;
 }
 /* Diagnostic: rt_set_call_probe(lr, fn): fn(c, target) runs before every indirect call whose return address is lr
- * (up to 8 probes; one compare per indirect call when none is set) */
-static uint64_t g_cp_lr[8]; static void (*g_cp_fn[8])(Ctx *, uint64_t); static int g_cp_n;
-void rt_set_call_probe(uint64_t lr, void (*fn)(Ctx *, uint64_t)) { if (g_cp_n < 8) { g_cp_lr[g_cp_n] = lr; g_cp_fn[g_cp_n++] = fn; } }
+ * (up to 32 probes; one compare per indirect call when none is set) */
+static uint64_t g_cp_lr[32]; static void (*g_cp_fn[32])(Ctx *, uint64_t); static int g_cp_n;
+void rt_set_call_probe(uint64_t lr, void (*fn)(Ctx *, uint64_t)) { if (g_cp_n < 32) { g_cp_lr[g_cp_n] = lr; g_cp_fn[g_cp_n++] = fn; } else { printf("rt_set_call_probe: table full (32), LR %llx not probed\n", (unsigned long long)lr); fflush(stdout); } }
 void call_indirect(Ctx *c, uint64_t addr) {
     if (addr - GUEST_BASE < g_main.image_size) {
         void (*fn)(Ctx *) = lookup_guest(addr);
