@@ -162,6 +162,7 @@ enum { ST_N = 12 };
 struct Slot {
     char name[48] = "", title[64] = "", when[64] = "";
     bool has_save = false, is_new = false;
+    bool canyon = false;                               // the campaign kettle's record exists (made when Octo Canyon loads with the kettle mod)
     FILETIME mtime = {0, 0};
     char stat[ST_N][24] = {};                          // see STAT_KEY ("" = unknown)
     int splash = 0; Col ink = {1, 1, 1}; float tilt = 0;
@@ -205,6 +206,7 @@ void read_progress(Slot &s) {
     if (n != sizeof d) return;
     auto u32 = [&](size_t o) { int v; memcpy(&v, d + o, 4); return v; };
     int zap = 0, scr = 0, sar = 0;
+    for (int r = 0; r < 128; r++) if (u32(0x3ad48 + (size_t)r * 0x3c) == 28) s.canyon = true;      // campaign kettle (stage 28)
     for (int r = 0; r < 40; r++) {
         size_t o = 0x3ad48 + (size_t)r * 0x3c;
         if (u32(o) < 1 || u32(o) > 40) continue;
@@ -585,6 +587,8 @@ void activate() {
 void kettle_start() {                                    // debug: an existing save, straight into the campaign kettle
     if (S.chosen_at >= 0 || S.naming) return;
     if (g_slot[S.sel].is_new) { say("Kettle start: pick an existing save"); return; }
+    // E046 (user 2026-11-30): a save that never reached Octo Canyon has no campaign kettle there to come back out of
+    if (!g_slot[S.sel].canyon) { say("Kettle start: enter Octo Canyon with this save once first"); return; }
     S.kettle = 1; activate();
 }
 void back() {

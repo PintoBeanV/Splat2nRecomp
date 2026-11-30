@@ -93,6 +93,33 @@ const char *splat2_scene_current(unsigned *ms_in) { if (ms_in) *ms_in = g_scene_
 void splat2_campaign_frame(Ctx *c);      /* campaign.c: the picker after a level */
 static void frame_hook(Ctx *c) {
     splat2_campaign_frame(c);
+    {   /* test aid SPLAT_MISSION_PRESS=<sec>:<bit>,<sec>:<bit>,...: in each Mission, press button <bit> (A 0, B 1, + 10,
+         * Up 13, Down 15, ...) for a quarter second that many seconds after the scene change (e.g. quit from the pause menu) */
+        static int n = -1; static float at[16]; static int bit[16];
+        if (n < 0) { n = 0; const char *e = getenv("SPLAT_MISSION_PRESS");
+            while (e && *e && n < 16) { float t; int b; if (sscanf(e, "%f:%d", &t, &b) != 2) break; at[n] = t; bit[n++] = b; e = strchr(e, ','); if (e) e++; } }
+        if (n > 0) {
+            void hid_force_pad(int on, int lx, int ly, uint64_t buttons);
+            uint64_t btn = 0; float s = (float)(GetTickCount64() - g_scene_ms) / 1000.0f;
+            if (g_scene_now >= 0 && !_stricmp(g_names[g_scene_now], "Mission"))
+                for (int i = 0; i < n; i++) if (s >= at[i] && s < at[i] + 0.25f) btn |= 1ull << bit[i];
+            hid_force_pad(btn != 0, 0, 0, btn);
+        }
+    }
+    {   /* test aid SPLAT_AUTOWALK=<seconds>: in a Mission, that long after the scene change, walk forward firing and jumping
+         * (tools/43's quick-clear levels: the goal is straight ahead of the spawn, so a boot run clears the level) */
+        static int secs = -2; static int on;
+        if (secs == -2) { const char *e = getenv("SPLAT_AUTOWALK"); secs = e && *e ? atoi(e) : -1; }
+        if (secs >= 0) {
+            void hid_force_pad(int on, int lx, int ly, uint64_t buttons);
+            static unsigned fr;
+            int want = g_scene_now >= 0 && !_stricmp(g_names[g_scene_now], "Mission") && GetTickCount64() - g_scene_ms > (ULONGLONG)secs * 1000;
+            if (want != on) { on = want; printf("scene_jump: autowalk %s\n", on ? "on" : "off"); fflush(stdout); }
+            fr++;
+            /* walk forward firing (ZR, bit 9: the goal must be inked open) and jumping (B, bit 1) every half second */
+            hid_force_pad(on, 0, 32767, on ? (1ull << 9) | ((fr % 30) < 8 ? 2ull : 0) : 0);
+        }
+    }
     {   /* test aid SPLAT_SCENE_REQUEST_TEST=<seconds>:<scene>[:<map>]: once, that long into the first other scene */
         static int done; static char sc[32], mp[64]; static int secs = -1;
         if (secs == -1) { const char *e = getenv("SPLAT_SCENE_REQUEST_TEST"); secs = -2;
@@ -179,6 +206,7 @@ static void reserve_probe(Ctx *c, uint64_t target) {
         if (_stricmp(scene_name(id), "Boot")) first = 0;
     }
     g_mgr = c->x[19]; g_res_arg = c->x[22]; g_res_flag = (uint32_t)c->x[20];      /* for splat2_scene_request */
+    if (g_log) { char bt[600]; rt_guest_backtrace(bt, sizeof bt); printf("scene_jump: reserve args: arg %llx flag %u, LR %llx, %s\n", (unsigned long long)g_res_arg, g_res_flag, (unsigned long long)c->x[30], bt); fflush(stdout); }
     g_scene_now = (int)id; g_scene_ms = GetTickCount64();
     if (g_log) { printf("scene_jump: scene change to %u %s (stage '%s')\n", id, scene_name(id), stage_record_name()); fflush(stdout); }
     {   /* SPLAT_STAGEREC_WATCH=1 (tools/20 -KettleLog): who writes the stage record during each scene change (watch.log),
@@ -243,6 +271,8 @@ static void arealog_try(void) {       /* arm the write watch on the area record 
 static const char *map_hook(const char *p) {
     static __declspec(thread) char out[300];
     arealog_try();
+    { static int fl = -1; if (fl < 0) fl = getenv("SPLAT_FSLOG") != NULL;      /* research: every file the game opens, with the scene */
+      if (fl) { printf("fslog: %s %u ms: %s\n", g_scene_now >= 0 ? g_names[g_scene_now] : "-", (unsigned)(GetTickCount64() - g_scene_ms), p); fflush(stdout); } }
     if (strstr(p, "(null)")) { Ctx *cx = current_ctx(); uint64_t fp = cx ? cx->x[29] : 0;
         for (int k = 0; k < 16 && fp; k++) {      /* E033: the frame of 0x710141ab50 (returns to 0x7100034f08): its locals */
             if (*(uint64_t *)(uintptr_t)(fp + 8) == 0x7100034f08ull) {

@@ -977,9 +977,12 @@ static void draw_pick(int width, int height) {
     int result = -1;
     if ((press & (1ull << NB_A)) && n > 0 && !g_pk_cards[g_pk_sel].locked) result = g_pk_sel;
     if ((press & (1ull << NB_B)) || InterlockedExchange(&g_pk_esc, 0)) result = -2;
-    {   /* SPLAT_PICK_AUTO=<card> (tests): that card is chosen by itself after 120 drawn frames */
+    {   /* SPLAT_PICK_AUTO=<card>[,<card>...] (tests): that card is chosen by itself after 120 drawn frames; with a list,
+         * one entry per chooser opened (the last one repeats); -1 = Back */
         const char *e = getenv("SPLAT_PICK_AUTO");
-        if (e && e[0] && g_pk_frames == 120) { int k = atoi(e); if (k >= 0 && k < n && !g_pk_cards[k].locked) result = k; } }
+        if (e && e[0] && g_pk_frames == 120) {
+            for (int i = 1; i < g_pk_opens && strchr(e, ','); i++) e = strchr(e, ',') + 1;
+            int k = atoi(e); if (k == -1) result = -2; else if (k >= 0 && k < n && !g_pk_cards[k].locked) result = k; } }
 
     ImGuiIO &io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);

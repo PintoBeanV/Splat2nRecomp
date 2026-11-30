@@ -37,6 +37,9 @@ void hid_set_button_hook(uint64_t (*fn)(void)) { g_hid_button_hook = fn; }
  * thread, with its Ctx, before the pad is filled. The hook may call guest code (call_guest) if it puts the registers back. */
 static void (*g_hid_frame_hook)(Ctx *c);
 void hid_set_frame_hook(void (*fn)(Ctx *c)) { g_hid_frame_hook = fn; }
+/* test aid for a game module: hold player 1's left stick at (lx, ly) and press `buttons` over the live input (on = 0: release) */
+static volatile int g_force_stick, g_force_lx, g_force_ly; static volatile uint64_t g_force_btn;
+void hid_force_pad(int on, int lx, int ly, uint64_t buttons) { g_force_lx = lx; g_force_ly = ly; g_force_btn = buttons; g_force_stick = on; }
 /* ---------------------------------------------------------------- input recording / replay (2026-11-28)
  * For repeatable playtests (frame-rate runs over a real route): SPLAT_INPUT_RECORD=<file> writes what player 1 does,
  * SPLAT_INPUT_REPLAY=<file> plays it back instead of the live input.
@@ -174,7 +177,8 @@ static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, in
             }
             { static uint64_t hb; if (i == 0) hb = g_hid_button_hook ? g_hid_button_hook() : 0; btn |= hb; }
             {   static uint64_t rb; static int32_t rs[4];      /* input recording / replay: once per read (i == 0), all history entries alike */
-                if (i == 0) { rb = btn; for (int k = 0; k < 4; k++) rs[k] = g_stick[k]; rec_frame(&rb, rs); }
+                if (i == 0) { rb = btn; for (int k = 0; k < 4; k++) rs[k] = g_stick[k]; rec_frame(&rb, rs);
+                              if (g_force_stick) { rs[0] = g_force_lx; rs[1] = g_force_ly; rb |= g_force_btn; } }
                 btn = rb;
                 wr64(p + 8, btn);
                 for (int k = 0; k < 4; k++) wr32(p + 0x10 + 4 * k, (uint32_t)rs[k]);
