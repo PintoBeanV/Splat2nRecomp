@@ -5,31 +5,37 @@
  * copied in while the new scene is built. scene_jump.c asks splat2_campaign_kettle() at the new scene's first Env load
  * and at the map loader's name read, and splat2_campaign_return() at each scene change (the hub puts the player at the
  * kettle whose destination equals the level just left).
- * STEP 1 (now): proof of the hand-over: loads SPLAT_CAMPAIGN_TEST_MAP (default Mission 1, Fld_EasyHide00_Msn).
- * NEXT: open the campaign / level picker here and load the chosen campaign's hub or level. */
+ * STEP 2 (2026-11-30): the kettle opens the campaign / level picker (campaign_list.c) and loads the chosen level.
+ * SPLAT_CAMPAIGN_TEST_MAP=<map> skips the picker (tests). With no campaign installed: Mission 1 and a message. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
 
 #define KETTLE_MAP "Fld_CampaignKettle_Msn"     /* tools/40 MARK (game naming, so its card title is found) */
 
 static char g_level[64];      /* the level the kettle started (empty: none) */
 
+int splat2_campaign_choose(char *out, int n);     /* campaign_list.c: waits for the player's choice */
 const char *splat2_campaign_kettle(const char *stage) {
     if (!stage || _stricmp(stage, KETTLE_MAP)) return NULL;
+    if (g_level[0]) return g_level;      /* asked again during the same entry (first Env load, then the map loader) */
     const char *t = getenv("SPLAT_CAMPAIGN_TEST_MAP");
-    const char *to = t && *t ? t : "Fld_EasyHide00_Msn";
-    snprintf(g_level, sizeof g_level, "%s", to);
-    printf("campaign: kettle entered -> %s (step 1 test)\n", to); fflush(stdout);
-    return to;
+    if (t && *t) snprintf(g_level, sizeof g_level, "%s", t);
+    else {
+        printf("campaign: kettle entered (thread %lu): picker\n", GetCurrentThreadId()); fflush(stdout);
+        if (!splat2_campaign_choose(g_level, sizeof g_level)) snprintf(g_level, sizeof g_level, "Fld_EasyHide00_Msn");
+    }
+    printf("campaign: kettle entered -> %s\n", g_level); fflush(stdout);
+    return g_level;
 }
 
 /* at a scene change: leaving the kettle's level for the hub -> the kettle's name, so the player comes out of it */
 const char *splat2_campaign_return(const char *stage, const char *to_scene) {
-    if (!g_level[0] || !stage || _stricmp(stage, g_level)) return NULL;
-    if (!to_scene || _stricmp(to_scene, "World")) return NULL;     /* a retry reloads the level: keep it */
-    g_level[0] = 0;
-    return KETTLE_MAP;
+    if (!g_level[0] || !to_scene || !_stricmp(to_scene, "Mission")) return NULL;     /* a retry reloads the level: keep it */
+    int back = stage && !_stricmp(stage, g_level) && !_stricmp(to_scene, "World");
+    g_level[0] = 0;      /* any other way out (Plaza, title) ends the entry too */
+    return back ? KETTLE_MAP : NULL;
 }
 
 /* ---------------------------------------------------------------- the kettle's card (2026-11-30)

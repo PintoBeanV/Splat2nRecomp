@@ -4545,6 +4545,8 @@ int osk_active(void); int osk_take(uint32_t *dst, LONG *seen); void osk_size(int
 static struct { VkImage img; VMem mem; VkFormat fmt; int made, w, h, cur; LONG seen; VkBuffer buf[3]; VMem bmem[3]; } g_osk;
 static PresentJob g_osk_job;                       /* the last real present: shown again under the keyboard */
 static int g_osk_job_ok;
+static volatile LONG64 g_real_present_ms;      /* menu_pick_wait: the game itself presented (GetTickCount64) */
+long long nvn_vk_last_present_ms(void) { return (long long)g_real_present_ms; }
 long long nvn_vk_presents(void) { return (long long)g_vk_frames; }
 static void vk_present2(void *arg, int progress);
 void nvn_vk_osk_redraw_job(void *arg) { (void)arg; if (V.alive && g_osk_job_ok) vk_present2(&g_osk_job, 1); }
@@ -4785,7 +4787,7 @@ static void vk_present2(void *arg, int progress) {
         if (wt > 0 && frame == wt && !progress) { printf("nvn_vk_watchdog: TEST: the render thread is held %d s at frame %lld (SSBU_VK_WD_TEST)\n", ws, (long long)frame); fflush(stdout); wt = -1; Sleep((DWORD)ws * 1000); }
     }
     if (progress) goto swap;
-    if (j != &g_osk_job) { g_osk_job = *j; g_osk_job_ok = 1; }      /* osk.c: what to show again under the keyboard */
+    if (j != &g_osk_job) { g_osk_job = *j; g_osk_job_ok = 1; InterlockedExchange64(&g_real_present_ms, (LONG64)GetTickCount64()); }      /* osk.c: what to show again under the keyboard */
     if (g_tl_t0 && g_tl_first) { LONG64 now = tk(); g_tl_sum[0] += g_tl_first - g_tl_t0; g_tl_sum[1] += g_tl_last - g_tl_t0; g_tl_sum[2] += now - g_tl_t0; g_tl_n++; g_tl_first = 0; }
     if (g_pt_on > 0 && g_in_fight) g_pt_frames++;
     if (j->win) for (int i = 0; i < j->win->count && i < 8; i++) wintex_note(j->win->tex[i]);

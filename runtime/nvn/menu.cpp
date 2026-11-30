@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include "imgui.h"
 extern "C" {
 #include "menu.h"
@@ -32,6 +33,7 @@ extern "C" {
 
 /* ------------------------------------------------------------------ state shared between threads */
 static volatile LONG g_open, g_guard, g_toggle_req;
+static volatile LONG g_pk_open;      /* card chooser showing (menu_pick_wait) */
 static int g_enabled = -1;
 extern "C" int menu_enabled(void) {
     if (g_enabled < 0) {
@@ -43,7 +45,7 @@ extern "C" int menu_enabled(void) {
     return g_enabled;
 }
 extern "C" int menu_is_open(void) { return g_enabled > 0 && g_open; }
-extern "C" int menu_input_blocked(void) { return g_enabled > 0 && (g_open || g_guard); }
+extern "C" int menu_input_blocked(void) { return g_enabled > 0 && (g_open || g_guard || g_pk_open); }
 extern "C" void menu_request_toggle(void) { if (menu_enabled()) InterlockedIncrement(&g_toggle_req); }
 static SRWLOCK g_msg_lock = SRWLOCK_INIT;
 static char g_notice[512], g_popup_title[96], g_popup_text[512];
@@ -67,7 +69,8 @@ extern "C" void menu_assert_fail(const char *what, const char *file, int line) {
 static int g_open_frames, g_shot_taken;
 extern "C" int menu_shot_wanted(char *path, int n) {
     const char *e = getenv("SSBU_MENU_TEST");
-    if (!e || !e[0] || g_shot_taken || !g_open || g_open_frames < 60) return 0;
+    static int pk_calls; if (g_pk_open) pk_calls++; else pk_calls = 0;      /* the card chooser too (its first 60 frames) */
+    if (!e || !e[0] || g_shot_taken || !((g_open && g_open_frames >= 60) || pk_calls >= 60)) return 0;
     g_shot_taken = 1; snprintf(path, n, "%s", e); return 1;
 }
 extern "C" void menu_shot_done(const char *path, int w, int h, int ok) { printf("menu: test picture %s %dx%d %s\n", path, w, h, ok ? "written" : "FAILED"); fflush(stdout); }
@@ -748,10 +751,181 @@ static void draw_menu(int width, int height) {
 }
 
 /* ------------------------------------------------------------------ once per presented frame (render thread) */
+static long long g_closed_frames;
+
+/* ------------------------------------------------------------------ card chooser (menu_pick_wait; campaign / level pickers)
+ * Drawn on the render thread by menu_frame while g_pk_open; the waiting thread reads g_pk_result. */
+static SRWLOCK g_pk_lock = SRWLOCK_INIT;
+static MenuCard *g_pk_cards;
+static int g_pk_n, g_pk_sel, g_pk_scroll_to;
+static volatile LONG g_pk_result = -1, g_pk_frames, g_pk_esc;
+static char g_pk_title[128], g_pk_hint[256];
+static uint64_t g_pk_prev;                      /* buttons at the last frame (presses = new bits) */
+static ULONGLONG g_pk_rep_at;                   /* a held direction repeats from then */
+static void pk_back_key(void) { InterlockedExchange(&g_pk_esc, 1); }
+enum { NB_A = 0, NB_B = 1, NB_LEFT = 12, NB_UP = 13, NB_RIGHT = 14, NB_DOWN = 15, NB_LSL = 16, NB_LSU = 17, NB_LSR = 18, NB_LSD = 19 };     /* nn::hid bits */
+static ImU32 pk_col(uint32_t rgb, float k, float a = 1.0f) {
+    float r = ((rgb >> 16) & 255) / 255.0f * k, g = ((rgb >> 8) & 255) / 255.0f * k, b = (rgb & 255) / 255.0f * k;
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(r > 1 ? 1 : r, g > 1 ? 1 : g, b > 1 ? 1 : b, a));
+}
+static void pk_finish(int r) {
+    if (r >= 0) printf("menu: chooser '%s': picked %d (%s)\n", g_pk_title, r, g_pk_cards[r].title);
+    else printf("menu: chooser '%s': back\n", g_pk_title);
+    fflush(stdout);
+    InterlockedExchange(&g_guard, 1); g_closed_frames = 0;      /* the game sees nothing until the press is released */
+    InterlockedExchange(&g_pk_open, 0);
+    InterlockedExchange(&g_pk_result, r);
+}
+static void draw_pick(int width, int height) {
+    InterlockedIncrement(&g_pk_frames);
+    AcquireSRWLockShared(&g_pk_lock);
+    int n = g_pk_n;
+    const int cols = n <= 3 ? (n < 1 ? 1 : n) : 4;
+    /* the controller: presses, and repeats while a direction is held */
+    uint64_t b = input_live_buttons(), press = b & ~g_pk_prev;
+    uint64_t L = 1ull << NB_LEFT | 1ull << NB_LSL, R = 1ull << NB_RIGHT | 1ull << NB_LSR, U = 1ull << NB_UP | 1ull << NB_LSU, D = 1ull << NB_DOWN | 1ull << NB_LSD;
+    ULONGLONG now = GetTickCount64();
+    if (press & (L | R | U | D)) g_pk_rep_at = now + 380;
+    else if ((b & (L | R | U | D)) && now >= g_pk_rep_at) { press |= b & (L | R | U | D); g_pk_rep_at = now + 120; }
+    int dx = 0, dy = 0;
+    if (press & L) dx = -1;
+    if (press & R) dx = 1;
+    if (press & U) dy = -1;
+    if (press & D) dy = 1;
+    g_pk_prev = b;
+    int sel = g_pk_sel;
+    if (dx) { sel += dx; if (sel < 0) sel = 0; if (sel >= n) sel = n - 1; }
+    if (dy) { int t = sel + dy * cols; if (t >= 0 && t < n) sel = t; else if (dy > 0 && sel / cols < (n - 1) / cols) sel = n - 1; }
+    if (sel != g_pk_sel) { g_pk_sel = sel; g_pk_scroll_to = 1; }
+    int result = -1;
+    if ((press & (1ull << NB_A)) && n > 0 && !g_pk_cards[g_pk_sel].locked) result = g_pk_sel;
+    if ((press & (1ull << NB_B)) || InterlockedExchange(&g_pk_esc, 0)) result = -2;
+    {   /* SPLAT_PICK_AUTO=<card> (tests): that card is chosen by itself after 120 drawn frames */
+        const char *e = getenv("SPLAT_PICK_AUTO");
+        if (e && e[0] && g_pk_frames == 120) { int k = atoi(e); if (k >= 0 && k < n && !g_pk_cards[k].locked) result = k; } }
+
+    ImGuiIO &io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2((float)width, (float)height), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.02f, 0.04f, 0.86f));
+    ImGui::Begin("##chooser", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();
+    float fs = ImGui::GetFontSize(), pad = height * 0.04f;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImFont *font = ImGui::GetFont();
+    {   /* title: big text on a slanted ink stripe */
+        float th = fs * 2.2f, y = pad;
+        float tw = font->CalcTextSizeA(th, FLT_MAX, 0.0f, g_pk_title).x;
+        ImVec2 a(pad, y), z(pad + tw + fs * 2.0f, y + th * 1.25f);
+        dl->AddQuadFilled(ImVec2(a.x - fs, z.y), ImVec2(a.x, a.y), ImVec2(z.x + fs, a.y), ImVec2(z.x, z.y), IM_COL32(236, 72, 168, 235));
+        dl->AddText(font, th, ImVec2(a.x + fs * 0.6f, y + th * 0.12f), IM_COL32(255, 255, 255, 255), g_pk_title);
+        ImGui::SetCursorPos(ImVec2(pad, z.y + pad * 0.6f)); }
+    float hint_h = fs * 3.4f;
+    ImGui::BeginChild("##cards", ImVec2((float)width - pad * 2.0f, (float)height - ImGui::GetCursorPosY() - hint_h - pad), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav);
+    float aw = ImGui::GetContentRegionAvail().x, gap = fs * 1.2f;
+    float cw = (aw - gap * (cols - 1)) / cols;
+    if (cw > height * 0.42f) cw = height * 0.42f;
+    float ch = cw * 1.15f;
+    float x0 = (aw - (cw * cols + gap * (cols - 1))) * 0.5f;
+    ImDrawList *cl = ImGui::GetWindowDrawList();
+    bool moved = io.MouseDelta.x * io.MouseDelta.x + io.MouseDelta.y * io.MouseDelta.y > 0.5f;
+    for (int i = 0; i < n; i++) {
+        const MenuCard &c = g_pk_cards[i];
+        int col = i % cols, row = i / cols;
+        ImGui::SetCursorPos(ImVec2(x0 + col * (cw + gap), row * (ch + gap) + gap * 0.6f));
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::PushID(i);
+        bool clicked = ImGui::InvisibleButton("card", ImVec2(cw, ch));
+        bool hov = ImGui::IsItemHovered();
+        if (i == g_pk_sel && g_pk_scroll_to) { ImGui::SetScrollHereY(0.5f); g_pk_scroll_to = 0; }
+        ImGui::PopID();
+        if (hov && moved) g_pk_sel = i;
+        if (clicked && !c.locked) result = i;
+        bool on = i == g_pk_sel;
+        float lift = on ? fs * 0.35f : 0.0f, rr = fs * 0.9f;
+        ImVec2 a(p.x, p.y - lift), z(p.x + cw, p.y + ch - lift);
+        float dim = c.locked ? 0.35f : 1.0f;
+        cl->AddRectFilled(ImVec2(a.x + fs * 0.3f, a.y + fs * 0.4f), ImVec2(z.x + fs * 0.3f, z.y + fs * 0.4f), IM_COL32(0, 0, 0, 120), rr);      /* shadow */
+        cl->AddRectFilled(a, z, pk_col(c.rgb, 0.8f * dim), rr);
+        cl->AddRectFilledMultiColor(ImVec2(a.x + rr * 0.3f, a.y + rr * 0.3f), ImVec2(z.x - rr * 0.3f, z.y - ch * 0.34f),
+                                    pk_col(c.rgb, 1.15f * dim), pk_col(c.rgb, 1.0f * dim), pk_col(c.rgb, 0.7f * dim), pk_col(c.rgb, 0.8f * dim));
+        {   char num[8]; snprintf(num, sizeof num, "%d", i + 1);      /* big number in the top part, like a level badge */
+            cl->AddText(font, ch * 0.30f, ImVec2(a.x + fs * 0.8f, a.y + fs * 0.3f), IM_COL32(255, 255, 255, c.locked ? 70 : 160), num); }
+        float band = ch * 0.34f;      /* name band */
+        cl->AddRectFilled(ImVec2(a.x, z.y - band), z, IM_COL32(10, 10, 16, 210), rr, ImDrawFlags_RoundCornersBottom);
+        float tsz = fs * 1.35f;
+        cl->AddText(font, tsz, ImVec2(a.x + fs * 0.7f, z.y - band + fs * 0.45f), c.locked ? IM_COL32(170, 170, 170, 255) : IM_COL32(255, 255, 255, 255), c.title, NULL, cw - fs * 1.4f);
+        if (c.sub[0]) cl->AddText(font, fs * 0.9f, ImVec2(a.x + fs * 0.7f, z.y - band + fs * 0.6f + tsz * 1.15f), IM_COL32(205, 205, 215, 255), c.sub, NULL, cw - fs * 1.4f);
+        if (c.badge[0]) {      /* corner tag */
+            ImVec2 ts = ImGui::CalcTextSize(c.badge);
+            ImVec2 b0(z.x - ts.x - fs * 1.4f, a.y + fs * 0.6f), b1(z.x - fs * 0.6f, a.y + fs * 0.6f + ts.y + fs * 0.4f);
+            cl->AddRectFilled(b0, b1, IM_COL32(20, 20, 28, 210), fs);
+            cl->AddText(ImVec2(b0.x + fs * 0.4f, b0.y + fs * 0.2f), IM_COL32(190, 240, 60, 255), c.badge);
+        }
+        if (c.locked) {
+            const char *lk = "Locked";
+            ImVec2 ts = ImGui::CalcTextSize(lk), m((a.x + z.x) * 0.5f, a.y + (ch - band) * 0.5f);
+            cl->AddRectFilled(ImVec2(m.x - ts.x * 0.5f - fs * 0.8f, m.y - ts.y * 0.5f - fs * 0.4f), ImVec2(m.x + ts.x * 0.5f + fs * 0.8f, m.y + ts.y * 0.5f + fs * 0.4f), IM_COL32(0, 0, 0, 190), fs);
+            cl->AddText(ImVec2(m.x - ts.x * 0.5f, m.y - ts.y * 0.5f), IM_COL32(230, 230, 230, 255), lk);
+        }
+        if (on) cl->AddRect(a, z, IM_COL32(255, 255, 255, 255), rr, 0, fs * 0.3f);
+    }
+    if (!n) ImGui::TextDisabled("(nothing to choose)");
+    ImGui::EndChild();
+    ImGui::SetCursorPos(ImVec2(pad, (float)height - hint_h - pad * 0.3f));
+    {   const MenuCard *c = n ? &g_pk_cards[g_pk_sel] : NULL;
+        if (c && c->locked) ImGui::TextColored(WARN, "Locked: beat the level before it first.");
+        else ImGui::TextUnformatted(" ");
+        if (!target_glyph(0)) { ImGui::TextUnformatted("A"); ImGui::SameLine(); }
+        ImGui::TextUnformatted("Choose");
+        ImGui::SameLine(0.0f, fs * 2.0f);
+        if (!target_glyph(1)) { ImGui::TextUnformatted("B / Esc"); ImGui::SameLine(); }
+        ImGui::TextUnformatted(g_pk_hint[0] ? g_pk_hint : "Back"); }
+    ImGui::End();
+    ReleaseSRWLockShared(&g_pk_lock);
+    if (result != -1) pk_finish(result);
+}
+extern "C" long long nvn_vk_last_present_ms(void);      /* nvn_vk_draw.c */
+extern "C" void nvn_front_osk_redraw(void);             /* nvn_gl.c */
+extern "C" int menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start) {
+    if (start < 0 || start >= n) start = 0;
+    if (!menu_enabled() || n <= 0) { printf("menu: chooser '%s': menu off, card %d\n", title ? title : "", start); fflush(stdout); return start; }
+    AcquireSRWLockExclusive(&g_pk_lock);
+    free(g_pk_cards);
+    g_pk_cards = (MenuCard *)malloc(sizeof(MenuCard) * (size_t)n);
+    memcpy(g_pk_cards, cards, sizeof(MenuCard) * (size_t)n);
+    g_pk_n = n; g_pk_sel = start; g_pk_scroll_to = 1;
+    snprintf(g_pk_title, sizeof g_pk_title, "%s", title ? title : "");
+    snprintf(g_pk_hint, sizeof g_pk_hint, "%s", hint ? hint : "");
+    g_pk_prev = input_live_buttons();      /* a button already held (the dive into the kettle) is not a press */
+    g_pk_rep_at = GetTickCount64() + 380;
+    InterlockedExchange(&g_pk_esc, 0);
+    InterlockedExchange(&g_pk_result, -1);
+    InterlockedExchange(&g_pk_frames, 0);
+    ReleaseSRWLockExclusive(&g_pk_lock);
+    InterlockedExchange(&g_pk_open, 1);
+    printf("menu: chooser '%s' open (%d cards)\n", g_pk_title, n); fflush(stdout);
+    ULONGLONG seen_at = GetTickCount64();
+    LONG seen = 0;
+    for (;;) {
+        LONG r = g_pk_result;
+        if (r != -1) return (int)r;
+        ULONGLONG now = GetTickCount64();
+        if (now - (ULONGLONG)nvn_vk_last_present_ms() > 60) nvn_front_osk_redraw();      /* the game is held: show its last frame again */
+        LONG f = g_pk_frames;
+        if (f != seen) { seen = f; seen_at = now; }
+        else if (now - seen_at > 5000) {
+            printf("menu: chooser '%s': no frame drawn for 5 s, taking card %d\n", g_pk_title, start); fflush(stdout);
+            InterlockedExchange(&g_pk_open, 0);
+            return start;
+        }
+        Sleep(16);
+    }
+}
+
 static ImVector<ImDrawVert> g_vtx;
 static ImVector<ImDrawIdx> g_idx;
 static ImVector<MenuCmd> g_cmd;
-static long long g_closed_frames;
 static void set_open(int o) {
     if (o == (int)g_open) return;
     InterlockedExchange(&g_open, o);
@@ -769,7 +943,8 @@ extern "C" int menu_frame(int width, int height, MenuDraw *out) {
     bool popup = (ULONGLONG)g_popup_until > GetTickCount64();
     char notice[512];
     AcquireSRWLockShared(&g_msg_lock); snprintf(notice, sizeof notice, "%s", g_notice); ReleaseSRWLockShared(&g_msg_lock);
-    if (!g_open && !popup && !notice[0]) { Ev drop[64]; while (q_take(drop, 64) == 64) continue; return 0; }
+    int pk = g_pk_open != 0;
+    if (!g_open && !popup && !notice[0] && !pk) { Ev drop[64]; while (q_take(drop, 64) == 64) continue; return 0; }
     if (!g_im_ready) im_init(height);
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)width, (float)height);
@@ -780,8 +955,15 @@ extern "C" int menu_frame(int width, int height, MenuDraw *out) {
     if (g_open) cap_tick();
     Ev ev[256];
     int n = q_take(ev, 256);
-    for (int i = 0; i < n && g_open; i++) {
+    for (int i = 0; i < n && (g_open || pk); i++) {
         Ev &e = ev[i];
+        if (pk && !g_open) {                             /* the chooser: mouse, Esc = back */
+            if (e.type == EV_MOVE) io.AddMousePosEvent(e.cw ? (float)e.a * width / e.cw : (float)e.a, e.ch ? (float)e.b * height / e.ch : (float)e.b);
+            else if (e.type == EV_BTN) io.AddMouseButtonEvent(e.a, e.b != 0);
+            else if (e.type == EV_WHEEL) io.AddMouseWheelEvent(0.0f, (float)e.a / (float)WHEEL_DELTA);
+            else if (e.type == EV_KEY && e.a == VK_ESCAPE && e.b) pk_back_key();
+            continue;
+        }
         if (g_swallow_btn && e.type == EV_BTN) continue;      /* the press (and release) that made the binding */
         if (g_cap_t >= 0) {                              /* rebinding: the menu takes no input; Esc cancels */
             if (e.type == EV_KEY && e.b && e.a == VK_ESCAPE) { status("Binding %s cancelled", input_target_name(g_cap_t)); cap_stop(); }
@@ -819,6 +1001,7 @@ extern "C" int menu_frame(int width, int height, MenuDraw *out) {
         ImGui::TextColored(WARN, "%s", title); ImGui::Separator(); ImGui::TextUnformatted(text);
         ImGui::End();
     }
+    if (pk && !g_open) draw_pick(width, height);
     if (g_open) { draw_menu(width, height); g_open_frames++; }
     ImGui::Render();
     ImDrawData *dd = ImGui::GetDrawData();

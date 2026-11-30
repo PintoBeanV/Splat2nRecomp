@@ -20,6 +20,22 @@ void menu_notice(const char *text);
  * room" + the cause). Any thread; a new one replaces the old. */
 void menu_popup(const char *title, const char *text);
 
+/* Card chooser (2026-11-30, the campaign / level pickers): a full-screen grid of cards over the picture. Navigation reads
+ * the controller as the game gets it (input_live_buttons: d-pad / left stick, A choose, B back, so keyboard bindings work
+ * too), plus mouse clicks and Esc (back). The game's input is held while it shows.
+ * menu_pick_wait is for a game thread that holds the game while the player chooses (the game shows nothing new): it
+ * redraws the last frame under the chooser (as the software keyboard does) and returns -2 (backed out) or the index.
+ * It returns `start` at once when the menu is off in this run, and gives up (returns `start`) if no frame is drawn for
+ * 5 s. Locked cards are shown but cannot be chosen. */
+typedef struct {
+    char title[96];        /* big text on the card */
+    char sub[192];         /* smaller lines under it ('\n' allowed) */
+    char badge[48];        /* corner tag ("3 levels", "Cleared"), "" = none */
+    uint32_t rgb;          /* card colour 0xRRGGBB */
+    int locked;            /* dimmed with "Locked", cannot be chosen */
+} MenuCard;
+int  menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start);
+
 /* display.c, window thread: 1 = the message was taken by the menu (the window procedure returns 0) */
 int  menu_wndproc(void *hwnd, unsigned msg, uintptr_t w, intptr_t l);
 
