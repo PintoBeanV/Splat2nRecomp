@@ -66,6 +66,8 @@ void splat2_stage_redirect(const char *map) {
     stage_record_set("redirect"); g_rec_pending = 1;
 }
 const char *splat2_campaign_kettle(const char *stage);     /* campaign.c: the map to load instead, or NULL */
+static volatile int g_in_mission;      /* the scene being entered is Mission: only then can the kettle ask (back in the
+                                         * hub the stage record names the kettle, which reopened the picker: user 2026-11-30) */
 const char *splat2_stage_name(void) { return stage_record_name(); }      /* campaign.c (kettle card) */
 static int printable(const char *s) {
     MEMORY_BASIC_INFORMATION mi;
@@ -117,6 +119,7 @@ static void reserve_probe(Ctx *c, uint64_t target) {
             if (g_map[0] && !getenv("SPLAT_SCENE_NOSTAGEREC")) { stage_record_set("jump"); g_rec_pending = 1; }
         } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
     }
+    g_in_mission = !_stricmp(scene_name(id), "Mission");
     if (g_log) { printf("scene_jump: scene change to %u %s (stage '%s')\n", id, scene_name(id), stage_record_name()); fflush(stdout); }
     {   /* SPLAT_STAGEREC_WATCH=1 (tools/20 -KettleLog): who writes the stage record during each scene change (watch.log),
          * to compare a normal kettle entry with ours / a jump */
@@ -224,7 +227,7 @@ static void mapname_probe(Ctx *c, uint64_t target) {
     (void)target;
     uint64_t o = c->x[0], p = o ? *(uint64_t *)(uintptr_t)(o + 8) : 0;
     if (g_log && p) { printf("scene_jump: map loader asks for '%s'\n", safe_str(p)); fflush(stdout); }
-    const char *to = p ? splat2_campaign_kettle(safe_str(p)) : NULL;      /* the campaign kettle's name reached the map loader */
+    const char *to = p && g_in_mission ? splat2_campaign_kettle(safe_str(p)) : NULL;      /* the campaign kettle's name reached the map loader */
     if (to) {
         snprintf(g_map_full, sizeof g_map_full, "%s", to);
         splat2_stage_redirect(to);
@@ -265,7 +268,7 @@ static void env_first_probe(Ctx *c, uint64_t target) {      /* the jumped-to sce
     if (g_log) { printf("scene_jump: first Env load of the scene: stage '%s'\n", stage_record_name()); fflush(stdout); }
     if (g_rec_pending) { g_rec_pending = 0; stage_record_set("scene start"); }
     else {      /* the kettle writes its destination after the scene change starts: catch it at the new scene's first Env load */
-        const char *to = splat2_campaign_kettle(stage_record_name());
+        const char *to = g_in_mission ? splat2_campaign_kettle(stage_record_name()) : NULL;
         if (to) splat2_stage_redirect(to);
     }
 }
