@@ -66,6 +66,7 @@ void splat2_stage_redirect(const char *map) {
     stage_record_set("redirect"); g_rec_pending = 1;
 }
 const char *splat2_campaign_kettle(const char *stage);     /* campaign.c: the map to load instead, or NULL */
+const char *splat2_stage_name(void) { return stage_record_name(); }      /* campaign.c (kettle card) */
 static int printable(const char *s) {
     MEMORY_BASIC_INFORMATION mi;
     if (!s || (uintptr_t)s < 0x10000 || !VirtualQuery(s, &mi, sizeof mi) || mi.State != MEM_COMMIT) return 0;
