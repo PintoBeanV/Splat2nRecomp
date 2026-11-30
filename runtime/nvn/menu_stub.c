@@ -43,6 +43,10 @@ int menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, i
 }
 int menu_frame(int width, int height, MenuDraw *out) { (void)width; (void)height; (void)out; return 0; }
 const unsigned char *menu_font_rgba(int *w, int *h) { *w = *h = 0; return NULL; }
+int menu_image_load(const char *path, int *w, int *h) { (void)path; if (w) *w = 0; if (h) *h = 0; return 0; }
+void menu_font_add(const void *data, int bytes) { (void)data; (void)bytes; }
+int menu_image_count(void) { return 0; }
+const unsigned char *menu_image_rgba(int id, int *w, int *h) { (void)id; *w = *h = 0; return NULL; }
 int menu_shot_wanted(char *path, int n) { (void)path; (void)n; return 0; }
 void menu_shot_done(const char *path, int w, int h, int ok) { (void)path; (void)w; (void)h; (void)ok; }
 void menu_assert_fail(const char *what, const char *file, int line) { (void)what; (void)file; (void)line; }

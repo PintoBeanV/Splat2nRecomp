@@ -33,20 +33,29 @@ typedef struct {
     char badge[48];        /* corner tag ("3 levels", "Cleared"), "" = none */
     uint32_t rgb;          /* card colour 0xRRGGBB */
     int locked;            /* dimmed with "Locked", cannot be chosen */
-    /* MENU_PICK_LEVELS only: the game's level card look */
-    uint32_t rgb2;         /* picture panel colour (0 = the card colour's opposite) */
-    int number;            /* badge number (0 = none) */
-    int cleared;           /* badge drawn as cleared */
-    int scroll, sardinium; /* collectible icons: -1 not in the level, 0 not found, 1 found */
+    /* MENU_PICK_LEVELS: the card is layered art (pictures from menu_image_load, bottom first, at pixel offsets in an
+     * art_w x art_h canvas) with two text boxes over it: [0] the title, [1] `number` (canvas pixels: centre, size,
+     * rotation in degrees clockwise on screen, font size). Without art the card falls back to the grid look. */
+    int art_w, art_h;
+    struct { int id, x, y; } layer[10];
+    int nlayer;
+    struct { float cx, cy, w, h, rot, size; } text[2];
+    char number[8];
 } MenuCard;
-enum { MENU_PICK_GRID = 0, MENU_PICK_LEVELS = 1 };      /* cards in a grid / wide level cards in a vertical list */
+enum { MENU_PICK_GRID = 0, MENU_PICK_LEVELS = 1 };      /* cards in a grid / layered cards in a vertical list */
+
+/* Pictures for the chooser (any thread): an image file (PNG, ... via Windows WIC) loaded once and kept for the run; the
+ * same path gives the same id. Returns the id (>= 1), 0 on failure. */
+int  menu_image_load(const char *path, int *w, int *h);
+/* A font for the chooser's card text (any thread, before the menu first draws): TTF / OTF bytes, copied. */
+void menu_font_add(const void *data, int bytes);
 int  menu_pick_wait(const char *title, const char *hint, const MenuCard *cards, int n, int start, int style);
 
 /* display.c, window thread: 1 = the message was taken by the menu (the window procedure returns 0) */
 int  menu_wndproc(void *hwnd, unsigned msg, uintptr_t w, intptr_t l);
 
 /* render thread (nvn_vk_menu.c) */
-typedef struct { float clip[4]; uint32_t idx_off, vtx_off, count; } MenuCmd;
+typedef struct { float clip[4]; uint32_t idx_off, vtx_off, count; int tex; } MenuCmd;      /* tex: 0 = font atlas, n = picture n */
 typedef struct {
     const void *vtx; const uint16_t *idx; const MenuCmd *cmd;   /* vertices: 20 bytes each (pos x y, uv u v, colour RGBA8) */
     int nvtx, nidx, ncmd;
@@ -54,6 +63,8 @@ typedef struct {
 } MenuDraw;
 int  menu_frame(int width, int height, MenuDraw *out);      /* 1 = something to draw this frame (out filled, valid until the next call) */
 const unsigned char *menu_font_rgba(int *w, int *h);         /* the font atlas, after the first menu_frame that returned 1 */
+int  menu_image_count(void);                                 /* pictures loaded so far (ids 1..count) */
+const unsigned char *menu_image_rgba(int id, int *w, int *h);/* RGBA8 (sRGB-encoded), valid for the run */
 int  menu_shot_wanted(char *path, int n);                    /* SSBU_MENU_TEST: 1 = read the swapchain image back after drawing this frame, into path */
 void menu_shot_done(const char *path, int w, int h, int ok); /* the BMP was written (or not) */
 

@@ -191,6 +191,7 @@ static void picture_frame_probe(Ctx *c, uint64_t target) {
     if (g_cardlog) { printf("campaign: our card %llx: picture frame 32, shown in colour\n", (unsigned long long)g_card); fflush(stdout); }
 }
 void splat2_campaign_init(void) {
+    { void splat2_campaign_font(void); splat2_campaign_font(); }      /* campaign_list.c: the game's font for the picker's cards */
     g_cardlog = getenv("SPLAT_CARDLOG") != NULL;
     if (getenv("SPLAT_CARD_OFF")) return;
     rt_set_call_probe(LOOKUP_PROBE_LR, lookup_probe);

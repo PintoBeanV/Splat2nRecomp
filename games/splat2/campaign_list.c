@@ -13,7 +13,8 @@
  *     [level]      one block per level, in play order
  *     map=Fld_EasyHide00_Msn   the map file (Map\<map>.szs, the game's or the mod's own romfs)
  *     name=        card title (default: the map name without Fld_ / _Msn)
- *     colour=      card colour as above (default: the campaign's)
+ *     colour=      card colour as above (default: the campaign's; a game map: its own area colour)
+ *     picture=     card picture: the game's level pictures 1-33 (default: a game map's own; none for new maps)
  * Trackers (read here for in_order; written once level clears are detected): <save slot>\trackers\<Mod>_Trackers.ini,
  *   section = campaign folder, key <map>.cleared=1.
  * The picker: runtime card chooser (menu_pick_wait) on the thread that asked for the kettle's map, so the game waits
@@ -26,13 +27,14 @@
 #include "hostrt.h"
 #include "mods.h"
 #include "menu.h"
+#include "nx_formats.h"
 
 #define MAX_CAMP 32
 #define MAX_LVL 64
-typedef struct { char map[64], name[96]; uint32_t rgb; } Lvl;
+typedef struct { char map[64], name[96]; uint32_t rgb; int area, picture; } Lvl;      /* area 1-5 / picture 1-N: 0 = the game's own */
 typedef struct {
     char mod[64], id[64], dir[MAX_PATH], name[96], desc[160], author[64], hub[64];
-    int in_order; uint32_t rgb;
+    int in_order, area; uint32_t rgb;
     Lvl lv[MAX_LVL]; int nlv;
 } Camp;
 static Camp *g_c;
@@ -72,7 +74,7 @@ static void load_one(const char *mod, const char *dir, const char *id) {
         if (!line[0] || line[0] == ';' || line[0] == '#') continue;
         if (!_stricmp(line, "[level]")) {
             if (c->nlv == MAX_LVL) { cur = NULL; continue; }
-            cur = &c->lv[c->nlv++]; memset(cur, 0, sizeof *cur); cur->rgb = c->rgb;
+            cur = &c->lv[c->nlv++]; memset(cur, 0, sizeof *cur); cur->rgb = c->rgb; cur->area = c->area;
             continue;
         }
         char *eq = strchr(line, '=');
@@ -81,7 +83,8 @@ static void load_one(const char *mod, const char *dir, const char *id) {
         if (cur) {
             if (!_stricmp(k, "map")) snprintf(cur->map, sizeof cur->map, "%s", v);
             else if (!_stricmp(k, "name")) snprintf(cur->name, sizeof cur->name, "%s", v);
-            else if (!_stricmp(k, "colour") || !_stricmp(k, "color")) cur->rgb = parse_rgb(v, c->rgb);
+            else if (!_stricmp(k, "colour") || !_stricmp(k, "color")) { cur->rgb = parse_rgb(v, c->rgb); cur->area = atoi(v) >= 1 && atoi(v) <= 5 ? atoi(v) : 0; }
+            else if (!_stricmp(k, "picture")) cur->picture = atoi(v);
             else bad++;
         } else {
             if (!_stricmp(k, "name")) snprintf(c->name, sizeof c->name, "%s", v);
@@ -89,7 +92,7 @@ static void load_one(const char *mod, const char *dir, const char *id) {
             else if (!_stricmp(k, "author")) snprintf(c->author, sizeof c->author, "%s", v);
             else if (!_stricmp(k, "hub")) snprintf(c->hub, sizeof c->hub, "%s", v);
             else if (!_stricmp(k, "order")) c->in_order = !_stricmp(v, "in_order");
-            else if (!_stricmp(k, "colour") || !_stricmp(k, "color")) c->rgb = parse_rgb(v, c->rgb);
+            else if (!_stricmp(k, "colour") || !_stricmp(k, "color")) { c->rgb = parse_rgb(v, c->rgb); c->area = atoi(v) >= 1 && atoi(v) <= 5 ? atoi(v) : 0; }
             else bad++;
         }
     }
@@ -97,7 +100,6 @@ static void load_one(const char *mod, const char *dir, const char *id) {
     int w = 0;      /* levels without a map are dropped */
     for (int i = 0; i < c->nlv; i++) {
         if (!c->lv[i].map[0]) { bad++; continue; }
-        if (!c->lv[i].name[0]) pretty_map(c->lv[i].map, c->lv[i].name, sizeof c->lv[i].name);
         c->lv[w++] = c->lv[i];
     }
     c->nlv = w;
@@ -139,13 +141,100 @@ static int level_cleared(const Camp *c, int i) {
     return GetPrivateProfileIntA(c->id, key, 0, p) != 0;
 }
 
+/* ------------------------------------------------------------------ the game's level card (tools/42 -> cache\ui\levelcard)
+ * card.ini: [card] w h, [layer.<name>] file x y, [text.title] / [text.number] cx cy w h rot size, [maps] map=stage,title */
+#define CARD_DIR "cache\\ui\\levelcard"
+typedef struct { char name[24], file[32]; int x, y, id; } CardLayer;
+typedef struct { char map[40], title[96]; int stage; } CardMap;
+static struct { int ok, w, h, nl, nmap; CardLayer l[96]; float text[2][6]; CardMap m[64]; } g_card;
+static void card_load(void) {
+    static int tried; if (tried) return; tried = 1;
+    FILE *f = fopen(CARD_DIR "\\card.ini", "rb");
+    if (!f) { printf("campaign: no level card art (%s\\card.ini): run tools/42_card_assets.py; the picker uses plain cards\n", CARD_DIR); fflush(stdout); return; }
+    char line[512], sec[48] = ""; CardLayer *cl = NULL; float *tx = NULL;
+    while (fgets(line, sizeof line, f)) {
+        trim(line);
+        if (!line[0] || line[0] == ';') continue;
+        if (line[0] == '[') {
+            snprintf(sec, sizeof sec, "%.*s", (int)strcspn(line + 1, "]"), line + 1); cl = NULL; tx = NULL;
+            if (!strncmp(sec, "layer.", 6) && g_card.nl < 96) { cl = &g_card.l[g_card.nl++]; memset(cl, 0, sizeof *cl); snprintf(cl->name, sizeof cl->name, "%s", sec + 6); }
+            else if (!strcmp(sec, "text.title")) tx = g_card.text[0];
+            else if (!strcmp(sec, "text.number")) tx = g_card.text[1];
+            continue;
+        }
+        char *eq = strchr(line, '='); if (!eq) continue;
+        *eq = 0; const char *k = line, *v = eq + 1;
+        if (!strcmp(sec, "card")) { if (!strcmp(k, "w")) g_card.w = atoi(v); else if (!strcmp(k, "h")) g_card.h = atoi(v); }
+        else if (cl) { if (!strcmp(k, "file")) snprintf(cl->file, sizeof cl->file, "%s", v); else if (!strcmp(k, "x")) cl->x = atoi(v); else if (!strcmp(k, "y")) cl->y = atoi(v); }
+        else if (tx) { static const char *const kk[6] = {"cx", "cy", "w", "h", "rot", "size"}; for (int i = 0; i < 6; i++) if (!strcmp(k, kk[i])) tx[i] = (float)atof(v); }
+        else if (!strcmp(sec, "maps") && g_card.nmap < 64) {
+            CardMap *m = &g_card.m[g_card.nmap++];
+            snprintf(m->map, sizeof m->map, "%s", k); m->stage = atoi(v);
+            const char *c = strchr(v, ','); char *o = m->title; int left = (int)sizeof m->title - 1;
+            for (c = c ? c + 1 : ""; *c && left > 0; c++, left--) { if (c[0] == '\\' && c[1] == 'n') { *o++ = '\n'; c++; } else *o++ = *c; }
+            *o = 0;
+        }
+    }
+    fclose(f);
+    g_card.ok = g_card.w > 0 && g_card.nl > 0;
+    printf("campaign: level card art %dx%d, %d layers, %d game missions\n", g_card.w, g_card.h, g_card.nl, g_card.nmap); fflush(stdout);
+}
+static int card_layer(MenuCard *k, const char *name) {
+    if (k->nlayer >= 10) return 0;
+    for (int i = 0; i < g_card.nl; i++) {
+        CardLayer *l = &g_card.l[i];
+        if (strcmp(l->name, name)) continue;
+        if (!l->id) { char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\%s", CARD_DIR, l->file); l->id = menu_image_load(p, NULL, NULL); if (!l->id) l->id = -1; }
+        if (l->id < 0) return 0;
+        k->layer[k->nlayer].id = l->id; k->layer[k->nlayer].x = l->x; k->layer[k->nlayer].y = l->y; k->nlayer++;
+        return 1;
+    }
+    return 0;
+}
+static int game_stage(const char *map, const char **title) {
+    for (int i = 0; i < g_card.nmap; i++) if (!_stricmp(g_card.m[i].map, map)) { if (title) *title = g_card.m[i].title; return g_card.m[i].stage; }
+    return 0;
+}
+static int stage_area(int st) { return st <= 3 ? 1 : st <= 9 ? 2 : st <= 15 ? 3 : st <= 21 ? 4 : 5; }      /* the game's rule (f_71000e60d8) */
+static void card_art(MenuCard *k, const Lvl *lv, int index, int cleared) {
+    const char *gt = NULL; int st = game_stage(lv->map, &gt);
+    if (!lv->name[0] && gt && *gt) snprintf(k->title, sizeof k->title, "%s", gt);
+    if (!g_card.ok) return;
+    int area = lv->area ? lv->area : st ? stage_area(st) : 1;
+    int pic = lv->picture ? lv->picture : st;
+    char nm[24];
+    k->art_w = g_card.w; k->art_h = g_card.h;
+    snprintf(nm, sizeof nm, "body%d", area); card_layer(k, nm);
+    if (pic > 0) { snprintf(nm, sizeof nm, cleared ? "pic%02d" : "pic%02ds", pic - 1); card_layer(k, nm); }
+    card_layer(k, "badge");
+    if (cleared) card_layer(k, "badge_clear");
+    card_layer(k, "scroll");
+    card_layer(k, "sardinium");
+    memcpy(&k->text[0].cx, g_card.text[0], sizeof g_card.text[0]);
+    memcpy(&k->text[1].cx, g_card.text[1], sizeof g_card.text[1]);
+    snprintf(k->number, sizeof k->number, "%02d", index + 1);
+}
+/* the game's font for the card text (BlitzBold, as on the hub cards), from the game files */
+void splat2_campaign_font(void) {
+    char p[MAX_PATH]; size_t n = 0, m = 0;
+    snprintf(p, sizeof p, "%s\\Font\\ScalableFont.szs", g_cfg.romfs ? g_cfg.romfs : "dump\\romfs");
+    uint8_t *f = nx_archive_file(p, "BlitzBold.bfotf", &n);
+    uint8_t *otf = f ? nx_font_decode(f, n, &m) : NULL;
+    if (otf) menu_font_add(otf, (int)m);
+    printf("campaign: card font BlitzBold %s\n", otf ? "ready" : "not found (plain font)"); fflush(stdout);
+    free(otf); free(f);
+}
+
 /* ------------------------------------------------------------------ the picker */
 static int pick_level(const Camp *c, int can_back) {
     MenuCard cards[MAX_LVL];
     int start = 0, first_open = -1;
+    card_load();
     for (int i = 0; i < c->nlv; i++) {
         MenuCard *k = &cards[i]; memset(k, 0, sizeof *k);
         snprintf(k->title, sizeof k->title, "%s", c->lv[i].name);
+        card_art(k, &c->lv[i], i, level_cleared(c, i));
+        if (!k->title[0]) pretty_map(c->lv[i].map, k->title, sizeof k->title);
         snprintf(k->sub, sizeof k->sub, "%s", c->lv[i].map);
         k->rgb = c->lv[i].rgb;
         int done = level_cleared(c, i);
