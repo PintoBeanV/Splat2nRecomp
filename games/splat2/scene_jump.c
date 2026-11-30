@@ -60,12 +60,50 @@ static void stage_record_put(const char *name) {      /* only the name: the hub 
     snprintf((char *)(uintptr_t)(rec + 0x5c), 0x100, "%s", name);
     printf("scene_jump: stage record name -> %s (back to the campaign kettle)\n", name); fflush(stdout);
 }
-const char *splat2_campaign_return(const char *stage, const char *to_scene, int *to_mission);      /* campaign.c */
+const char *splat2_campaign_return(const char *stage, const char *to_scene);      /* campaign.c */
 void splat2_stage_redirect(const char *map) {
     snprintf(g_map, sizeof g_map, "%s", map);
     stage_record_set("redirect"); g_rec_pending = 1;
 }
 const char *splat2_campaign_kettle(const char *stage);     /* campaign.c: the map to load instead, or NULL */
+/* Our own scene changes (2026-11-30: the campaign's next level from the hub, after the game's clear has run there):
+ * the game's reserve 0x710197fe88(mgr, scene id, arg, flag), called from the per-frame hook on the game thread with the
+ * manager and the arg/flag of the last change the game made itself. */
+#define RESERVE_FN 0x710197fe88ULL
+static uint64_t g_mgr, g_res_arg; static uint32_t g_res_flag;
+static int g_scene_now = -1; static ULONGLONG g_scene_ms;
+static volatile LONG g_request = -1;      /* scene id to reserve at the next frame, -1 = none */
+static int scene_id(const char *name);
+int splat2_scene_request(const char *scene) {
+    int id = scene_id(scene);
+    if (id < 0 || !g_mgr) { printf("scene_jump: cannot request scene '%s' (%s)\n", scene, id < 0 ? "unknown" : "no scene manager seen yet"); fflush(stdout); return 0; }
+    InterlockedExchange(&g_request, id);
+    return 1;
+}
+const char *splat2_scene_current(unsigned *ms_in) { if (ms_in) *ms_in = g_scene_ms ? (unsigned)(GetTickCount64() - g_scene_ms) : 0; return g_scene_now >= 0 ? g_names[g_scene_now] : ""; }
+void splat2_campaign_frame(Ctx *c);      /* campaign.c: the picker after a level */
+static void frame_hook(Ctx *c) {
+    splat2_campaign_frame(c);
+    {   /* test aid SPLAT_SCENE_REQUEST_TEST=<seconds>:<scene>[:<map>]: once, that long after the first World/Plaza scene */
+        static int done; static char sc[32], mp[64]; static int secs = -1;
+        if (secs == -1) { const char *e = getenv("SPLAT_SCENE_REQUEST_TEST"); secs = -2;
+            if (e && sscanf(e, "%d:%31[^:]:%63s", &secs, sc, mp) < 2) secs = -2; }
+        if (!done && secs >= 0 && g_scene_now >= 0 && (!_stricmp(g_names[g_scene_now], "World") || !_stricmp(g_names[g_scene_now], "Plaza")) &&
+            GetTickCount64() - g_scene_ms > (ULONGLONG)secs * 1000) {
+            done = 1;
+            if (mp[0]) splat2_stage_redirect(mp);
+            printf("scene_jump: test: request %s%s%s\n", sc, mp[0] ? " map " : "", mp); fflush(stdout);
+            splat2_scene_request(sc);
+        }
+    }
+    LONG id = InterlockedExchange(&g_request, -1);
+    if (id < 0) return;
+    Ctx keep = *c;
+    c->x[0] = g_mgr; c->x[1] = (uint32_t)id; c->x[2] = g_res_arg; c->x[3] = g_res_flag; c->x[30] = 0;
+    printf("scene_jump: reserving scene %s (mgr %llx arg %llx flag %u)\n", g_names[id], (unsigned long long)g_mgr, (unsigned long long)g_res_arg, g_res_flag); fflush(stdout);
+    call_guest(c, RESERVE_FN);
+    *c = keep;
+}
 static volatile int g_in_mission;      /* the scene being entered is Mission: only then can the kettle ask (back in the
                                          * hub the stage record names the kettle, which reopened the picker: user 2026-11-30) */
 const char *splat2_stage_name(void) { return stage_record_name(); }      /* campaign.c (kettle card) */
@@ -120,6 +158,8 @@ static void reserve_probe(Ctx *c, uint64_t target) {
         } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
     }
     g_in_mission = !_stricmp(scene_name(id), "Mission");
+    g_mgr = c->x[19]; g_res_arg = c->x[22]; g_res_flag = (uint32_t)c->x[20];      /* for splat2_scene_request */
+    g_scene_now = (int)id; g_scene_ms = GetTickCount64();
     if (g_log) { printf("scene_jump: scene change to %u %s (stage '%s')\n", id, scene_name(id), stage_record_name()); fflush(stdout); }
     {   /* SPLAT_STAGEREC_WATCH=1 (tools/20 -KettleLog): who writes the stage record during each scene change (watch.log),
          * to compare a normal kettle entry with ours / a jump */
@@ -131,13 +171,7 @@ static void reserve_probe(Ctx *c, uint64_t target) {
     {   /* leaving a level the campaign kettle started: the hub places the player at the kettle whose destination is the
          * stage record's name (the level just left), so the kettle's own name goes back in first (user test 2026-11-30:
          * without it the player came out of Mission 1's kettle) */
-        int to_mission = 0;
-        const char *back = splat2_campaign_return(stage_record_name(), scene_name(id), &to_mission);
-        int m = to_mission ? scene_id("Mission") : -1;
-        if (m >= 0) {      /* the next campaign level (picker after a level): Mission again, through the kettle's name */
-            printf("scene_jump: %s -> Mission (next campaign level)\n", scene_name(id)); fflush(stdout);
-            c->x[21] = (uint32_t)m; id = (uint32_t)m; g_in_mission = 1;
-        }
+        const char *back = splat2_campaign_return(stage_record_name(), scene_name(id));
         if (back) stage_record_put(back);
     }
     { void hid_input_mark(const char *); hid_input_mark(scene_name(id)); }      /* input recording/replay: a new segment */
@@ -301,6 +335,7 @@ void splat2_scene_jump_init(void) {      /* always on: the probe also learns the
     const char *w = testing_start_scene(), *l = getenv("SPLAT_SCENELOG");
     g_log = (l && atoi(l)) || w;
     rt_set_call_probe(RESERVE_LR, reserve_probe);
+    { void hid_set_frame_hook(void (*fn)(Ctx *c)); hid_set_frame_hook(frame_hook); }
     if (w) { printf("scene_jump: start scene %s\n", w); fflush(stdout); }
     if (w) map_choose(w);
     if (getenv("SPLAT_ENVLOG")) { rt_set_call_probe(0x71019eeaf0ull, envname_probe); rt_set_call_probe(0x71019ee7a4ull, envname_probe); }

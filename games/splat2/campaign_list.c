@@ -264,11 +264,15 @@ static int pick_level(const Camp *c, const char *back_hint) {
 }
 /* After a level of the campaign the kettle started (user 2026-11-30): a campaign without a hub and with several levels
  * shows its level list again. 1 = a level was chosen (out), 0 = the player leaves the kettle, -1 = not such a campaign. */
-int splat2_campaign_next(char *out, int n) {
-    if (!g_last.map[0]) return -1;
+static const Camp *last_camp(void) {
+    if (!g_last.map[0]) return NULL;
     scan();
-    const Camp *c = NULL;
-    for (int i = 0; i < g_nc && !c; i++) if (!_stricmp(g_c[i].mod, g_last.mod) && !_stricmp(g_c[i].id, g_last.id)) c = &g_c[i];
+    for (int i = 0; i < g_nc; i++) if (!_stricmp(g_c[i].mod, g_last.mod) && !_stricmp(g_c[i].id, g_last.id)) return &g_c[i];
+    return NULL;
+}
+int splat2_campaign_has_list(void) { const Camp *c = last_camp(); return c && !c->hub[0] && c->nlv >= 2; }
+int splat2_campaign_next(char *out, int n) {
+    const Camp *c = last_camp();
     if (!c || c->hub[0] || c->nlv < 2) return -1;
     int li = pick_level(c, "Leave the kettle");
     if (li < 0 || li >= c->nlv) { printf("campaign: after the level: leaving the kettle\n"); fflush(stdout); return 0; }

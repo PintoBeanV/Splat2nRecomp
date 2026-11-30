@@ -33,6 +33,10 @@ void hid_set_pad(uint64_t buttons, int lx, int ly, int rx, int ry) {
  * Called once per GetNpadStates read of player 1, on the game's thread. */
 static uint64_t (*g_hid_button_hook)(void);
 void hid_set_button_hook(uint64_t (*fn)(void)) { g_hid_button_hook = fn; }
+/* A game module's per-frame hook (2026-11-30): called once per player-1 GetNpadStates (one per game frame), on the game's
+ * thread, with its Ctx, before the pad is filled. The hook may call guest code (call_guest) if it puts the registers back. */
+static void (*g_hid_frame_hook)(Ctx *c);
+void hid_set_frame_hook(void (*fn)(Ctx *c)) { g_hid_frame_hook = fn; }
 /* ---------------------------------------------------------------- input recording / replay (2026-11-28)
  * For repeatable playtests (frame-rate runs over a real route): SPLAT_INPUT_RECORD=<file> writes what player 1 does,
  * SPLAT_INPUT_REPLAY=<file> plays it back instead of the live input.
@@ -129,6 +133,7 @@ static void style_set(Ctx *c) { RET(rd32(A0) == NPAD_NO1 ? STYLE_FULLKEY : 0); }
 static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, int count, const NpadIdType &id), newest first */
     int n = (int)A1;
     int on = fullkey && rd32(A2) == NPAD_NO1;
+    if (on && g_hid_frame_hook) { uint64_t a0 = A0, a1 = A1, a2 = A2; g_hid_frame_hook(c); c->x[0] = a0; c->x[1] = a1; c->x[2] = a2; }
     int64_t s = InterlockedIncrement64(&g_sampling);
     for (int i = 0; i < n; i++) {
         uint64_t p = A0 + (uint64_t)i * 0x28;
