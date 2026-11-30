@@ -33,87 +33,138 @@ const char *splat2_campaign_return(const char *stage, const char *to_scene) {
 }
 
 /* ---------------------------------------------------------------- the kettle's card (2026-11-30)
- * The card (Layout/Msn_StageInfo_00) is filled by 0x71012ab768 (card class, vtable 0x7102c52400): it looks the stage up
- * in MapInfo and, if found, sets the level badge N_NumStage_00 (number, clear icons) and the picture frame. Ours has no
- * MapInfo entry, so the layout's defaults stayed ("0" badge, empty icons). One card is shared by every kettle, so the
- * badge group is hidden while the card shows our kettle and put back for any other. The probe is the indirect call at
- * 0x71012ab804 (returns to 0x71012ab808), inside the fill; x19 = the card.
- * The live pane is found once by its name (nn::ui2d::Pane keeps char[24] name in the object): a heap search for
- * "N_NumStage_00" + zero padding, skipping the layout file copy (its pan1 section header sits 0xC before the name).
- * Hidden by scale 0 (the Scale pair 1.0,1.0 before the name) and the visible bit (bit 0 of the flag byte after Size).
- * SPLAT_CARDLOG=1: hex dump of what was found. */
+ * The hub's kettle card is Layout/Wdm_MissionInfo_00 (class: layout name getter 0x7101349fd4). Its update 0x7101349018
+ * looks the shown kettle's map up in MapInfo each time (first call returns to 0x7101349108) and, for a new kettle, its
+ * fill 0x7101347834 looks it up again (returns to 0x7101347938) and sets the badge N_NumStage_00 (stage number + clear
+ * icon), the scroll N_OldDoc_00 and the sardinium N_Recipe_00. Every lookup goes through 0x710007e418, whose first
+ * indirect call returns to 0x710007e498 with x24 = the name (SafeString, char* at +8) and the caller's LR at sp+0x178.
+ * MapInfo is built from Map/Blitz.mutre (the map list) + Mush/MapInfo; tools/40 adds the kettle to both.
+ * One card serves every kettle: the three groups are hidden while it shows ours and put back for any other.
+ * The live panes are found once by name (nn::ui2d::Pane keeps char[24] in the object): a heap search for the name +
+ * zero padding, skipping the layout file copy (its section header sits 0xC before the name). Hidden by scale 0 (the
+ * Scale pair 1.0,1.0 closest before the name) and the visible bit (bit 0 of the flag byte after Size).
+ * SPLAT_CARDLOG=1: what was found (hex dump). SPLAT_CARD_OFF=1: leave the card alone. */
 #include <windows.h>
 #include "hostrt.h"
 void os_heap_range(uint64_t *base, uint64_t *size);      /* hle_os.c */
-const char *splat2_stage_name(void);                       /* scene_jump.c */
 
-#define CARD_FILL_LR 0x71012ab808ull
-#define MAX_PANES 4
+#define LOOKUP_PROBE_LR 0x710007e498ull
+#define CARD_UPDATE_LR  0x7101349108ull
+#define CARD_FILL_LR    0x7101347938ull
+#define MAX_PANES 96
+static const char *const PANE_NAMES[] = {"N_NumStage_00", "N_OldDoc_00", "N_Recipe_00",      /* large form: badge, scroll, sardinium */
+    "P_ClearLargeBase_01", "T_NumStage_01", "P_ClearIconMini_01", "N_ClearMini_01"};                 /* small form: N_Mini_01's badge parts */
+#define NPN (int)(sizeof PANE_NAMES / sizeof PANE_NAMES[0])
 static uint64_t g_pane[MAX_PANES], g_scale_at[MAX_PANES];
-static int g_npane = -1, g_hidden;
-static const char PANE_NAME[] = "N_NumStage_00";
+static float g_saved_scale[MAX_PANES][2];
+static uint8_t g_saved_flag[MAX_PANES];
+#define PANE_SCALE_BACK 0x70
+#define PANE_FLAG_BACK  0x60
+static int g_pane_kind[MAX_PANES];
+static int g_npane = -1, g_cardlog = -1;
 
 static int readable(uint64_t a, size_t n) {
     MEMORY_BASIC_INFORMATION mi;
     if (!a || !VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & PAGE_GUARD)) return 0;
     return a + n <= (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize;
 }
-static int name_at(uint64_t q) {           /* "N_NumStage_00" then zeros to 24 bytes */
-    if (memcmp((const void *)(uintptr_t)q, PANE_NAME, sizeof PANE_NAME)) return 0;
-    for (size_t k = sizeof PANE_NAME; k < 24; k++) if (((const uint8_t *)(uintptr_t)q)[k]) return 0;
+static int name_at(uint64_t q, const char *nm) {      /* nm then zeros to 24 bytes */
+    size_t l = strlen(nm);
+    if (memcmp((const void *)(uintptr_t)q, nm, l + 1)) return 0;
+    for (size_t k = l + 1; k < 24; k++) if (((const uint8_t *)(uintptr_t)q)[k]) return 0;
     return 1;
 }
 static void find_panes(void) {
     uint64_t base, size; os_heap_range(&base, &size);
     ULONGLONG t0 = GetTickCount64(); int n = 0;
-    static int dump = -1; if (dump < 0) dump = getenv("SPLAT_CARDLOG") != NULL;
+    uint64_t first8[NPN];
+    for (int k = 0; k < NPN; k++) { char b[8] = {0}; memcpy(b, PANE_NAMES[k], 8); memcpy(&first8[k], b, 8); }
     for (uint64_t p = base; p < base + size && n < MAX_PANES; ) {
         MEMORY_BASIC_INFORMATION mi;
         if (!VirtualQuery((void *)(uintptr_t)p, &mi, sizeof mi)) break;
         uint64_t end = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize; if (end > base + size) end = base + size;
         if (mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_READONLY)) && !(mi.Protect & PAGE_GUARD))
             for (uint64_t q = (p + 7) & ~7ull; q + 24 <= end && n < MAX_PANES; q += 8) {
-                if (*(const uint64_t *)(uintptr_t)q != 0x6174536d754e5f4eull || !name_at(q)) continue;     /* "N_NumSta" */
+                uint64_t v = *(const uint64_t *)(uintptr_t)q; int k;
+                for (k = 0; k < NPN && v != first8[k]; k++) {}
+                if (k == NPN || !name_at(q, PANE_NAMES[k])) continue;
                 if (q >= p + 0xc && !memcmp((const void *)(uintptr_t)(q - 0xc), "pan1", 4)) continue;    /* the file copy */
-                /* the Scale pair (1.0f, 1.0f) closest before the name, within 0x100 bytes */
-                uint64_t sc = 0;
-                for (uint64_t r = q - 8; r + 0x100 > q && r >= p; r -= 4)
-                    if (*(const uint32_t *)(uintptr_t)r == 0x3f800000u && *(const uint32_t *)(uintptr_t)(r + 4) == 0x3f800000u) { sc = r; break; }
-                if (dump) {
-                    printf("campaign: card pane %s at %llx (scale at %s%llx)\n", PANE_NAME, (unsigned long long)q, sc ? "-" : "none ", sc ? (unsigned long long)(q - sc) : 0ull);
+                uint64_t sc = q - PANE_SCALE_BACK;         /* nn::ui2d::Pane: vtable -0xb8, Translate -0x88, Rotate -0x7c, Scale -0x70, Size -0x68, flags -0x60 */
+                if (sc < p || *(const uint64_t *)(uintptr_t)(q - 0xb8) >> 32 != 0x71) sc = 0;      /* a guest vtable pointer before it */
+                if (g_cardlog) {
+                    printf("campaign: card pane %s at %llx (scale at %s%llx)\n", PANE_NAMES[k], (unsigned long long)q, sc ? "-" : "none ", sc ? (unsigned long long)(q - sc) : 0ull);
                     for (uint64_t r = q - 0xc0; r < q + 0x20; r += 0x20) {
                         printf("  -%03llx:", (unsigned long long)(q - r));
-                        for (int k = 0; k < 0x20; k += 4) printf(" %08x", *(const uint32_t *)(uintptr_t)(r + k));
+                        for (int j = 0; j < 0x20; j += 4) printf(" %08x", *(const uint32_t *)(uintptr_t)(r + j));
                         printf("\n");
                     }
                 }
-                if (sc) { g_pane[n] = q; g_scale_at[n] = sc; n++; }
+                if (sc) { g_pane[n] = q; g_scale_at[n] = sc; g_pane_kind[n] = k; n++; }
             }
         p = end;
     }
     g_npane = n;
-    printf("campaign: kettle card: %d live badge pane%s found in %llu ms\n", n, n == 1 ? "" : "s", GetTickCount64() - t0); fflush(stdout);
+    printf("campaign: kettle card: %d live pane%s found in %llu ms\n", n, n == 1 ? "" : "s", GetTickCount64() - t0); fflush(stdout);
 }
-static void badge_show(int show) {
+/* our card's group: the N_NumStage_00 pane the card object points near, plus the other names within GROUP_SPAN after it */
+static uint64_t g_card, g_group_lo, g_group_hi;   /* our card object; its panes: from its N_NumStage_00 up to the next card's */
+static int g_ours_hidden;
+static void pick_group(uint64_t card) {
+    int best = -1, best_hits = 0;
     for (int i = 0; i < g_npane; i++) {
-        if (!readable(g_pane[i], 24) || !name_at(g_pane[i])) { g_npane = -1; return; }      /* reused memory: search again */
-        float *s = (float *)(uintptr_t)g_scale_at[i];
-        s[0] = s[1] = show ? 1.0f : 0.0f;
-        uint8_t *flag = (uint8_t *)(uintptr_t)(g_scale_at[i] + 16);          /* after Scale (8) and Size (8) */
-        if (show) *flag |= 1; else *flag &= (uint8_t)~1;
+        if (g_pane_kind[i] != 0) continue;
+        int hits = 0;
+        for (uint64_t o = 0; o < 0x400; o += 8) {
+            uint64_t v = *(const uint64_t *)(uintptr_t)(card + o);
+            if (v + 0x10000 >= g_pane[i] && v < g_pane[i] + 0x10000) hits++;
+        }
+        if (hits > best_hits) { best_hits = hits; best = i; }
+    }
+    g_group_lo = best >= 0 ? g_pane[best] : 0;
+    g_group_hi = g_group_lo + 0x20000;
+    for (int i = 0; i < g_npane; i++) if (g_pane_kind[i] == 0 && g_pane[i] > g_group_lo && g_pane[i] < g_group_hi) g_group_hi = g_pane[i];
+    if (g_cardlog) {
+        int m = 0; for (int k = 0; k < g_npane; k++) m += g_pane[k] >= g_group_lo && g_pane[k] < g_group_hi;
+        printf("campaign: our card %llx -> panes %llx..%llx (%d of them; %d pointers near)\n", (unsigned long long)card,
+               (unsigned long long)g_group_lo, (unsigned long long)g_group_hi, m, best_hits); fflush(stdout);
     }
 }
-static void card_fill_probe(Ctx *c, uint64_t target) {
-    (void)c; (void)target;
-    const char *st = splat2_stage_name();
-    int ours = st && !_stricmp(st, KETTLE_MAP);
-    if (ours) {
-        if (g_npane < 0) find_panes();
-        badge_show(0); g_hidden = 1;
-        if (g_npane < 0) { find_panes(); badge_show(0); }
-    } else if (g_hidden) { badge_show(1); g_hidden = 0; }
+static void ours_show(int show) {
+    if (!g_group_lo) return;
+    for (int i = 0; i < g_npane; i++) {
+        if (g_pane[i] < g_group_lo || g_pane[i] >= g_group_hi) continue;
+        if (!name_at(g_pane[i], PANE_NAMES[g_pane_kind[i]])) { g_npane = -1; g_group_lo = 0; return; }   /* memory reused */
+        float *sc = (float *)(uintptr_t)(g_pane[i] - PANE_SCALE_BACK);
+        uint8_t *flag = (uint8_t *)(uintptr_t)(g_pane[i] - PANE_FLAG_BACK);
+        if (!show) {
+            if (!g_ours_hidden) { g_saved_scale[i][0] = sc[0]; g_saved_scale[i][1] = sc[1]; g_saved_flag[i] = *flag; }
+            sc[0] = sc[1] = 0.0f; *flag &= (uint8_t)~1;                       /* bit 0: visible */
+        } else if (g_ours_hidden) {
+            sc[0] = g_saved_scale[i][0]; sc[1] = g_saved_scale[i][1]; *flag = (uint8_t)((*flag & ~1) | (g_saved_flag[i] & 1));
+        }
+    }
+    g_ours_hidden = !show;
+}
+static void lookup_probe(Ctx *c, uint64_t target) {
+    (void)target;
+    uint64_t lr = *(const uint64_t *)(uintptr_t)(c->x[31] + 0x178);
+    if (lr != CARD_FILL_LR && lr != CARD_UPDATE_LR) return;           /* every other MapInfo lookup: nothing to do */
+    if (lr == CARD_FILL_LR) {                                          /* a card is being filled: x19 of the caller = the card */
+        uint64_t ss = c->x[24], s = ss ? *(const uint64_t *)(uintptr_t)(ss + 8) : 0;
+        uint64_t card = *(const uint64_t *)(uintptr_t)(c->x[31] + 360);
+        int ours = s && !_stricmp((const char *)(uintptr_t)s, KETTLE_MAP);
+        if (g_cardlog) { printf("campaign: card %llx filled with %s\n", (unsigned long long)card, s ? (const char *)(uintptr_t)s : "?"); fflush(stdout); }
+        if (ours) {
+            if (g_npane < 0) find_panes();
+            g_card = card; g_ours_hidden = 0; pick_group(card);
+        } else if (card == g_card && g_group_lo) { ours_show(1); g_card = 0; g_group_lo = 0; }   /* our card now shows another kettle */
+    }
+    if (g_group_lo) {                                                  /* keep ours hidden (animations may set them again) */
+        ours_show(0);
+        if (!g_group_lo && g_card) { find_panes(); pick_group(g_card); g_ours_hidden = 0; ours_show(0); }
+    }
 }
 void splat2_campaign_init(void) {
-    if (getenv("SPLAT_CARD_OFF")) return;
-    rt_set_call_probe(CARD_FILL_LR, card_fill_probe);
+    g_cardlog = getenv("SPLAT_CARDLOG") != NULL;
+    if (!getenv("SPLAT_CARD_OFF")) rt_set_call_probe(LOOKUP_PROBE_LR, lookup_probe);
 }
