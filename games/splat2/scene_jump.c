@@ -129,7 +129,9 @@ static void frame_hook(Ctx *c) {
         static int done; static char sc[32], mp[64]; static int secs = -1;
         if (secs == -1) { const char *e = getenv("SPLAT_SCENE_REQUEST_TEST"); secs = -2;
             if (e && sscanf(e, "%d:%31[^:]:%63s", &secs, sc, mp) < 2) secs = -2; }
-        if (!done && secs >= 0 && g_scene_now >= 0 && _stricmp(g_names[g_scene_now], sc) && _stricmp(g_names[g_scene_now], "Boot") &&
+        static int same = -1;      /* scene written as =<scene>: also from that scene itself (a reload, e.g. Mission -> Mission) */
+        if (same < 0) { same = sc[0] == '='; if (same) memmove(sc, sc + 1, strlen(sc)); }
+        if (!done && secs >= 0 && g_scene_now >= 0 && (same ? (int)(GetTickCount64() - g_scene_ms > 1000) : _stricmp(g_names[g_scene_now], sc) != 0) && _stricmp(g_names[g_scene_now], "Boot") &&
             GetTickCount64() - g_scene_ms > (ULONGLONG)secs * 1000) {
             done = 1;
             if (mp[0]) splat2_stage_redirect(mp);
