@@ -117,7 +117,12 @@ static void frame_hook(Ctx *c) {
             if (want != on) { on = want; printf("scene_jump: autowalk %s\n", on ? "on" : "off"); fflush(stdout); }
             fr++;
             /* walk forward firing (ZR, bit 9: the goal must be inked open) and jumping (B, bit 1) every half second */
-            hid_force_pad(on, 0, 32767, on ? (1ull << 9) | ((fr % 30) < 8 ? 2ull : 0) : 0);
+            /* SPLAT_AUTOWALK_SIDE=<s>: first walk right that long (off the path: a fall, for the death count), then forward */
+            static int side = -2; static unsigned on_fr;
+            if (side == -2) { const char *e = getenv("SPLAT_AUTOWALK_SIDE"); side = e && *e ? atoi(e) : 0; }
+            if (!on) on_fr = fr;
+            int sideways = on && side > 0 && fr - on_fr < (unsigned)side * 60;
+            hid_force_pad(on, sideways ? 32767 : 0, sideways ? 0 : 32767, on ? (1ull << 9) | (!sideways && (fr % 30) < 8 ? 2ull : 0) : 0);
         }
     }
     {   /* test aid SPLAT_SCENE_REQUEST_TEST=<seconds>:<scene>[:<map>]: once, that long into the first other scene */

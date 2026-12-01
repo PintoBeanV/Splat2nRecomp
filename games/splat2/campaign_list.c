@@ -144,7 +144,16 @@ static int level_key(const Camp *c, int i, const char *what) {
 }
 static int level_cleared(const Camp *c, int i) { return level_key(c, i, "cleared") != 0; }
 static struct { char mod[64], id[64], map[64]; } g_last;      /* the level the kettle started (for the clear) */
-void splat2_campaign_cleared(unsigned frames, unsigned pickups) {
+/* deaths: every death adds to <map>.deaths (all attempts); a clear keeps the fewest in one run in <map>.fewest_deaths */
+void splat2_campaign_died(void) {
+    if (!g_last.map[0]) return;
+    char p[MAX_PATH], key[96], val[24];
+    tracker_path_mod(g_last.mod, p, sizeof p);
+    { char dir[MAX_PATH]; snprintf(dir, sizeof dir, "%s", p); char *s = strrchr(dir, '\\'); if (s) { *s = 0; CreateDirectoryA(dir, NULL); } }
+    snprintf(key, sizeof key, "%s.deaths", g_last.map);
+    snprintf(val, sizeof val, "%u", GetPrivateProfileIntA(g_last.id, key, 0, p) + 1); WritePrivateProfileStringA(g_last.id, key, val, p);
+}
+void splat2_campaign_cleared(unsigned frames, unsigned pickups, unsigned deaths) {
     if (!g_last.map[0]) return;
     char p[MAX_PATH], key[96], val[24];
     tracker_path_mod(g_last.mod, p, sizeof p);
@@ -153,9 +162,12 @@ void splat2_campaign_cleared(unsigned frames, unsigned pickups) {
     snprintf(key, sizeof key, "%s.best_frames", g_last.map);
     unsigned old = GetPrivateProfileIntA(g_last.id, key, 0, p);
     if (frames && frames != 0xffffffffu && (!old || frames < old)) { snprintf(val, sizeof val, "%u", frames); WritePrivateProfileStringA(g_last.id, key, val, p); }
+    snprintf(key, sizeof key, "%s.fewest_deaths", g_last.map);
+    unsigned fewest = GetPrivateProfileIntA(g_last.id, key, -1, p);
+    if (deaths < fewest) { snprintf(val, sizeof val, "%u", deaths); WritePrivateProfileStringA(g_last.id, key, val, p); }
     if (pickups & 1) { snprintf(key, sizeof key, "%s.scroll", g_last.map); WritePrivateProfileStringA(g_last.id, key, "1", p); }
     if (pickups & 2) { snprintf(key, sizeof key, "%s.sardinium", g_last.map); WritePrivateProfileStringA(g_last.id, key, "1", p); }
-    printf("campaign: tracker %s [%s] %s cleared (time %u, best before %u, pickups %u)\n", p, g_last.id, g_last.map, frames, old, pickups); fflush(stdout);
+    printf("campaign: tracker %s [%s] %s cleared (time %u, best before %u, pickups %u, deaths %u)\n", p, g_last.id, g_last.map, frames, old, pickups, deaths); fflush(stdout);
 }
 
 /* ------------------------------------------------------------------ the game's level card (tools/42 -> cache\ui\levelcard)

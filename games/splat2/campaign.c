@@ -21,7 +21,8 @@ static char g_level[64];      /* the level the kettle started (empty: none) */
 
 int splat2_campaign_choose(char *out, int n);     /* campaign_list.c: waits for the player's choice */
 int splat2_campaign_next(char *out, int n);       /* campaign_list.c: the level list again after a level (hub-less) */
-void splat2_campaign_cleared(unsigned frames, unsigned pickups);      /* campaign_list.c: writes the tracker */
+void splat2_campaign_cleared(unsigned frames, unsigned pickups, unsigned deaths);      /* campaign_list.c: writes the tracker */
+void splat2_campaign_died(void);
 unsigned char *splat2_save_live(void);
 
 /* ---------------------------------------------------------------- level clears (2026-11-30, E046)
@@ -37,6 +38,26 @@ static volatile int g_watch;               /* a level started from the kettle an
 static volatile int g_cleared;             /* that level was cleared (the goal sequence started) */
 static volatile int g_after;               /* back to the hub from a hub-less campaign's level: its list comes next */
 static volatile unsigned g_frames;         /* game frames since the level started */
+/* deaths (2026-11-30): the mission sequence object's own states (registered in f_7100ef2xxx, names "State::cPlayerDie",
+ * "State::cPlayerFall"; function pointers at 0x7102d2a228.. by relocation): splatted = cPlayerDie (slot 5, update 0x7100ef39a0),
+ * fell off = cPlayerFall (slot 6, update 0x7100ef39b4; slot 4 0x7100ef37c0 is cProgress, normal play). Both are called through the state table (indirect), so they are hooked by
+ * address; one death = one run of frames in which either state runs. */
+#define DIE_UPDATE  0x7100ef39a0ull
+#define FALL_UPDATE 0x7100ef39b4ull
+static volatile unsigned g_deaths, g_dead_last; static volatile int g_dead_seen;
+static void (*g_die_prev)(Ctx *c), (*g_fall_prev)(Ctx *c);
+static void dead_mark(const char *how) {
+    if (!g_watch) return;
+    unsigned f = g_frames;
+    int again = g_dead_seen && f <= g_dead_last + 2;
+    g_dead_seen = 1; g_dead_last = f;
+    if (again) return;
+    g_deaths++;
+    printf("campaign: death %u in %s (%s, frame %u)\n", g_deaths, g_level, how, f); fflush(stdout);
+    splat2_campaign_died();
+}
+static void die_hook(Ctx *c) { dead_mark("splatted"); g_die_prev(c); }
+static void fall_hook(Ctx *c) { dead_mark("fell"); g_fall_prev(c); }
 static void goal_probe(Ctx *c, uint64_t target) {
     (void)target;
     if (!g_watch || !g_level[0]) return;
@@ -47,8 +68,8 @@ static void goal_probe(Ctx *c, uint64_t target) {
      * bit 1 (sardinium) from [obj+1201] || [obj+1306] (this object; 1200.. = got in this run, 1305.. = got earlier) */
     const uint8_t *q = (const uint8_t *)(uintptr_t)o;
     unsigned pick = ((q[1200] || q[1305]) ? 1u : 0u) | ((q[1201] || q[1306]) ? 2u : 0u);
-    printf("campaign: goal reached in %s: cleared, %u frames, scroll %u sardinium %u\n", g_level, g_frames, pick & 1, pick >> 1); fflush(stdout);
-    splat2_campaign_cleared(g_frames, pick);
+    printf("campaign: goal reached in %s: cleared, %u frames, scroll %u sardinium %u, deaths %u\n", g_level, g_frames, pick & 1, pick >> 1, g_deaths); fflush(stdout);
+    splat2_campaign_cleared(g_frames, pick, g_deaths);
 }
 /* research aid (SPLAT_CLEARDIAG=1): the goal sequence's frame counter at its start and end */
 static void leave_diag(Ctx *c, uint64_t target) {
@@ -61,7 +82,7 @@ static void show_level(void), show_end(void);      /* E044, below */
 static void start_level(const char *map) {
     snprintf(g_level, sizeof g_level, "%s", map);
     show_level();
-    g_frames = 0; g_cleared = 0; g_after = 0; g_watch = 1;
+    g_frames = 0; g_cleared = 0; g_after = 0; g_deaths = 0; g_dead_seen = 0; g_watch = 1;
 }
 void splat2_campaign_saved(const unsigned char *d, size_t n) { (void)d; (void)n; }      /* save_snap.c hook: unused now */
 
@@ -386,6 +407,9 @@ void splat2_campaign_init(void) {
     { void splat2_campaign_font(void); splat2_campaign_font(); }      /* campaign_list.c: the game's font for the picker's cards */
     g_cardlog = getenv("SPLAT_CARDLOG") != NULL;
     display_init();      /* E044 */
+    g_die_prev = rt_hook_indirect(DIE_UPDATE, die_hook);      /* deaths */
+    g_fall_prev = rt_hook_indirect(FALL_UPDATE, fall_hook);
+    if (!g_die_prev || !g_fall_prev) { printf("campaign: death states not found (deaths not counted)\n"); fflush(stdout); }
     rt_set_call_probe(GOAL_STATE_LR, getenv("SPLAT_CLEARDIAG") ? leave_diag : goal_probe);      /* level clears (campaign trackers) */
     if (getenv("SPLAT_CARD_OFF")) return;
     rt_set_call_probe(LOOKUP_PROBE_LR, lookup_probe);
