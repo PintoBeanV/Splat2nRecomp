@@ -79,7 +79,20 @@ static size_t aes_cbc(int enc, void *dst, size_t dst_size, const void *key, size
     return out;
 }
 /* (void *dst, size_t dstSize, const void *key, size_t keySize, const void *iv, size_t ivSize, const void *src, size_t srcSize) -> bytes */
-static void c_aes_dec(Ctx *c) { RET(aes_cbc(0, P(0), A1, P(2), A3, P(4), A5, P(6), A7)); }
+/* RT_DUMP_DECRYPT=1 (diagnostic, game-agnostic): every decrypted result of 4 KB or more is written to
+ * cache/decrypted/<n>_<size>.bin, so tools can read data files that are stored encrypted (the user's own copy). */
+static void dump_decrypted(const void *p, size_t n) {
+    static int on = -1; static volatile LONG seq;
+    if (on < 0) on = getenv("RT_DUMP_DECRYPT") != NULL;
+    if (!on || !p) return;
+    CreateDirectoryA("cache", NULL); CreateDirectoryA("cache\\decrypted", NULL);
+    { FILE *l = fopen("cache\\decrypted\\calls.txt", "a"); if (l) { const unsigned char *b = (const unsigned char *)p;
+      fprintf(l, "%zu %02x%02x%02x%02x%02x%02x%02x%02x\n", n, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]); fclose(l); } }
+    if (n < 4096) return;
+    char path[96]; snprintf(path, sizeof path, "cache\\decrypted\\%03ld_%zu.bin", InterlockedIncrement(&seq), n);
+    FILE *f = fopen(path, "wb"); if (f) { fwrite(p, 1, n, f); fclose(f); }
+}
+static void c_aes_dec(Ctx *c) { void *dst = P(0); size_t n = (size_t)A7; RET(aes_cbc(0, dst, A1, P(2), A3, P(4), A5, P(6), A7)); dump_decrypted(dst, n); }
 static void c_aes_enc(Ctx *c) { RET(aes_cbc(1, P(0), A1, P(2), A3, P(4), A5, P(6), A7)); }
 /* nn::crypto::detail::AesImpl<16> (AES-128 block primitive, used by the game's own CTR/CMAC code): the raw key is kept
  * at +0 of the guest object (the real one holds the expanded round keys, 176+ bytes, so 16 always fits). */
