@@ -260,7 +260,9 @@ struct Screen {
     ID2D1Bitmap *glyph[GL_N] = {}, *weapon[9] = {}, *weapon_off[9] = {}, *cake = NULL, *thang = NULL, *tram = NULL, *oct_logo = NULL;
     HWND hwnd = NULL;
     int sel = 0; float scroll = 0, sel_anim[64] = {};
-    int kettle = 0;                                      // debug: right-click / K = start in the campaign kettle
+    int kettle = 0;                                      // start in the campaign kettle (start menu)
+    int start = 0;                                       // start menu choice: 0 = as saved, 1 Octo Canyon, 2 Deepsea Metro, 3 kettle
+    int menu = 0, menu_sel = 0;                          // right-click / K: the start menu is open
     int naming = 0, skip_char = 0; char newname[40] = ""; char msg[96] = ""; double msg_until = 0;
     double t = 0, chosen_at = -1; int chosen = -1;
     bool pad = false; float scale = 1, ox = 0, oy = 0;
@@ -545,10 +547,12 @@ void draw_footer() {
         text(lab[i], x, y - 10, 300, AL_L, true, 24, D2D1::ColorF(1, 1, 1, 1), true);
         x += text_w(wl, true, 24) + 44;
     }
+    if (!S.naming) text(S.pad ? "X: start in..." : "Right-click / K: start in...", x, y - 2, 360, AL_L, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
     text("Splat2PC", W - 260, y - 2, 200, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
     if (S.msg[0] && S.t < S.msg_until) text(S.msg, 0, LIST_BOT - 6, W, AL_C, true, 20, c4(YELLOW), true);
 }
 
+void draw_menu();
 void draw() {
     S.rt->BeginDraw();
     S.rt->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -560,6 +564,7 @@ void draw() {
     draw_card(S.sel);                                    // the chosen one on top (it is bigger)
     draw_bands();
     draw_footer();
+    if (S.menu) draw_menu();
     if (S.chosen_at >= 0) {                              // ink wipe from the card, then the game starts
         float k = (float)((S.t - S.chosen_at) / 0.55);
         float r = k * k * 1600, cx = LIST_X + CARD_W / 2, cy = card_y(S.chosen) + card_h(S.chosen) / 2;
@@ -584,12 +589,49 @@ void activate() {
     }
     S.chosen = S.sel; S.chosen_at = S.t;
 }
-void kettle_start() {                                    // debug: an existing save, straight into the campaign kettle
-    if (S.chosen_at >= 0 || S.naming) return;
-    if (g_slot[S.sel].is_new) { say("Kettle start: pick an existing save"); return; }
+/* the start menu (user 2026-11-30): right-click / K on a save = load into Octo Canyon, the Deepsea Metro or the campaign
+ * kettle. A place the save has not reached yet is greyed out (its reason shows when chosen). */
+const char *const MENU_LAB[3] = {"Octo Canyon", "Deepsea Metro", "Campaign Kettle"};
+const char *start_block(const Slot &s, int i) {          // NULL = this save can start there
+    if (i == 0 && s.stat[ST_ZAPFISH][0] && !(s.canyon || atoi(s.stat[ST_KETTLES]) > 0 || atoi(s.stat[ST_ZAPFISH]) > 0)) return "Enter Octo Canyon from the Plaza once first";
+    if (i == 1 && s.stat[ST_STATIONS][0] && !(atoi(s.stat[ST_STATIONS]) > 0 || !_stricmp(s.stat[ST_LAST], "metro"))) return "Start the Octo Expansion from the Plaza once first";
     // E046 (user 2026-11-30): a save that never reached Octo Canyon has no campaign kettle there to come back out of
-    if (!g_slot[S.sel].canyon) { say("Kettle start: enter Octo Canyon with this save once first"); return; }
-    S.kettle = 1; activate();
+    if (i == 2 && !s.canyon) return "Enter Octo Canyon with this save once first";
+    return NULL;
+}
+const float MENU_W = 330, MENU_ROW = 54;
+float menu_x() { return LIST_X + CARD_W - MENU_W - 24; }
+float menu_y() { return card_y(S.sel) + 22; }
+int menu_at(float x, float y) {
+    if (x < menu_x() || x > menu_x() + MENU_W) return -1;
+    int r = (int)floorf((y - menu_y() - 12) / MENU_ROW);
+    return r >= 0 && r < 3 ? r : -1;
+}
+void kettle_start() {                                    // right-click / K: open the start menu on the selected save
+    if (S.chosen_at >= 0 || S.naming) return;
+    if (g_slot[S.sel].is_new) { say("Pick an existing save for the start menu"); return; }
+    S.menu = 1; S.menu_sel = 0;
+    for (int i = 0; i < 3; i++) if (!start_block(g_slot[S.sel], i)) { S.menu_sel = i; break; }
+}
+void menu_choose(int i) {
+    if (i < 0 || i > 2) return;
+    const char *why = start_block(g_slot[S.sel], i);
+    if (why) { say(why); return; }
+    S.menu = 0; S.start = i + 1; S.kettle = i == 2; activate();
+}
+void draw_menu() {
+    float x = menu_x(), y = menu_y(), h = 3 * MENU_ROW + 24;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + MENU_W, y + h), 16, 16);
+    D2D1_ROUNDED_RECT sh = rr; sh.rect.left += 6; sh.rect.top += 8; sh.rect.right += 6; sh.rect.bottom += 8;
+    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.5f)); S.rt->FillRoundedRectangle(sh, S.br);
+    S.br->SetColor(c4(BG, 0.96f)); S.rt->FillRoundedRectangle(rr, S.br);
+    S.br->SetColor(c4(g_slot[S.sel].ink)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    for (int i = 0; i < 3; i++) {
+        float ry = y + 12 + i * MENU_ROW;
+        bool on = i == S.menu_sel, ok = !start_block(g_slot[S.sel], i);
+        if (on) { S.br->SetColor(c4(g_slot[S.sel].ink, 0.85f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + 10, ry, x + MENU_W - 10, ry + MENU_ROW - 6), 10, 10), S.br); }
+        otext(MENU_LAB[i], x + 26, ry + 8, MENU_W - 40, AL_L, true, 24, D2D1::ColorF(1, 1, 1, ok ? 1.0f : 0.35f));
+    }
 }
 void back() {
     if (S.chosen_at >= 0) return;
@@ -617,6 +659,14 @@ void poll_pad(double now) {
     if (b & 0x0001) b |= 0x0004; if (b & 0x0002) b |= 0x0008;          /* d-pad up / down = previous / next */
     if (b != prev && b) S.pad = true;
     WORD down = b & ~prev;
+    if (S.menu) {                                        // the start menu: up / down, A choose, B close
+        if (down & 0x0004) S.menu_sel = (S.menu_sel + 2) % 3;
+        if (down & 0x0008) S.menu_sel = (S.menu_sel + 1) % 3;
+        if (down & 0x1000) menu_choose(S.menu_sel);
+        if (down & 0x2000) S.menu = 0;
+        prev = b; return;
+    }
+    if (down & 0x4000) kettle_start();                   // X: the start menu
     if (down & 0x1000) activate();                       // A
     if (down & 0x2000) back();                           // B
     if (down & 0x8000) { if (!S.naming && !g_slot[S.sel].is_new) { S.sel = g_nslot - 1; } activate(); }      // Y: new save
@@ -634,6 +684,14 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SIZE: if (S.hrt) S.hrt->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l))); return 0;
     case WM_KEYDOWN:
         S.pad = false;
+        if (S.menu) {                                    // the start menu
+            if (w == VK_UP || w == 'W') S.menu_sel = (S.menu_sel + 2) % 3;
+            else if (w == VK_DOWN || w == 'S') S.menu_sel = (S.menu_sel + 1) % 3;
+            else if (w == VK_RETURN || w == VK_SPACE) menu_choose(S.menu_sel);
+            else if (w >= '1' && w <= '3') menu_choose((int)(w - '1'));
+            else if (w == VK_ESCAPE || w == 'K') S.menu = 0;
+            return 0;
+        }
         if (w == VK_UP || w == VK_LEFT || (!S.naming && (w == 'W' || w == 'A'))) move(-1);
         else if (w == VK_DOWN || w == VK_RIGHT || (!S.naming && (w == 'S' || w == 'D'))) move(1);
         else if (w == VK_RETURN || (!S.naming && w == VK_SPACE)) activate();
@@ -642,10 +700,16 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (!S.naming && w == 'N') { S.sel = g_nslot - 1; activate(); S.skip_char = 1; }
         return 0;
     case WM_CHAR: if (S.skip_char) S.skip_char = 0; else key_char((unsigned)w); return 0;      /* skip: the N that opened the name box */
-    case WM_MOUSEMOVE: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y); int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) S.sel = c; S.pad = false; return 0; }
-    case WM_LBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y); int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
-    case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y); int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) { S.sel = c; kettle_start(); } return 0; }
-    case WM_MOUSEWHEEL: move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+    case WM_MOUSEMOVE: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
+        if (S.menu) { int r = menu_at(x, y); if (r >= 0) S.menu_sel = r; S.pad = false; return 0; }
+        int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) S.sel = c; S.pad = false; return 0; }
+    case WM_LBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
+        if (S.menu) { int r = menu_at(x, y); if (r >= 0) menu_choose(r); else S.menu = 0; return 0; }
+        int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
+    case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
+        if (S.menu) { S.menu = 0; return 0; }
+        int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) { S.sel = c; kettle_start(); } return 0; }
+    case WM_MOUSEWHEEL: if (S.menu) { S.menu_sel = (S.menu_sel + (GET_WHEEL_DELTA_WPARAM(w) > 0 ? 2 : 1)) % 3; return 0; } move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -671,6 +735,7 @@ int shot(const char *path) {                             // test aid: render off
         make_resources(); fit((int)W, (int)H);
         const char *e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? atoi(e) % (g_nslot ? g_nslot : 1) : 0;
         e = getenv("SPLAT_PICKER_NAME"); if (e && g_slot[S.sel].is_new) { S.naming = 1; snprintf(S.newname, sizeof S.newname, "%s", e); }
+        e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.menu = 1; S.menu_sel = atoi(e) - 1; }      /* the start menu open, that row lit */
         e = getenv("SPLAT_PICKER_TIME"); double tt = e ? atof(e) : 1.2;
         for (S.t = 0; S.t < tt; S.t += 1 / 60.0) update(1 / 60.0);
         draw();
@@ -693,6 +758,8 @@ int shot(const char *path) {                             // test aid: render off
 
 // The chosen slot's folder name (saves\<name>), or NULL when the player closed the screen.
 extern "C" int splat2_save_picker_kettle(void) { return S.kettle; }
+// The start menu's choice: 1 Octo Canyon (World), 2 Deepsea Metro (CentralOcta), 3 campaign kettle; 0 = as the save left off.
+extern "C" int splat2_save_picker_start(void) { return S.start; }
 extern "C" const char *splat2_save_picker(void) {
     static char result[48];
     load_art();

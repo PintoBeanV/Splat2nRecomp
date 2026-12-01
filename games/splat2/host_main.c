@@ -46,11 +46,18 @@ int main(int argc, char **argv) {
             if (!slot || !slot[0]) return 0;
             char e[80]; snprintf(e, sizeof e, "SPLAT_SAVE=%s", slot); _putenv(e);
             SetEnvironmentVariableA("SPLAT_SAVE", slot);     /* also for a Testing-tab restart (child process) */
-            int splat2_save_picker_kettle(void);
-            if (splat2_save_picker_kettle()) {      /* debug (right-click / K on a save): straight into the campaign kettle */
-                _putenv("SPLAT_SCENE=Mission"); _putenv("SPLAT_SCENE_MAP=Fld_CampaignKettle_Msn");
-                SetEnvironmentVariableA("SPLAT_SCENE", "Mission"); SetEnvironmentVariableA("SPLAT_SCENE_MAP", "Fld_CampaignKettle_Msn");
-                printf("save picker: debug start in the campaign kettle\n");
+            int splat2_save_picker_start(void);
+            /* the save's start menu (right-click / K / X): Octo Canyon (the Plaza manhole arrival), the Deepsea Metro
+             * (central station) or the campaign kettle */
+            static const char *const sc[4][2] = {{NULL, NULL}, {"World", "Fld_World01_Wld"}, {"CentralOcta", "Fld_CentralStation00_Octa_OctCnt"},
+                                                 {"Mission", "Fld_CampaignKettle_Msn"}};
+            int st = splat2_save_picker_start();
+            if (st >= 1 && st <= 3) {
+                char a[96], b[96];
+                snprintf(a, sizeof a, "SPLAT_SCENE=%s", sc[st][0]); snprintf(b, sizeof b, "SPLAT_SCENE_MAP=%s", sc[st][1]);
+                _putenv(a); _putenv(b);
+                SetEnvironmentVariableA("SPLAT_SCENE", sc[st][0]); SetEnvironmentVariableA("SPLAT_SCENE_MAP", sc[st][1]);
+                printf("save picker: start in %s (%s)\n", sc[st][0], sc[st][1]);
             }
         }
     }
