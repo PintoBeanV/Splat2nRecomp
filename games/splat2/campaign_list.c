@@ -15,6 +15,8 @@
  *     name=        card title (default: the map name without Fld_ / _Msn)
  *     colour=      card colour as above (default: the campaign's; a game map: its own area colour)
  *     picture=     card picture: the game's level pictures 1-33 (default: a game map's own; none for new maps)
+ *   mods\<Mod>\level_options.ini (written by the Level Editor's Level options, 2026-12-01): [<map>] with name=,
+ *     colour= and picture= as above. A level's own campaign.ini keys win; what they leave out comes from here.
  * Trackers (read here for in_order; written once level clears are detected): <save slot>\trackers\<Mod>_Trackers.ini,
  *   section = campaign folder, keys <map>.cleared / .best_frames / .scroll / .sardinium (campaign.c sees the clear).
  * The picker: runtime card chooser (menu_pick_wait) on the thread that asked for the kettle's map, so the game waits
@@ -58,6 +60,22 @@ static void pretty_map(const char *map, char *out, int n) {      /* Fld_EasyHide
     int L = z && z > a ? (int)(z - a) : (int)strlen(a);
     snprintf(out, n, "%.*s", L, a);
 }
+/* what a level's campaign.ini lines left out (have: 1 name, 2 colour, 4 picture), from its mod's level_options.ini */
+static void level_options(const char *camp_dir, Lvl *lv, int have) {
+    char path[MAX_PATH]; snprintf(path, sizeof path, "%s\\..\\..\\level_options.ini", camp_dir);
+    FILE *f = fopen(path, "rb"); if (!f) return;
+    char line[512]; int in = 0;
+    while (fgets(line, sizeof line, f)) {
+        trim(line);
+        if (line[0] == '[') { char *e = strchr(line, ']'); if (e) *e = 0; in = !_stricmp(line + 1, lv->map); continue; }
+        char *eq = strchr(line, '='); if (!in || !eq) continue;
+        *eq = 0; char *k = line, *v = eq + 1; trim(k); trim(v);
+        if (!_stricmp(k, "name") && !(have & 1) && *v) snprintf(lv->name, sizeof lv->name, "%s", v);
+        else if ((!_stricmp(k, "colour") || !_stricmp(k, "color")) && !(have & 2) && *v) { lv->rgb = parse_rgb(v, lv->rgb); lv->area = atoi(v) >= 1 && atoi(v) <= 5 ? atoi(v) : lv->area; }
+        else if (!_stricmp(k, "picture") && !(have & 4) && *v) lv->picture = atoi(v);
+    }
+    fclose(f);
+}
 static void load_one(const char *mod, const char *dir, const char *id) {
     char path[MAX_PATH]; snprintf(path, sizeof path, "%s\\campaign.ini", dir);
     FILE *f = fopen(path, "rb");
@@ -68,7 +86,7 @@ static void load_one(const char *mod, const char *dir, const char *id) {
     snprintf(c->mod, sizeof c->mod, "%s", mod); snprintf(c->id, sizeof c->id, "%s", id); snprintf(c->dir, sizeof c->dir, "%s", dir);
     snprintf(c->name, sizeof c->name, "%s", id);
     c->rgb = AREA_RGB[0];
-    char line[512]; Lvl *cur = NULL; int bad = 0;
+    char line[512]; Lvl *cur = NULL; int bad = 0; int have[MAX_LVL] = {0};
     while (fgets(line, sizeof line, f)) {
         trim(line);
         if (!line[0] || line[0] == ';' || line[0] == '#') continue;
@@ -81,10 +99,11 @@ static void load_one(const char *mod, const char *dir, const char *id) {
         if (!eq) { bad++; continue; }
         *eq = 0; char *k = line, *v = eq + 1; trim(k); trim(v);
         if (cur) {
+            int li = (int)(cur - c->lv);
             if (!_stricmp(k, "map")) snprintf(cur->map, sizeof cur->map, "%s", v);
-            else if (!_stricmp(k, "name")) snprintf(cur->name, sizeof cur->name, "%s", v);
-            else if (!_stricmp(k, "colour") || !_stricmp(k, "color")) { cur->rgb = parse_rgb(v, c->rgb); cur->area = atoi(v) >= 1 && atoi(v) <= 5 ? atoi(v) : 0; }
-            else if (!_stricmp(k, "picture")) cur->picture = atoi(v);
+            else if (!_stricmp(k, "name")) { snprintf(cur->name, sizeof cur->name, "%s", v); have[li] |= 1; }
+            else if (!_stricmp(k, "colour") || !_stricmp(k, "color")) { cur->rgb = parse_rgb(v, c->rgb); cur->area = atoi(v) >= 1 && atoi(v) <= 5 ? atoi(v) : 0; have[li] |= 2; }
+            else if (!_stricmp(k, "picture")) { cur->picture = atoi(v); have[li] |= 4; }
             else bad++;
         } else {
             if (!_stricmp(k, "name")) snprintf(c->name, sizeof c->name, "%s", v);
@@ -100,6 +119,7 @@ static void load_one(const char *mod, const char *dir, const char *id) {
     int w = 0;      /* levels without a map are dropped */
     for (int i = 0; i < c->nlv; i++) {
         if (!c->lv[i].map[0]) { bad++; continue; }
+        level_options(dir, &c->lv[i], have[i]);
         c->lv[w++] = c->lv[i];
     }
     c->nlv = w;
@@ -287,6 +307,15 @@ int splat2_campaign_has_list(void) { const Camp *c = last_camp(); return c && !c
  * area colour 1-5, picture 1-33 (0 = none) and name. 0 = no campaign level running. */
 int splat2_campaign_level_info(int *number, int *area, int *picture, char *name, int n) {
     const Camp *c = last_camp();
+    const char *ed = getenv("SPLAT_LEVEL_CARD");      /* Level Editor test run: "<colour 1-5>|<picture>|<name>" */
+    if (!c && ed && *ed) {
+        char buf[160]; snprintf(buf, sizeof buf, "%s", ed);
+        char *a = strchr(buf, '|'), *b = a ? strchr(a + 1, '|') : NULL; if (!a || !b) return 0;
+        *a = 0; *b = 0;
+        *number = 1; *area = atoi(buf); *picture = atoi(a + 1); snprintf(name, n, "%s", b + 1);
+        for (char *p = name, *o = name; ; p++) { if (p[0] == '\\' && p[1] == 'n') { *o++ = '\n'; p++; } else if (!(*o++ = *p)) break; }      /* "\n" = second line */
+        return 1;
+    }
     if (!c) return 0;
     for (int li = 0; li < c->nlv; li++) {
         const Lvl *lv = &c->lv[li];
@@ -296,6 +325,7 @@ int splat2_campaign_level_info(int *number, int *area, int *picture, char *name,
         *area = lv->area ? lv->area : st ? stage_area(st) : 1;
         *picture = lv->picture ? lv->picture : st;
         snprintf(name, n, "%s", lv->name[0] ? lv->name : gt && *gt ? gt : lv->map);
+        for (char *p = name, *o = name; ; p++) { if (p[0] == '\\' && p[1] == 'n') { *o++ = '\n'; p++; } else if (!(*o++ = *p)) break; }      /* "\n" = second line */
         return 1;
     }
     return 0;

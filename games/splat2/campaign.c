@@ -141,6 +141,11 @@ const char *splat2_campaign_return(const char *stage, const char *to_scene) {
 void splat2_campaign_frame(Ctx *c) {
     (void)c;
     if (g_watch) g_frames++;
+    /* Level Editor test run (SPLAT_LEVEL_CARD, 2026-12-01): its level card shows the level's own name, colour and
+     * picture, like a campaign level's: the message scan starts at once, the card data when the Mission starts */
+    static int ed_card = -1;
+    if (ed_card < 0) { const char *e = getenv("SPLAT_LEVEL_CARD"); ed_card = e && *e ? 1 : 0; if (ed_card) { void splat2_campaign_name_scan(void); splat2_campaign_name_scan(); } }
+    if (ed_card == 1 && !g_level[0]) { unsigned ms = 0; if (!_stricmp(splat2_scene_current(&ms), "Mission")) { ed_card = 2; show_level(); } }
     if (!g_after) return;
     unsigned ms = 0; const char *sc = splat2_scene_current(&ms);
     if (_stricmp(sc, "World")) { if (_stricmp(sc, "Mission")) g_after = 0; return; }

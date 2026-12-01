@@ -103,6 +103,13 @@ static uint32_t host_path_(const char *p, char *out, int *writable, PathInfo *pi
                 if (ov && *ov && snprintf(o, sizeof o, "%s\\%s", ov, rest) < (int)sizeof o) {
                     for (char *q = o; *q; q++) if (*q == '/') *q = '\\';
                     DWORD at = GetFileAttributesA(o);
+                    /* A new file (one this mount does not have) is only added to the base rom mount: else a probe like
+                     * "does the DLC have its own Message/CommonMsg_EUen?" says yes, and the game loads the base
+                     * file as a DLC pack (editor test: hint boxes stopped showing, E048, 2026-12-01). */
+                    if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY) && strcmp(g_mounts[i].ovl, "romfs")) {
+                        DWORD bt = GetFileAttributesA(out);
+                        if (bt == INVALID_FILE_ATTRIBUTES || (bt & FILE_ATTRIBUTE_DIRECTORY)) at = INVALID_FILE_ATTRIBUTES;
+                    }
                     if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) { rt_log("fs", "overlay: %s", o); strcpy(out, o); goto hooks; }
                 }
                 if (g_mounts[i].ovl[0]) {     /* F1 mod folders: a mod file wins; a folder only a mod has is used (game folders stay) */
