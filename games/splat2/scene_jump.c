@@ -198,6 +198,16 @@ static void reserve_probe(Ctx *c, uint64_t target) {
             if (g_map[0] && !getenv("SPLAT_SCENE_NOSTAGEREC")) { stage_record_set("jump"); g_rec_pending = 1; }
         } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
     }
+    if (!_stricmp(scene_name(id), "Mission")) {      /* the campaign kettle: its picker opens now; Back = the hub instead */
+        int splat2_campaign_reserve(const char *stage);
+        int w = scene_id("World");
+        if (w >= 0 && !splat2_campaign_reserve(stage_record_name())) {
+            printf("scene_jump: kettle left from its picker: Mission -> World\n"); fflush(stdout);
+            c->x[21] = (uint32_t)w; id = (uint32_t)w;
+            const char *dm = scene_default_map("World");      /* after a save-screen jump the hub must not get the jump's map (E045) */
+            if (g_map[0] && dm) { snprintf(g_map, sizeof g_map, "%s", dm); snprintf(g_map_full, sizeof g_map_full, "%s", dm); }
+        }
+    }
     g_in_mission = !_stricmp(scene_name(id), "Mission");
     {   /* after a jump, a later scene the game did not set a stage for asks for TestField00 too: give it that scene's own
          * map, not the jump's (E045, user 2026-11-30: back from a level after a save-screen kettle start, the hub loaded

@@ -333,12 +333,13 @@ int splat2_campaign_choose(char *out, int n) {
                 else { snprintf(k->badge, sizeof k->badge, "%d/%d cleared", cleared, c->nlv); k->locked = c->nlv == 0; }
                 k->rgb = c->rgb;
             }
-            ci = menu_pick_wait("Campaigns", "Back (choose a campaign to go on)", cards, g_nc, 0, MENU_PICK_GRID);
-            if (ci < 0) continue;      /* the kettle cannot be left from here yet: the game is already loading a level */
+            ci = menu_pick_wait("Campaigns", "Leave the kettle", cards, g_nc, 0, MENU_PICK_GRID);
+            if (ci < 0) { printf("campaign: picker: left the kettle"); puts(""); fflush(stdout); return 0; }      /* the hub instead (scene_jump reserve) */
         } else if (g_c[0].hub[0] || !g_c[0].nlv) { menu_popup("Campaign Kettle", "This campaign cannot be played yet (hub campaigns come later)."); return 0; }
         const Camp *c = &g_c[ci];
-        int li = pick_level(c, g_nc > 1 ? "Campaigns" : "Back (choose a level to go on)");
-        if (li == -2) continue;
+        int li = pick_level(c, g_nc > 1 ? "Campaigns" : "Leave the kettle");
+        if (li == -2 && g_nc > 1) continue;
+        if (li == -2) { printf("campaign: picker: left the kettle"); puts(""); fflush(stdout); return 0; }
         if (li < 0 || li >= c->nlv) continue;
         snprintf(out, n, "%s", c->lv[li].map);
         snprintf(g_last.mod, sizeof g_last.mod, "%s", c->mod); snprintf(g_last.id, sizeof g_last.id, "%s", c->id);

@@ -101,6 +101,23 @@ const char *splat2_campaign_kettle(const char *stage) {
     start_level(map);
     return g_level;
 }
+/* at the scene reserve (scene_jump.c): the kettle's Mission is about to load. The picker opens here, before the load,
+ * so Back on its first list can still leave (user 2026-11-30): 0 = leave (the reserve becomes the hub, and the player
+ * comes out of the kettle), 1 = go on (a level was chosen, or this is not a fresh kettle entry). */
+int splat2_campaign_reserve(const char *stage) {
+    if (!stage || _stricmp(stage, KETTLE_MAP) || g_level[0]) return 1;
+    const char *t = getenv("SPLAT_CAMPAIGN_TEST_MAP");
+    char map[64];
+    if (t && *t) snprintf(map, sizeof map, "%s", t);
+    else {
+        { void splat2_campaign_name_scan(void); splat2_campaign_name_scan(); }      /* E044 */
+        printf("campaign: kettle entered at the reserve (thread %lu): picker\n", GetCurrentThreadId()); fflush(stdout);
+        if (!splat2_campaign_choose(map, sizeof map)) return 0;
+    }
+    printf("campaign: kettle entered -> %s\n", map); fflush(stdout);
+    start_level(map);
+    return 1;
+}
 
 /* at a scene change: leaving the kettle's level for the hub -> the kettle's name, so the player comes out of it.
  * After a CLEAR in a hub-less campaign with several levels, the level list opens at the hub's first frame (still the
