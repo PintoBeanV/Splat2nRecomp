@@ -122,7 +122,10 @@ static void frame_hook(Ctx *c) {
             if (side == -2) { const char *e = getenv("SPLAT_AUTOWALK_SIDE"); side = e && *e ? atoi(e) : 0; }
             if (!on) on_fr = fr;
             int sideways = on && side > 0 && fr - on_fr < (unsigned)side * 60;
-            hid_force_pad(on, sideways ? 32767 : 0, sideways ? 0 : 32767, on ? (1ull << 9) | (!sideways && (fr % 30) < 8 ? 2ull : 0) : 0);
+            /* SPLAT_AUTOWALK_NOJUMP=1: walk only (no B, no ZR): what a player who just walks into a trigger zone does */
+            static int nojump = -1;
+            if (nojump < 0) { const char *e = getenv("SPLAT_AUTOWALK_NOJUMP"); nojump = e && *e == '1'; }
+            hid_force_pad(on, sideways ? 32767 : 0, sideways ? 0 : 32767, on && !nojump ? (1ull << 9) | (!sideways && (fr % 30) < 8 ? 2ull : 0) : 0);
         }
     }
     {   /* test aid SPLAT_SCENE_REQUEST_TEST=<seconds>:<scene>[:<map>]: once, that long into the first other scene */
