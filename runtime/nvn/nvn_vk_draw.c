@@ -619,7 +619,13 @@ static LONG64 g_rk_bytes[RK_N], g_rk_n[RK_N], g_rk_hit[RK_N], g_rk_hitb[RK_N], g
  * while none of its heap pages has been written (write-watch stamps, nvn_front_mem_refresh at each batch start) and the
  * ring has not wrapped. Memory outside the watched heap: the first cache only, as before. */
 int nvn_front_mem_refresh(void); uint64_t nvn_front_mem_stamp(const void *p, size_t n); uint64_t nvn_front_mem_stamp_now(void);
-static int g_rww = -1, g_rww_ok; static LONG64 g_rww_ref_tk, g_rww_stamp_tk;      /* time in the refresh / the stamp lookups */                   /* on; this batch's refresh worked */
+static int g_rww = -1, g_rww_ok, g_rww_need = 1; static long long g_rww_frame = -1; static LONG64 g_rww_ref_tk, g_rww_stamp_tk;      /* time in the refresh / the stamp lookups */                   /* on; this batch's refresh worked */
+/* 2026-12-01: guest memory written by the render thread inside a batch. A known range: its pages get a new stamp (cached
+ * ranges over it are copied again). An unknown one (compute landings, texel reads): no cross-batch cache for the rest of
+ * this batch, and the next batch refreshes even in once-a-frame mode (SPLAT_RING_WW=2). */
+void nvn_front_mem_touch(const void *p, size_t n);
+static void rww_wrote(uint64_t addr, uint64_t size) { if (g_rww_ok && addr && size) nvn_front_mem_touch(P(addr), (size_t)size); }
+static void rww_unknown(void) { g_rww_ok = 0; g_rww_need = 1; }
 #define WC_N 32768
 static struct { uint64_t addr, size, off, stamp; LONG64 wrap; } g_wc[WC_N];
 static void cb_ring_wrap(void);
@@ -2556,7 +2562,7 @@ static void cb_land(int midbatch) {                /* the GPU has finished every
     nvn_front_ccmp_landed();                       /* SSBU_COMPUTE_CMP: what the dispatches wrote is in guest memory now */
     g_cb_epoch++;
     g_tm[1] += tk() - t0;
-    R.gen++;                                       /* guest memory changed: ranges are streamed again */
+    R.gen++; rww_unknown();                        /* guest memory changed: ranges are streamed again */
 }
 static void cb_ring_wrap(void) { if (g_cb_pending) cb_land(0); else cb_masks(); }      /* after cmd_wait_all: the mask words in the ring are about to be reused */
 /* SSBU_VK_CBKEEP: a kept buffer's bytes go to guest memory and the entry is free (see the comment at g_cb_keep). The batch
@@ -2569,7 +2575,7 @@ static void cb_kept_land(CB *c, int cause) {
     c->state = 0; c->stale = c->dirty = 0; c->busy = c->touch ? R.serial + 2 : c->kserial; c->touch = 0;      /* touch: a draw of this batch names the buffer (buf_ref): it may be in the command buffer after the one being recorded */
     g_ck_land[cause]++;
     if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
-    R.gen++;                                       /* guest memory changed */
+    R.gen++; rww_unknown();                        /* guest memory changed */
     { LONG64 dt = tk() - t0; g_tm[1] += dt; g_ck_land_tk += dt; if (dt > g_ck_land_max) g_ck_land_max = dt; }
 }
 /* Round 16, SSBU_VK_CBASYNC (default 1; 0 = every landing reads the buffer itself): a kept buffer that was not dispatched
@@ -2612,7 +2618,7 @@ static void cb_land_finish(CB *c) {                /* state 4 and its copy has f
     cb_keep_back(c, (const uint8_t *)c->stg_mem.map);
     c->state = 0; c->stale = c->dirty = 0; c->busy = c->lserial > c->kserial ? c->lserial : c->kserial;
     if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
-    R.gen++;
+    R.gen++; rww_unknown();
     { LONG64 dt = tk() - t0; g_tm[1] += dt; g_ck_land_tk += dt; if (dt > g_ck_land_max) g_ck_land_max = dt; }
 }
 static void cb_land_force(CB *c, int cause) {      /* the bytes are needed in guest memory now */
@@ -4135,9 +4141,9 @@ static void exec(const Cmd *m, int depth) {
     case OP_BARRIER: if (a[0] & 0x10) nvn_front_barrier_texmem(); break;      /* ordering bits: every draw is recorded in order; feedback is handled at the draw */
     case OP_DISPATCH: { LONG64 t0 = tk(); compute_dispatch((uint32_t)a[0], (uint32_t)a[1], (uint32_t)a[2]); g_tm[2] += tk() - t0; break; }
     case OP_COPY_BUF_BUF: if (splat_passlog_on() && a[2] >= 4096) printf("splat_bcopy: draws so far %lld: buffer %llx -> %llx, %llu bytes\n", (long long)R.frame_draws, (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);      /* E037 */
-        CB_WHY(CBW_GCMD, a[0], a[2]); if (cb_gcmd_needs(a[0], a[2], a[1], a[2])) cb_sync(); if (g_cb_nkept) { cb_kept_range(a[0], a[2], 3); cb_kept_range(a[1], a[2], 3); } if (a[0] && a[1]) memmove(P(a[1]), P(a[0]), (size_t)a[2]); R.gen++; break;      /* guest memory is read / written: what compute wrote must be there (as OpenGL's compute_flush) */
-    case OP_UPDATE_UBO: CB_WHY(CBW_GCMD, a[0] + a[2], a[3]); if (cb_gcmd_needs(a[0] + a[2], a[3], 0, 0)) cb_sync(); if (g_cb_nkept) cb_kept_range(a[0] + a[2], a[3], 3); if (a[0]) memcpy((uint8_t *)P(a[0]) + a[2], blob, (size_t)a[3]); R.gen++; break;
-    case OP_CLEAR_BUF: CB_WHY(CBW_GCMD, a[0], a[1]); if (cb_gcmd_needs(a[0], a[1], 0, 0)) cb_sync(); if (g_cb_nkept) cb_kept_range(a[0], a[1], 3); if (a[0]) { uint32_t v = (uint32_t)a[2]; for (uint64_t i = 0; i + 4 <= a[1]; i += 4) memcpy((uint8_t *)P(a[0]) + i, &v, 4); } R.gen++; break;
+        CB_WHY(CBW_GCMD, a[0], a[2]); if (cb_gcmd_needs(a[0], a[2], a[1], a[2])) cb_sync(); if (g_cb_nkept) { cb_kept_range(a[0], a[2], 3); cb_kept_range(a[1], a[2], 3); } if (a[0] && a[1]) memmove(P(a[1]), P(a[0]), (size_t)a[2]); rww_wrote(a[1], a[2]); R.gen++; break;      /* guest memory is read / written: what compute wrote must be there (as OpenGL's compute_flush) */
+    case OP_UPDATE_UBO: CB_WHY(CBW_GCMD, a[0] + a[2], a[3]); if (cb_gcmd_needs(a[0] + a[2], a[3], 0, 0)) cb_sync(); if (g_cb_nkept) cb_kept_range(a[0] + a[2], a[3], 3); if (a[0]) memcpy((uint8_t *)P(a[0]) + a[2], blob, (size_t)a[3]); rww_wrote(a[0] + a[2], a[3]); R.gen++; break;
+    case OP_CLEAR_BUF: CB_WHY(CBW_GCMD, a[0], a[1]); if (cb_gcmd_needs(a[0], a[1], 0, 0)) cb_sync(); if (g_cb_nkept) cb_kept_range(a[0], a[1], 3); if (a[0]) { uint32_t v = (uint32_t)a[2]; for (uint64_t i = 0; i + 4 <= a[1]; i += 4) memcpy((uint8_t *)P(a[0]) + i, &v, 4); } rww_wrote(a[0], a[1]); R.gen++; break;
     case OP_CLEARCOLOR: {
         unsigned i = (unsigned)a[0] & 7, mask = (unsigned)a[2] & 15;
         if (!R.have_targets || R.render_off || (int)i >= R.ncol || !R.col[i].tex) break;
@@ -4219,7 +4225,7 @@ static void exec(const Cmd *m, int depth) {
         CB_WHY(CBW_TEX, a[3], 0); cb_sync();
         if (g_cb_nkept) cb_kept_all(3);
         read_region(t, &v, r, P(a[3]), (int64_t)a[5], (int64_t)a[6]);     /* PR #14 (xtlg511): the strides of its own command buffer */
-        R.gen++;                                  /* guest memory changed: ranges are streamed again */
+        R.gen++; rww_unknown();                   /* guest memory changed: ranges are streamed again */
         break;
     }
     case OP_COPY_TEX_TEX: {
@@ -4324,8 +4330,12 @@ static void vk_submit(void *arg) {
     if (g_in_fight) { g_tl_t0 = t0; g_tl_first = g_tl_last = 0; } else g_tl_t0 = 0;
     nvn_front_batch_begin();
     R.gen++;                                       /* guest memory may have changed since the last batch */
-    if (g_rww < 0) { const char *e = getenv("SPLAT_RING_WW"); g_rww = e && atoi(e); }      /* OFF by default (2026-11-29): title 8.7 -> 8.2 ms render cpu only; parked for the late perf pass */
-    { LONG64 tr = tk(); g_rww_ok = g_rww && nvn_front_mem_refresh(); g_rww_ref_tk += tk() - tr; }   /* SPLAT_RING_WW: which heap pages were written since the last batch */
+    if (g_rww < 0) { const char *e = getenv("SPLAT_RING_WW"); g_rww = e ? atoi(e) : 2; }      /* 2026-12-01: 2 (once a frame) by default: Tentakeel Outpost 35-47 -> 50-60 fps, vertex copies 16 -> 1 MB/frame; 0 = off, 1 = every batch */
+    {   /* SPLAT_RING_WW=1: refresh every batch; =2 (2026-12-01): once a frame (the first batch of each frame), or after the
+         * render thread wrote guest memory it could not name (rww_unknown). A refresh failure turns the cache off until the next. */
+        LONG64 tr = tk(); long long fr = nvn_front_frame_next();
+        if (g_rww == 1 || (g_rww == 2 && (fr != g_rww_frame || g_rww_need || !g_rww_ok))) { g_rww_ok = g_rww && nvn_front_mem_refresh(); g_rww_frame = fr; g_rww_need = 0; }
+        g_rww_ref_tk += tk() - tr; }   /* SPLAT_RING_WW: which heap pages were written since the last batch */
     if (g_scan_on) { LONG64 ts = tk(); Scan s; scan_begin(&s); for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s); g_tm[9] += tk() - ts; }      /* session 4: what this batch will need goes to the workers before it is replayed */
     { void nvn_front_racechk(const uint64_t *handles, int count, int phase); nvn_front_racechk(j->handles, j->count, 1);      /* round 18, TEST (SSBU_RACECHK) */
       for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);

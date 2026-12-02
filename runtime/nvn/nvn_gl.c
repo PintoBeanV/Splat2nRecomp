@@ -879,6 +879,16 @@ uint64_t nvn_front_mem_stamp(const void *p, size_t n) {
     return newest;
 }
 uint64_t nvn_front_mem_stamp_now(void) { return g_ww_stamp; }
+/* 2026-12-01 (SPLAT_RING_WW): the render thread itself wrote guest memory [p, p+n) inside a batch (buffer copy / update /
+ * clear): its pages get a new stamp NOW, so a range cached before the write is copied again (the write watch only tells
+ * at the next refresh). Render thread only. */
+void nvn_front_mem_touch(const void *p, size_t n) {
+    uint64_t hb = 0, hs = 0, a = (uint64_t)(uintptr_t)p; os_heap_range(&hb, &hs);
+    if (g_ww_off != 0 || !g_ww_tab || !n || a < hb || a >= hb + hs) return;
+    if (a + n > hb + hs) n = (size_t)(hb + hs - a);
+    uint64_t stamp = ++g_ww_stamp;
+    for (uint64_t pg = a >> 12, e = (a + n - 1) >> 12; pg <= e; pg++) ww_stamp_page(pg, stamp);
+}
 
 static void tex_upload_memory(Tex *t, const Fmt *f) {
     static uint8_t *tmp;
