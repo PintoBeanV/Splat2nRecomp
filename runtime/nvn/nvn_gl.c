@@ -534,6 +534,7 @@ static SRWLOCK g_tex_range_lock = SRWLOCK_INIT;
 static TexRange *g_tex_ranges;
 static size_t g_tex_range_count, g_tex_range_cap;
 static int g_tex_range_fallback;
+static size_t g_tex_range_dirty = (size_t)-1;      /* 2026-12-02: prefix maxima are recomputed lazily from here, at the next query (add/remove were 6 % of a game thread) */
 static uint64_t tex_range_end(uint64_t begin, uint64_t size) { return size > UINT64_MAX - begin ? UINT64_MAX : begin + size; }
 static size_t tex_range_lower(uint64_t addr) {
     size_t lo = 0, hi = g_tex_range_count;
@@ -566,7 +567,7 @@ static void tex_range_add(Tex *t) {
     size_t i = tex_range_lower(begin);
     memmove(g_tex_ranges + i + 1, g_tex_ranges + i, (g_tex_range_count - i) * sizeof *g_tex_ranges);
     g_tex_ranges[i].tex = t; g_tex_ranges[i].begin = begin; g_tex_ranges[i].end = tex_range_end(begin, t->storage);
-    g_tex_range_count++; tex_range_prefix(i);
+    g_tex_range_count++; if (i < g_tex_range_dirty) g_tex_range_dirty = i;
     ReleaseSRWLockExclusive(&g_tex_range_lock);
 }
 static void tex_range_remove(Tex *t) {
@@ -577,10 +578,10 @@ static void tex_range_remove(Tex *t) {
         if (g_tex_ranges[i].tex != t) continue;
         g_tex_range_count--;
         memmove(g_tex_ranges + i, g_tex_ranges + i + 1, (g_tex_range_count - i) * sizeof *g_tex_ranges);
-        tex_range_prefix(i);
+        if (i < g_tex_range_dirty) g_tex_range_dirty = i;
         break;
     }
-    if (!g_tex_range_count) { free(g_tex_ranges); g_tex_ranges = NULL; g_tex_range_cap = 0; }
+    if (!g_tex_range_count) { free(g_tex_ranges); g_tex_ranges = NULL; g_tex_range_cap = 0; g_tex_range_dirty = (size_t)-1; }
     ReleaseSRWLockExclusive(&g_tex_range_lock);
 }
 void nvn_label_set(uint64_t obj, const char *text);
@@ -4501,6 +4502,7 @@ static void texb_get_samples(Ctx *c) { RET(TB->samples); }
 static volatile LONG64 g_zombies_freed;
 static Tex **g_zomb; static int g_zomb_n, g_zomb_cap;      /* Splat2PC: finalized textures still alive (tex_finalize adds, tex_initialize ends them) */
 static SRWLOCK g_zomb_lock = SRWLOCK_INIT;
+static int texlog_on(void) { static int on = -1; if (on < 0) on = getenv("SPLAT_TEXLOG") != NULL; return on; }      /* 2026-12-02: getenv was 2-3 % of a game thread (every texture init / finalize) */
 static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
     if (hobj(A0, K_TEX)) gl_barrier();             /* perf 2026-11-28: a finalize of the texture here may still be queued (tex_finalize) */
     Tex *t = hnew(A0, K_TEX, sizeof *t);
@@ -4535,7 +4537,7 @@ static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
             for (int k = 0; k < 10 && !hit && fp && rt_readable(fp) && rt_readable(fp + 8); k++) { hit = *(uint64_t *)(uintptr_t)(fp + 8) == want; fp = *(uint64_t *)(uintptr_t)fp; }
             static volatile LONG nc; if (hit && InterlockedIncrement(&nc) <= 40) { printf("splat_texc: frame %lld init %llx %dx%d format 0x%x flags 0x%x mem %p storage %zx (from %llx)\n", nvn_front_frame_next(), (unsigned long long)A0, t->b.width, t->b.height, t->b.format, t->b.flags, (void *)t->mem, (size_t)t->storage, (unsigned long long)c->x[30]); fflush(stdout); } }
     }
-    if (getenv("SPLAT_TEXLOG") && ((t->b.width >= 960 && atoi(getenv("SPLAT_TEXLOG")) != -2) || (atoi(getenv("SPLAT_TEXLOG")) > 1 && t->b.width == atoi(getenv("SPLAT_TEXLOG"))) || (atoi(getenv("SPLAT_TEXLOG")) == -1 && t->b.flags != 0) || (atoi(getenv("SPLAT_TEXLOG")) == -2 && nvn_front_frame_next() > 5 && !(t->b.flags & 4) && t->b.width != 1920 && t->b.width != 480 && t->b.width != 960))) {      /* Splat2PC: big textures made (render targets), with the frame */
+    if (texlog_on() && ((t->b.width >= 960 && atoi(getenv("SPLAT_TEXLOG")) != -2) || (atoi(getenv("SPLAT_TEXLOG")) > 1 && t->b.width == atoi(getenv("SPLAT_TEXLOG"))) || (atoi(getenv("SPLAT_TEXLOG")) == -1 && t->b.flags != 0) || (atoi(getenv("SPLAT_TEXLOG")) == -2 && nvn_front_frame_next() > 5 && !(t->b.flags & 4) && t->b.width != 1920 && t->b.width != 480 && t->b.width != 960))) {      /* Splat2PC: big textures made (render targets), with the frame */
         static LONG n; if (InterlockedIncrement(&n) <= 200) printf("splat_tex: frame %lld init %llx %dx%d format 0x%x flags 0x%x mem %p (from %llx)\n", nvn_front_frame_next(), (unsigned long long)A0, t->b.width, t->b.height, t->b.format, t->b.flags, (void *)t->mem, (unsigned long long)c->x[30]);
     }
     tex_range_add(t);
@@ -4555,7 +4557,7 @@ static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
 typedef struct { uint64_t g; Tex *t; } TexFin;
 static void tex_finalize_do(uint64_t g, Tex *t) {
     if (!t || rd64(g) != (uint64_t)(uintptr_t)t || rd32(g + 8) != K_TEX) return;
-    if (getenv("SPLAT_TEXLOG") && ((t->b.width >= 960 && atoi(getenv("SPLAT_TEXLOG")) != -2) || (atoi(getenv("SPLAT_TEXLOG")) > 1 && t->b.width == atoi(getenv("SPLAT_TEXLOG"))) || (atoi(getenv("SPLAT_TEXLOG")) < 0 && t->b.flags != 0))) { static LONG n; if (InterlockedIncrement(&n) <= 200) printf("splat_tex: frame %lld finalize %llx %dx%d (from %llx)\n", nvn_front_frame_next(), (unsigned long long)g, t->b.width, t->b.height, 0ULL); }
+    if (texlog_on() && ((t->b.width >= 960 && atoi(getenv("SPLAT_TEXLOG")) != -2) || (atoi(getenv("SPLAT_TEXLOG")) > 1 && t->b.width == atoi(getenv("SPLAT_TEXLOG"))) || (atoi(getenv("SPLAT_TEXLOG")) < 0 && t->b.flags != 0))) { static LONG n; if (InterlockedIncrement(&n) <= 200) printf("splat_tex: frame %lld finalize %llx %dx%d (from %llx)\n", nvn_front_frame_next(), (unsigned long long)g, t->b.width, t->b.height, 0ULL); }
     wr32(g + 8, 0);
     if (g == t->guest) nvn_label_drop(g);
     if (!InterlockedExchange(&t->zombie, 1) && !t->dead) {
@@ -4572,7 +4574,13 @@ static void tex_finalize(Ctx *c) {
     Tex *t = hobj(A0, K_TEX);
     if (!t) return;
     if (!g_texfin_sync && gl_async_on() && g_async_pending) { TexFin f = {A0, t}; gl_post(job_tex_finalize, &f, sizeof f); return; }
-    gl_barrier();
+    /* 2026-12-02 (mission 2: this barrier was 7.6-8.6 ms/frame of the game thread waiting for the whole render queue): the
+     * finalize runs here on the game thread WITHOUT the barrier. Queued commands hold Tex* (hobj at record time), the record
+     * only becomes a zombie (the replay checks dead, not zombie; tex_initialize kills zombies with defer_free), and the guest
+     * write stays synchronous (E032). SPLAT_TEXFIN_BARRIER=1: wait for the queue first, as before. */
+    static int fin_barrier = -1;
+    if (fin_barrier < 0) fin_barrier = getenv("SPLAT_TEXFIN_BARRIER") && atoi(getenv("SPLAT_TEXFIN_BARRIER"));
+    if (fin_barrier) gl_barrier();
     tex_finalize_do(A0, t);
 }
 #define TEXGET(name, expr) static void name(Ctx *c) { Tex *t = hobj(A0, K_TEX); RET(t ? (expr) : 0); }
@@ -6356,7 +6364,19 @@ Tex *nvn_front_tex_first(void) { return g_all_tex; }
 void nvn_gl_memory_written(uint64_t addr, uint64_t size) {
     if (!size) return;
     uint64_t end = tex_range_end(addr, size);
-    AcquireSRWLockShared(&g_tex_range_lock);
+    int excl = g_tex_range_dirty != (size_t)-1;      /* stale prefix maxima: recompute and query under the exclusive lock */
+    if (excl) {
+        AcquireSRWLockExclusive(&g_tex_range_lock);
+        if (g_tex_range_dirty != (size_t)-1 && g_tex_range_dirty < g_tex_range_count) tex_range_prefix(g_tex_range_dirty);
+        g_tex_range_dirty = (size_t)-1;
+    } else {
+        AcquireSRWLockShared(&g_tex_range_lock);
+        if (g_tex_range_dirty != (size_t)-1) {      /* an add / remove came in between: as above */
+            ReleaseSRWLockShared(&g_tex_range_lock); AcquireSRWLockExclusive(&g_tex_range_lock); excl = 1;
+            if (g_tex_range_dirty != (size_t)-1 && g_tex_range_dirty < g_tex_range_count) tex_range_prefix(g_tex_range_dirty);
+            g_tex_range_dirty = (size_t)-1;
+        }
+    }
     if (g_tex_range_fallback) {
         for (Tex *t = g_all_tex; t; t = t->all_next)
             if (!t->dead && t->mem && (uint64_t)(uintptr_t)t->mem < end && addr < tex_range_end((uint64_t)(uintptr_t)t->mem, t->storage)) t->dirty = 1;
@@ -6366,7 +6386,7 @@ void nvn_gl_memory_written(uint64_t addr, uint64_t size) {
         for (size_t i = lo; i < g_tex_range_count && g_tex_ranges[i].begin < end; i++)
             if (g_tex_ranges[i].end > addr) g_tex_ranges[i].tex->dirty = 1;
     }
-    ReleaseSRWLockShared(&g_tex_range_lock);
+    if (excl) ReleaseSRWLockExclusive(&g_tex_range_lock); else ReleaseSRWLockShared(&g_tex_range_lock);
 }
 
 static const struct { const char *name; ImportFn fn; } k_nvn[] = {

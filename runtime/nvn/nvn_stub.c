@@ -73,8 +73,11 @@ void print_devinfo_summary(FILE *out) {
 typedef struct NvnObj { uint64_t key, memory, size, pool, offset, flags; int resv; struct NvnObj *next; } NvnObj;      /* resv: Splat2PC, memory is our VirtualAlloc (virtual pool) */
 static NvnObj *g_objs[4096];
 static SRWLOCK g_objs_lock = SRWLOCK_INIT;
+/* 2026-12-02: the high bits of a 64-bit multiply (the low 12 bits of (key >> 3) * odd depended only on the key's low bits:
+ * objects at regular strides shared a few buckets; nobj was 5-7 % of the game's render-submitting threads) */
+static inline unsigned nobj_hash(uint64_t key) { return (unsigned)(((key >> 3) * 0x9E3779B97F4A7C15ULL) >> 52); }
 static NvnObj *nobj(uint64_t key) {
-    unsigned h = (unsigned)((key >> 3) * 2654435761u) & 4095;
+    unsigned h = nobj_hash(key);
     AcquireSRWLockExclusive(&g_objs_lock);
     NvnObj *o = g_objs[h];
     while (o && o->key != key) o = o->next;
@@ -83,7 +86,7 @@ static NvnObj *nobj(uint64_t key) {
     return o;
 }
 static void nobj_drop(uint64_t key) {                                   /* the object is finalized: forget what it referred to */
-    unsigned h = (unsigned)((key >> 3) * 2654435761u) & 4095;
+    unsigned h = nobj_hash(key);
     AcquireSRWLockExclusive(&g_objs_lock);
     for (NvnObj **pp = &g_objs[h]; *pp; pp = &(*pp)->next)
         if ((*pp)->key == key) { NvnObj *o = *pp; *pp = o->next; free(o); break; }
