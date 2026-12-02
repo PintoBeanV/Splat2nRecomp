@@ -47,6 +47,7 @@ typedef struct Tex {
     uint64_t hash;
     uint64_t ww_seen; int ww_hashed;       /* write-watch stamp seen at the last look; hash is a full hash (see ww_newest) */
     uint32_t checked;
+    int prot_ix, prot_clean, prot_faults;  /* 2026-12-02 SPLAT_TEXPROT: write-protect entry (+1; 0 = none), clean checks in a row, faults */
     TexObj o;
     VNode *views;
     void *vk;                              /* the Vulkan back end's record of this texture (nvn_vk_draw.c: VTex), NULL until first used */

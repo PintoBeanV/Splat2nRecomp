@@ -193,6 +193,7 @@ static void fs_read(Ctx *c) {                                                   
     ov.Offset = (DWORD)A2; ov.OffsetHigh = (DWORD)(A2 >> 32);
     uint64_t total = 0, want = A4;
     uint8_t *buf = (uint8_t *)(uintptr_t)A3;
+    { void nvn_front_unprotect(const void *p, size_t n); nvn_front_unprotect(buf, (size_t)want); }      /* SPLAT_TEXPROT: ReadFile cannot write a protected page */
     while (want) {
         DWORD n = 0, chunk = want > 0x40000000 ? 0x40000000 : (DWORD)want;
         uint64_t off = A2 + total;

@@ -5959,7 +5959,14 @@ void nvn_front_list_why(uint64_t h, char *out, size_t n) {   /* diagnostics: why
 static volatile LONG g_step_shot;
 void nvn_front_shot_step(int step) { static int on = -1; if (on < 0) on = getenv("SSBU_SHOT_STEPS") != NULL; if (on) InterlockedExchange(&g_step_shot, step + 1); }
 int nvn_front_take_step_shot(void) { return g_step_shot ? (int)InterlockedExchange(&g_step_shot, 0) : 0; }
-void nvn_front_batch_begin(void) { g_serial++; }
+/* 2026-12-02 TEST, SPLAT_TEXCHECK=frame: texture memory is re-checked once per FRAME (and after every texture-memory barrier
+ * the game issues, NVN barrier bit 0x10) instead of at every batch. Default: every batch, as before. */
+void nvn_front_batch_begin(void) {
+    static int per_frame = -1; static long long last;
+    if (per_frame < 0) { const char *e = getenv("SPLAT_TEXCHECK"); per_frame = e && !_stricmp(e, "frame"); }
+    long long fr = nvn_front_frame_next();
+    if (!per_frame || fr != last) { last = fr; g_serial++; }
+}
 void nvn_front_barrier_texmem(void) { g_serial++; }
 /* 2026-11-29 (M003, games/splat2/prompt_font.c): game code that rewrites the texels of a texture the game made from a
  * file (the button-icon sheet when the player's device changes). Finds live textures of that size whose memory holds the
@@ -6027,8 +6034,85 @@ static int cputex_match(const Tex *t) {      /* SPLAT_CPUTEX_FORCE=<w>x<h> (logs
     static int fw = -1, fh; if (fw < 0) { fw = 0; const char *e = getenv("SPLAT_CPUTEX_FORCE"); if (!e) e = getenv("SPLAT_CPUTEX_LOG"); if (e) sscanf(e, "%dx%d", &fw, &fh); }
     return fw && (int)t->b.width == fw && (int)t->b.height == fh;
 }
+/* 2026-12-02, ON by default (SPLAT_TEXPROT=0: off): a CPU-side texture that stayed clean for several checks gets its pages write-protected
+ * instead of a GetWriteWatch per check (~300 calls, ~2 ms of the render thread per frame in mission 2). A write by anyone
+ * faults once: the handler opens the pages again and flags the entry; the next check re-reads the texture the old way
+ * (dirty: compared and uploaded again if changed). 3 faults: that texture is never protected again. Kernel writes (a
+ * ReadFile into guest memory) would fail instead of faulting: hle_fs.c calls nvn_front_unprotect first. Only textures whose
+ * memory starts on a page; the protected span may cover a little more than the texture (a false alarm, never a miss). */
+#define TP_MAX 4096
+static struct { uintptr_t lo, hi; volatile LONG hit; int used; const void *who; } g_tp[TP_MAX];
+static int g_tp_n, g_tp_on = -1; static SRWLOCK g_tp_lock = SRWLOCK_INIT; static uintptr_t g_tp_min = ~(uintptr_t)0, g_tp_max;
+static volatile LONG64 g_tp_faults, g_tp_prot, g_tp_skips, g_tp_hits;
+void nvn_front_texprot_report(void) { if (g_tp_on > 0) printf("splat_texprot: protected %lld, clean checks without a system call %lld, faults %lld, not protected (small or not plain memory) %lld%c", (long long)g_tp_prot, (long long)g_tp_hits, (long long)g_tp_faults, (long long)g_tp_skips, 10); }
+static int tp_open_range(uintptr_t lo, uintptr_t hi) {      /* every entry over [lo, hi): pages opened, flagged; caller holds the lock.
+                                                             * Entries share pages: opening one span opens every entry it touches, repeated
+                                                             * until no protected entry overlaps an opened span (none is left half open). */
+    int n = 0, more = 1;
+    while (more) {
+        more = 0;
+        for (int i = 0; i < g_tp_n; i++) if (g_tp[i].used && g_tp[i].lo < hi && lo < g_tp[i].hi) {
+            DWORD old; VirtualProtect((void *)g_tp[i].lo, g_tp[i].hi - g_tp[i].lo, PAGE_READWRITE, &old);
+            g_tp[i].used = 0; InterlockedExchange(&g_tp[i].hit, 1); n++; more = 1;
+            if (g_tp[i].lo < lo) lo = g_tp[i].lo; if (g_tp[i].hi > hi) hi = g_tp[i].hi;
+        }
+    }
+    return n;
+}
+static LONG CALLBACK tp_veh(EXCEPTION_POINTERS *x) {
+    if (x->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || x->ExceptionRecord->NumberParameters < 2 || x->ExceptionRecord->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t a = (uintptr_t)x->ExceptionRecord->ExceptionInformation[1];
+    if (a < g_tp_min || a >= g_tp_max) return EXCEPTION_CONTINUE_SEARCH;
+    AcquireSRWLockExclusive(&g_tp_lock);
+    int n = tp_open_range(a & ~(uintptr_t)4095, (a & ~(uintptr_t)4095) + 4096);
+    ReleaseSRWLockExclusive(&g_tp_lock);
+    if (!n) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement64(&g_tp_faults);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void nvn_front_unprotect(const void *p, size_t n) {      /* before a kernel write into guest memory (hle_fs.c ReadFile) */
+    uintptr_t lo = (uintptr_t)p, hi = lo + n;
+    if (g_tp_on <= 0 || !n || hi <= g_tp_min || lo >= g_tp_max) return;
+    AcquireSRWLockExclusive(&g_tp_lock); tp_open_range(lo, hi); ReleaseSRWLockExclusive(&g_tp_lock);
+}
+static void tp_try(Tex *t, const uint8_t *src) {      /* t was clean at this check: protect it after a few in a row */
+    if (g_tp_on < 0) { g_tp_on = !(getenv("SPLAT_TEXPROT") && !atoi(getenv("SPLAT_TEXPROT"))); if (g_tp_on) { AddVectoredExceptionHandler(1, tp_veh); printf("splat_texprot: on%c", 10); fflush(stdout); } }
+    if (!g_tp_on || t->prot_ix || t->prot_faults >= 3 || ++t->prot_clean < 4) return;
+    uintptr_t lo = (uintptr_t)src & ~(uintptr_t)4095, hi = ((uintptr_t)src + t->data_size + 4095) & ~(uintptr_t)4095;      /* whole pages: a neighbour's write is a false alarm */
+    if (t->data_size < 1024) { InterlockedIncrement64(&g_tp_skips); return; }
+    AcquireSRWLockExclusive(&g_tp_lock);
+    int i = 0; while (i < g_tp_n && g_tp[i].used) i++;
+    if (i < TP_MAX) {
+        DWORD old;
+        MEMORY_BASIC_INFORMATION mi; int plain = 1;      /* every page plain read-write memory, or already protected by one of our entries */
+        for (uintptr_t a = lo; a < hi && plain; a = (uintptr_t)mi.BaseAddress + mi.RegionSize) {
+            if (!VirtualQuery((void *)a, &mi, sizeof mi) || mi.State != MEM_COMMIT) { plain = 0; break; }
+            if (mi.Protect == PAGE_READWRITE) continue;
+            if (mi.Protect != PAGE_READONLY) { plain = 0; break; }
+            uintptr_t re = (uintptr_t)mi.BaseAddress + mi.RegionSize; if (re > hi) re = hi;      /* read-only: each page must be inside one of ours */
+            for (uintptr_t pg = a; pg < re && plain; pg += 4096) { int in = 0; for (int k = 0; k < g_tp_n && !in; k++) in = g_tp[k].used && g_tp[k].lo <= pg && pg < g_tp[k].hi; plain = in; }
+        }
+        if (!plain) { InterlockedIncrement64(&g_tp_skips); }
+        else if (VirtualProtect((void *)lo, hi - lo, PAGE_READONLY, &old)) {
+            if (0) {}
+            else {
+                g_tp[i].lo = lo; g_tp[i].hi = hi; g_tp[i].hit = 0; g_tp[i].used = 1; g_tp[i].who = t; if (i == g_tp_n) g_tp_n++;
+                if (lo < g_tp_min) g_tp_min = lo; if (hi > g_tp_max) g_tp_max = hi;
+                t->prot_ix = i + 1; InterlockedIncrement64(&g_tp_prot);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_tp_lock);
+}
 int nvn_front_tex_changed(Tex *t) {
     Fmt f;
+    if (t->prot_ix) {      /* SPLAT_TEXPROT: protected and not written: clean, no system call */
+        int i = t->prot_ix - 1;
+        if (!g_tp[i].hit && g_tp[i].used && g_tp[i].who == t && !t->dirty && !t->gpu_written) { InterlockedIncrement64(&g_tp_hits); t->checked = g_serial; return 0; }
+        if (g_tp[i].hit) t->prot_faults++;
+        t->prot_ix = 0; t->prot_clean = 0; t->dirty = 1;      /* written (or changed state): the old way, compared and uploaded again */
+        AcquireSRWLockExclusive(&g_tp_lock); if (g_tp[i].used && g_tp[i].who == t) tp_open_range(g_tp[i].lo, g_tp[i].hi); g_tp[i].hit = 0; ReleaseSRWLockExclusive(&g_tp_lock);
+    }
     if (cputex_match(t) && getenv("SPLAT_CPUTEX_WATCH")) { static int armed; if (!armed && t->uploaded && !t->gpu_written && !t->b.packaged && (!getenv("SPLAT_CPUTEX_FMT") || (int)t->b.format == (int)strtol(getenv("SPLAT_CPUTEX_FMT"), NULL, 0))) {      /* E037: not a GPU-written texture of that size */ armed = 1; void rt_watch_arm(uint64_t, uint64_t, int);
         uint64_t off = strtoull(getenv("SPLAT_CPUTEX_WATCH"), NULL, 0); rt_watch_arm((uint64_t)(uintptr_t)t->mem + off, 8192, 8);
         printf("splat_cputex: write watch armed on +0x%llx..+0x%llx (rt.log \"watch\")%c", (unsigned long long)off, (unsigned long long)off + 8192, 10); fflush(stdout); } }
@@ -6073,7 +6157,7 @@ int nvn_front_tex_changed(Tex *t) {
         else if (InterlockedIncrement(&nq) % 600 == 0) { printf("splat_cputex: frame %lld guest memory unchanged (600 more checks)%c", nvn_front_frame_next(), 10); fflush(stdout); }
     }
     if (newest) {
-        if (t->uploaded && !t->dirty && t->ww_hashed && newest <= t->ww_seen) { g_ww_clean++; pf_add(PF_TEXHASH, pf0); return 0; }
+        if (t->uploaded && !t->dirty && t->ww_hashed && newest <= t->ww_seen) { g_ww_clean++; pf_add(PF_TEXHASH, pf0); if (!t->b.packaged && !tex_pitch(&t->b)) tp_try(t, src); return 0; }
         t->ww_seen = newest;
         g_ww_dirty++;
     } else g_ww_unwatched++;

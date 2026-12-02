@@ -1123,6 +1123,9 @@ static void uc_note(Tex *t, int created, long long as0, LONG64 d, LONG64 bytes) 
     g_uc[c].n++; g_uc[c].tk += d; g_uc[c].bytes += bytes;
 }
 static volatile LONG g_in_fight;                   /* nvn_vk_m4.c (included further down) */
+static int g_psplit = -1;      /* SPLAT_PREPSPLIT=1: the texture-part timers below (off: ~18k clock reads per frame saved) */
+#define STK() (g_psplit > 0 ? tk() : 0)
+static LONG64 g_vtc[4];      /* 2026-12-02: vt_get split: change check ticks, upload ticks, checks, uploads */
 static VTex *vt_get2(Tex *t, int sync) {
     VTex *vt = t->vk;
     LONG64 tu0 = 0, ub0 = R.upload_bytes;
@@ -1194,7 +1197,9 @@ static VTex *vt_get2(Tex *t, int sync) {
         }
     }
     vt_check(vt);
-    if (sync && nvn_front_tex_changed(t)) {
+    LONG64 tc0 = STK(); int tch = sync && nvn_front_tex_changed(t); g_vtc[0] += STK() - tc0; g_vtc[2]++;
+    if (tch) {
+        tc0 = STK();
         if (!tu0) tu0 = tk();
         g_put_vt = vt;
         cmd_begin();
@@ -1220,6 +1225,7 @@ static VTex *vt_get2(Tex *t, int sync) {
         }
         if (!nvn_front_tex_read(t, vt->decode, vt_put)) { static int n; if (n++ < 20) printf("nvn_vk: texture %dx%d format 0x%x: its memory is not readable; not uploaded\n", t->b.width, t->b.height, t->b.format); }
         R.uploads++;
+        g_vtc[1] += STK() - tc0; g_vtc[3]++;
     }
     if (tu0 && !g_ta_inside) {                     /* made or read again at its use (a draw, a copy, a target): the frame pays */
         LONG64 d = tk() - tu0;
@@ -2226,12 +2232,16 @@ static VTex *depth_shadow(VTex *vt) {                  /* the copy of depth targ
 }
 /* The image view and sampler of one declared sampler of stage s. May end the pass (upload, layout change). */
 static const uint8_t *g_skip_mem[40]; static int g_nskip_mem;      /* E039: targets of skipped draws (e037_skip_note) */
+static LONG64 g_rsx[4];      /* 2026-12-02: resolve_sampler split (nvn_vk_prep line): handle lookup, vt_get, view + layout, sampler */
 static void resolve_sampler(int s, VStage *v, int i) {
+    if (g_psplit < 0) g_psplit = getenv("SPLAT_PREPSPLIT") && atoi(getenv("SPLAT_PREPSPLIT"));
+    LONG64 rs_t = STK();
     unsigned u = v->smp[i].unit;
     Tex *t = NULL;
     View view;
     SamplerParams sp;
     int r = u < 32 ? nvn_front_handle(R.tpool, R.spool, R.nvn_tex[s][u], &t, &view, &sp) : 0;
+    { LONG64 n_ = STK(); g_rsx[0] += n_ - rs_t; rs_t = n_; }
     if ((r & 1) && t && t->b.height == 1 && t->b.width <= 256 && t->b.format == 0x2e) { g_tiny_draw = R.frame_draws; g_tiny_frame = g_rframe; }
     if ((r & 1) && t && g_szf_w && t->b.width == g_szf_w && t->b.height == g_szf_h) { g_szf_draw = R.frame_draws; g_szf_frame = g_rframe; }      /* E037: size:WxH full log */      /* a 1-row RGBA32F texture (exposure, histogram); not small LUTs or 1x1 stand-ins */      /* Splat2PC: SPLAT_PASSLOG_FULL=tiny */
     DTexInfo *di = D.has_ckpt ? &g_dtex_info[g_ndtex] : NULL;      /* PR #32: for the device loss report, only with the markers on */
@@ -2256,7 +2266,9 @@ static void resolve_sampler(int s, VStage *v, int i) {
             static int nl; if (nl++ < 24) printf("splat_skipuse: frame %lld draw %lld: %s unit %u samples %dx%d f0x%x mem %p (a target of skipped draws), program #%d\n", (long long)g_rframe, (long long)R.frame_draws,
                 s == 0 ? "vertex" : "fragment", u, t->b.width, t->b.height, t->b.format, (void *)t->mem, R.prog[s] ? R.prog[s]->serial : -1);
             break; }
+        rs_t = STK();
         VTex *vt = vt_get(t);
+        { LONG64 n_ = STK(); g_rsx[1] += n_ - rs_t; rs_t = n_; }
         EView e;
         int attached = R.depth.tex == t, dim = v->smp[i].dim;
         for (int k = 0; k < R.ncol; k++) attached |= R.col[k].tex == t;
@@ -2295,7 +2307,9 @@ static void resolve_sampler(int s, VStage *v, int i) {
         } else { static int n; R.dummy_kind++;
             if (n < 3) printf("nvn_vk: (detail of the next line) frame %lld, program #%d, texture format 0x%x, %d x %d x %d, %d levels, draws so far with a dummy for a view-kind mismatch: %lld\n", (long long)nvn_front_frame_next(), R.prog[s] ? R.prog[s]->serial : -1, t->b.format, t->b.width, t->b.height, t->b.depth, nvn_front_tex_levels(t), (long long)R.dummy_kind);
             if (n++ < 20) printf("nvn_vk: texture unit %u of the %s stage: the shader declares view kind %d, the texture is kind %d (target %d, %d samples): a dummy is bound\n", u, s ? "fragment" : "vertex", dim, have, e.target, vt->samples); }
+        { LONG64 n_ = STK(); g_rsx[2] += n_ - rs_t; rs_t = n_; }
         if (r & 2) g_dtex[g_ndtex].smp = sampler_get(&sp);
+        g_rsx[3] += STK() - rs_t;
     }
     g_ndtex++;
 }
@@ -5172,9 +5186,9 @@ swap: ;
                (long long)(g_hold_n[0] + g_hold_n[1] + g_hold_n[2] + g_hold_n[3]), (double)(g_hold_tk[0] + g_hold_tk[1] + g_hold_tk[2] + g_hold_tk[3]) * k * 300.0, (double)g_hold_max * k * 300.0);
         RPT_CK(4778);
         if (g_dp_n) {
-            printf("nvn_vk_prep: frames %lld..%lld ms/frame: textures %.2f, buffers %.2f, pass+pipeline+state %.2f, vertex input %.2f, descriptors+push %.2f (%.1f draws/frame)%c",
-                   (long long)frame - 300, (long long)frame, g_dp[0] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
-            memset(g_dp, 0, sizeof g_dp); g_dp_n = 0;
+            printf("nvn_vk_prep: frames %lld..%lld ms/frame: textures %.2f (handle %.2f, vt_get %.2f [check %.2f x%.0f, upload %.2f x%.1f], view+layout %.2f, sampler %.2f), buffers %.2f, pass+pipeline+state %.2f, vertex input %.2f, descriptors+push %.2f (%.1f draws/frame)%c",
+                   (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
+            memset(g_dp, 0, sizeof g_dp); memset(g_rsx, 0, sizeof g_rsx); memset(g_vtc, 0, sizeof g_vtc); { void nvn_front_texprot_report(void); nvn_front_texprot_report(); } g_dp_n = 0;
         }
         RPT_CK(4783);
         if (g_sw_n) {                                /* where the render thread waited for fences (source line of nvn_vk_draw.c) */
