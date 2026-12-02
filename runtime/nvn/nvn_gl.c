@@ -346,6 +346,7 @@ static void gw_report(double frames, double tick_ms) {
         LONG64 tk = InterlockedExchange64(&g_gb[i].tk, 0), n = InterlockedExchange64(&g_gb[i].n, 0);
         if (n) printf(" [barrier at nvn_gl.c:%d %.2f (%.1f)]", g_gb[i].line, (double)tk * tick_ms / frames, (double)n / frames);
     }
+    { extern volatile LONG64 g_sync_fast_n; LONG64 f = InterlockedExchange64(&g_sync_fast_n, 0); if (f) printf(" | SyncWaits answered without the queue %.1f/frame", (double)f / frames); }
     printf("%c", 10);
 }
   /* everything queued so far has run when this returns */
@@ -5428,8 +5429,10 @@ static void queue_fence_sync(Ctx *c) {                  /* (queue, sync, conditi
     L1T("fence sync %llx", (unsigned long long)A1);
     SyncObj *o = hobj(A1, K_SYNC);
     SyncJob j = {o, (int)A3, 0, 0};
-    if (o) { if (gl_async_on()) gl_post(g_rb->fence, &j, sizeof j); else gl_run(g_rb->fence, &j); }
+    if (o) { InterlockedIncrement(&o->pend); if (gl_async_on()) gl_post(g_rb->fence, &j, sizeof j); else gl_run(g_rb->fence, &j); }
 }
+int nvn_vk_serial_done(uint64_t serial);      /* nvn_vk_draw.c */
+volatile LONG64 g_sync_fast_n;
 static void job_sync_wait(void *arg) {
     SyncJob *j = arg;
     if (!j->o->s) { j->result = 3; return; }            /* never fenced: NVN_SYNC_WAIT_RESULT_FAILED */
@@ -5440,6 +5443,12 @@ static void sync_wait(Ctx *c) {                         /* (sync, timeoutNs) -> 
     L1T("sync wait %llx%s", (unsigned long long)A0, hobj(A0, K_SYNC) == g_window_sync ? " (WINDOW texture)" : "");
     SyncObj *o = hobj(A0, K_SYNC);
     SyncJob j = {o, 0, A1, 3};
+    /* 2026-12-02 (mission 2: the game's SyncWaits queued behind ~10 ms of replays each frame): a fence the render thread has
+     * already seen finish (its submission collected: write-backs and query reports landed) is answered here on the game
+     * thread, without the queue. Only when no FenceSync of this object is still queued. SPLAT_SYNC_FAST=0: always queue. */
+    static int fast = -1;
+    if (fast < 0) fast = !(getenv("SPLAT_SYNC_FAST") && !atoi(getenv("SPLAT_SYNC_FAST")));
+    if (o && fast && g_rb == &rb_vk && !o->pend && o->s && nvn_vk_serial_done((uint64_t)(uintptr_t)o->s - 1)) { InterlockedIncrement64(&g_sync_fast_n); RET(0); return; }      /* NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED */
     if (o) gl_run(g_rb->sync_wait, &j);
     if (o && o == g_window_sync && A1 && j.result == 3) {      /* P3 round 3: the window texture's sync (never fenced by us): it is free at the refresh that shows the queued frame (display.c) */
         if (l1_pipe_wait()) j.result = 1; else {      /* L1 round 2: pipe mode does not hold here */
@@ -5917,6 +5926,8 @@ void nvn_front_memory_retire(uint64_t addr, uint64_t size) {
          * queued in order without waiting. SPLAT_RETIRE_SYNC=1: always wait, as before. */
         static int sync = -1;
         int nvn_vk_cb_overlaps(uint64_t a, uint64_t n);
+        /* 2026-12-02 tested SPLAT_RETIRE_SYNC=0 in mission 2: the 3-5 ms/frame retire wait only moved into the next SyncWait
+         * (the game waits for the render thread + GPU either way): no gain, so sync stays the safe default (E032). */
         if (sync < 0) sync = !(getenv("SPLAT_RETIRE_SYNC") && !atoi(getenv("SPLAT_RETIRE_SYNC")));      /* E032 root cause: =0 posts, and the posted write can hit memory the game has reused; keep sync */
         Range range = {addr, size};
         if (!sync && gl_async_on() && g_async_pending && !nvn_vk_cb_overlaps(addr, size)) { InterlockedIncrement64(&g_retire_async); gl_post(nvn_vk_memory_retire, &range, sizeof range); return; }

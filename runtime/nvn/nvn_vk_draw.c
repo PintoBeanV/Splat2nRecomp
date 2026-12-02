@@ -4334,7 +4334,9 @@ static void replay(uint64_t handle, int depth) {
 
 /* ---------------------------------------------------------------- the RBackend members */
 static void prewarm_wait(void);
+static void vk_poll_done(void);
 static void vk_submit(void *arg) {
+    if (V.alive) vk_poll_done();                   /* 2026-12-02: finished submissions collected, for the game's SyncWait fast path */
     SubmitJob *j = arg;
     if (!V.alive) return;                          /* after the shutdown at exit: the device is gone */
     prewarm_wait();
@@ -4379,7 +4381,19 @@ static void vk_idle(void) {
 static void vk_housekeeping(void *arg) { (void)arg; if (V.alive) nvn_front_take_dead(vk_drop); }
 static void vk_flush(void *arg) { (void)arg; if (V.alive) cmd_submit(NULL, NULL); }
 static void vk_finish(void *arg) { (void)arg; if (V.alive) cmd_wait_all(); }
-static void vk_fence(void *arg) { SyncJob *j = arg; if (j->o->dead || !V.alive) return; j->o->s = (void *)(uintptr_t)(cmd_submit(NULL, NULL) + 1); }
+static void vk_fence(void *arg) { SyncJob *j = arg; if (!j->o->dead && V.alive) j->o->s = (void *)(uintptr_t)(cmd_submit(NULL, NULL) + 1); InterlockedDecrement(&j->o->pend); }
+/* 2026-12-02: the game thread's SyncWait fast path (nvn_gl.c sync_wait): R.done is raised only after a submission's write-backs
+ * and reports are collected (slot_wait_, vk_sync_wait). vk_poll_done (batch start): finished submissions are collected in
+ * serial order without waiting, so the fast path sees them. */
+int nvn_vk_serial_done(uint64_t serial) { return serial <= *(volatile uint64_t *)&R.done; }
+static void vk_poll_done(void) {
+    for (;;) {
+        int best = -1;
+        for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && (best < 0 || R.slot[i].serial < R.slot[best].serial)) best = i;
+        if (best < 0 || vkGetFenceStatus(V.device, R.slot[best].fence) != VK_SUCCESS) return;
+        slot_wait(&R.slot[best]);
+    }
+}
 /* 2026-12-01, SPLAT_EARLY_SYNC (default 0 = off, test): the game's SyncWait on a fence whose commands are all REPLAYED
  * (recorded and submitted) is answered at once, without waiting for the GPU, when nothing the GPU does for those batches
  * reaches guest memory (no linear-target write-backs, no query reports, no compute buffer waiting to be copied back).
