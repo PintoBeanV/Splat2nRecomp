@@ -513,6 +513,7 @@ static volatile LONG g_in_fight;
 #define DTM_MAX 8192
 static int g_dtm_state;                            /* 0 waiting, 1 recording this frame, 2 waiting for the GPU, 3 done */
 static long long g_dtm_frame = -2, g_dtm_read_at;
+static int g_dtm_key;                              /* 2026-12-01: SPLAT_DRAWTIME=key: F10 times the next frame (again and again); logs/drawtime_<frame>.txt */
 static VkQueryPool g_dtm_pool;
 static int g_dtm_n, g_dtm_reset_pending, g_dtm_pass;
 static uint64_t g_dtm_vs, g_dtm_fs;
@@ -535,7 +536,11 @@ typedef struct { uint64_t h; double ns; int n; } DtmSum;
 static int dtm_cmp(const void *a, const void *b) { double x = ((const DtmSum *)a)->ns, y = ((const DtmSum *)b)->ns; return x < y ? 1 : x > y ? -1 : 0; }
 static void dtm_frame_end(void) {
     long long f = nvn_front_frame_next();
-    if (g_dtm_frame == -2) { const char *e = getenv("SPLAT_DRAWTIME"); g_dtm_frame = e ? atoll(e) : -1; }
+    if (g_dtm_frame == -2) { const char *e = getenv("SPLAT_DRAWTIME"); g_dtm_key = e && !_stricmp(e, "key"); g_dtm_frame = e && !g_dtm_key ? atoll(e) : -1;
+                             if (g_dtm_key) { printf("splat_drawtime: F10 = GPU time of every draw of the next frame%c", 10); fflush(stdout); } }
+    if (g_dtm_key && (g_dtm_state == 0 || g_dtm_state == 3) && (GetAsyncKeyState(VK_F10) & 0x8000) && (g_dtm_state == 0 || f > g_dtm_read_at + 30)) {
+        g_dtm_frame = f + 1; g_dtm_state = 0; Beep(660, 80);
+    }
     if (g_dtm_frame < 0 || g_dtm_state == 3) return;
     if (g_dtm_state == 0 && f + 1 >= g_dtm_frame) {
         if (!g_dtm_pool) { VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = DTM_MAX; if (vkCreateQueryPool(V.device, &qi, NULL, &g_dtm_pool) != VK_SUCCESS) { g_dtm_state = 3; return; } }
@@ -550,7 +555,8 @@ static void dtm_frame_end(void) {
     double per = (double)V.props.limits.timestampPeriod, tot = 0;
     static DtmSum fsum[DTM_MAX], vsum[DTM_MAX], psum[1024];
     int nf = 0, nv = 0, np = 0, ndraw = 0;
-    FILE *o = fopen("logs/drawtime.txt", "w");
+    char dpath[80]; if (g_dtm_key) snprintf(dpath, sizeof dpath, "logs/drawtime_%lld.txt", g_dtm_frame); else snprintf(dpath, sizeof dpath, "logs/drawtime.txt");
+    FILE *o = fopen(dpath, "w");
     if (o) fprintf(o, "frame %lld: %d timestamps; per draw: index, pass, target, GPU us since the previous mark, count x instances, vertex spv, fragment spv\n", g_dtm_frame, n);
     for (int i = 1; i < n; i++) {
         double ns = ts[i] >= ts[i - 1] ? (double)(ts[i] - ts[i - 1]) * per : 0.0;
@@ -561,7 +567,7 @@ static void dtm_frame_end(void) {
         for (int k = 0; k < 3; k++) { int j; for (j = 0; j < *c[k] && t[k][j].h != key[k]; j++) {} if (j == *c[k]) { if (j >= (k == 2 ? 1024 : DTM_MAX)) continue; t[k][j].h = key[k]; t[k][j].ns = 0; t[k][j].n = 0; (*c[k])++; } t[k][j].ns += ns; t[k][j].n++; }
     }
     qsort(fsum, (size_t)nf, sizeof *fsum, dtm_cmp); qsort(vsum, (size_t)nv, sizeof *vsum, dtm_cmp); qsort(psum, (size_t)np, sizeof *psum, dtm_cmp);
-    printf("splat_drawtime: frame %lld: %d draws, %.2f ms of GPU time in draws; full list logs/drawtime.txt; costliest fragment stages:\n", g_dtm_frame, ndraw, tot / 1e6);
+    printf("splat_drawtime: frame %lld: %d draws, %.2f ms of GPU time in draws; full list %s; costliest fragment stages:\n", g_dtm_frame, ndraw, tot / 1e6, dpath);
     for (int k = 0; k < 3; k++) {
         DtmSum *t = k == 0 ? fsum : k == 1 ? vsum : psum; int cnt = k == 0 ? nf : k == 1 ? nv : np;
         if (o) fprintf(o, "\n=== costliest %s ===\n", k == 0 ? "fragment stages" : k == 1 ? "vertex stages" : "passes");
@@ -4363,12 +4369,36 @@ static void vk_housekeeping(void *arg) { (void)arg; if (V.alive) nvn_front_take_
 static void vk_flush(void *arg) { (void)arg; if (V.alive) cmd_submit(NULL, NULL); }
 static void vk_finish(void *arg) { (void)arg; if (V.alive) cmd_wait_all(); }
 static void vk_fence(void *arg) { SyncJob *j = arg; if (j->o->dead || !V.alive) return; j->o->s = (void *)(uintptr_t)(cmd_submit(NULL, NULL) + 1); }
+/* 2026-12-01, SPLAT_EARLY_SYNC (default 0 = off, test): the game's SyncWait on a fence whose commands are all REPLAYED
+ * (recorded and submitted) is answered at once, without waiting for the GPU, when nothing the GPU does for those batches
+ * reaches guest memory (no linear-target write-backs, no query reports, no compute buffer waiting to be copied back).
+ * Everything else the GPU reads was copied out of guest memory during the replay (stream ring, texture uploads), so the
+ * game may reuse its memory. Why: the game waits on the last frame's fence at the start of each frame; that wait made the
+ * game, our replay and the GPU run one after another (level 3, slow seconds: SyncWait fence 3.7 ms/frame). Not for
+ * QueueWaitSync (server waits). Counts: splat_esync line every 600 waits. */
+static int g_esync = -1, g_esync_server;
+static LONG64 g_esync_early, g_esync_waited;
+static int esync_ok(uint64_t want) {
+    if (g_cb_pending) return 0;
+    for (int i = 0; i < NSLOT; i++) {
+        if (!R.slot[i].pending || R.slot[i].serial > want) continue;
+        if (g_wb[i].n || (g_oq_on > 0 && g_oq[i].nev)) return 0;
+    }
+    return 1;
+}
 static void vk_sync_wait(void *arg) {
     SyncJob *j = arg;
     uint64_t want = (uint64_t)(uintptr_t)j->o->s;
     if (!want || !V.alive) { j->result = 3; return; }       /* never fenced */
     want--;
     if (want <= R.done) { j->result = 0; return; }
+    if (g_esync < 0) { const char *e = getenv("SPLAT_EARLY_SYNC"); g_esync = e && atoi(e); if (g_esync) { printf("splat_esync: on%c", 10); fflush(stdout); } }
+    if (g_esync && !g_esync_server) {
+        int ok = esync_ok(want);
+        if (ok) g_esync_early++; else g_esync_waited++;
+        if ((g_esync_early + g_esync_waited) % 600 == 0) { printf("splat_esync: frame %lld: game SyncWaits answered early %lld, waited for the GPU %lld (write-back / query / compute copy-back)%c", (long long)nvn_front_frame_next(), (long long)g_esync_early, (long long)g_esync_waited, 10); fflush(stdout); }
+        if (ok) { j->result = 1; return; }
+    }
     for (int i = 0; i < NSLOT; i++) {
         Slot *s = &R.slot[i];
         if (!s->pending || s->serial != want) continue;
@@ -4381,7 +4411,7 @@ static void vk_sync_wait(void *arg) {
     }
     j->result = 0;                                  /* its command buffer was reused: finished long ago */
 }
-static void vk_server_wait(void *arg) { SyncJob *j = arg; j->timeout = ~0ull; if (j->o->s) vk_sync_wait(j); j->result = j->o->s != NULL; }
+static void vk_server_wait(void *arg) { SyncJob *j = arg; j->timeout = ~0ull; g_esync_server = 1; if (j->o->s) vk_sync_wait(j); g_esync_server = 0; j->result = j->o->s != NULL; }
 static void vk_sync_drop(void *arg) { SyncObj *o = arg; o->s = NULL; }
 static void vk_reset_status(void *arg) { *(int *)arg = 0; }       /* NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR: a lost device ends the process with its own message */
 static void vk_no_grid(void *arg) { nvn_vk_missing("nvnMultisampleStateGetSampleLocationsGrid"); ((int *)arg)[0] = ((int *)arg)[1] = 1; }
