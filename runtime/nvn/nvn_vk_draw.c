@@ -294,6 +294,17 @@ static VkBuffer vbuf_new(uint64_t size, VkFlags usage, VMem *mem) {
             if (want != dl) printf("nvn_vk: SSBU_VK_BUFMEM=1: no device-local host-visible memory type with a heap of 2 GB: a %llu MB buffer stays in system memory\n", (unsigned long long)(size >> 20));
         }
     }
+    {   /* 2026-12-02 (mission 2 at 40 fps): a buffer only copied INTO by the GPU (usage TRANSFER_DST alone = read back by the
+         * CPU, e.g. wb_record's linear render-target write-backs) goes into HOST_CACHED memory when the device has a cached +
+         * coherent type: the CPU read of uncached memory was 43 % of the render thread (memcpy in wb_collect_slot).
+         * SPLAT_RB_CACHED=0: as before. */
+        static int rbc = -1;
+        if (rbc < 0) { const char *e = getenv("SPLAT_RB_CACHED"); rbc = e ? atoi(e) : 1; }
+        VkFlags cw = want | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        if (rbc && usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+            for (uint32_t i = 0; i < D.mp.memoryTypeCount; i++)
+                if ((rq.memoryTypeBits >> i & 1) && (D.mp.memoryTypes[i].propertyFlags & cw) == cw) { want = cw; break; }
+    }
     *mem = vmem_alloc(rq, want, 1);
     VKC(vkBindBufferMemory(V.device, b, mem->mem, mem->off));
     return b;

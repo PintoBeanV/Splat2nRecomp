@@ -396,6 +396,14 @@ static DWORD WINAPI wd_main(void *arg) {
 typedef struct { uint64_t key; uint32_t t, n; } CpEnt;
 typedef struct { void *fn; uint64_t addr; } CpFn;
 static CpEnt *g_cp_self, *g_cp_inc;
+/* 2026-12-02: host leaf functions with their two callers (who calls memcpy), per thread */
+#define CP_CHAINS 8192
+static struct { uint64_t a[3]; uint32_t t, n; } g_cp_chain[CP_CHAINS]; static int g_cp_nchain;
+static void cp_chain_add(const uint64_t *pcs, int n, uint32_t t) {
+    uint64_t a0 = pcs[0], a1 = n > 1 ? pcs[1] : 0, a2 = n > 2 ? pcs[2] : 0;
+    for (int i = 0; i < g_cp_nchain; i++) if (g_cp_chain[i].t == t && g_cp_chain[i].a[0] == a0 && g_cp_chain[i].a[1] == a1 && g_cp_chain[i].a[2] == a2) { g_cp_chain[i].n++; return; }
+    if (g_cp_nchain < CP_CHAINS) { int i = g_cp_nchain++; g_cp_chain[i].a[0] = a0; g_cp_chain[i].a[1] = a1; g_cp_chain[i].a[2] = a2; g_cp_chain[i].t = t; g_cp_chain[i].n = 1; }
+}
 static CpFn *g_cp_fn; static int g_cp_nfn;
 static struct { DWORD tid; HANDLE h; uint32_t samples, waits; } g_cp_thr[CP_THR];
 static int g_cp_nthr;
@@ -460,6 +468,19 @@ static void cp_report(void) {
             }
             qsort(rows, (size_t)nr, sizeof *rows, cp_row_cmp);
             if (o) fprintf(o, "--- %s\n", pass ? "inclusive (guest functions anywhere on the stack)" : "self (leaf function)");
+            if (pass == 1) {      /* 2026-12-02: host leaves with their two callers (who calls memcpy) */
+                static CpRow ch[CP_CHAINS]; int nc = 0;
+                for (int i = 0; i < g_cp_nchain; i++) if (g_cp_chain[i].t == (uint32_t)t) {
+                    char n0[200], n1[200], n2[200], nm[600];
+                    cp_name(g_cp_chain[i].a[0], n0, sizeof n0); cp_name(g_cp_chain[i].a[1], n1, sizeof n1); cp_name(g_cp_chain[i].a[2], n2, sizeof n2);
+                    snprintf(nm, sizeof nm, "%s <- %s <- %s", n0, n1, n2);
+                    int r; for (r = 0; r < nc && strncmp(ch[r].name, nm, sizeof ch[r].name - 1); r++) {}
+                    if (r == nc) { snprintf(ch[nc].name, sizeof ch[nc].name, "%s", nm); ch[nc].n = 0; nc++; }
+                    ch[r].n += g_cp_chain[i].n;
+                }
+                qsort(ch, (size_t)nc, sizeof *ch, cp_row_cmp);
+                if (o) { fprintf(o, "--- host leaf <- caller <- caller\n"); for (int r = 0; r < nc && r < 30; r++) fprintf(o, "%6.2f %%  %6u  %s\n", run ? 100.0 * ch[r].n / run : 0.0, ch[r].n, ch[r].name); }
+            }
             for (int r = 0; r < nr && r < 40; r++) {
                 if (o) fprintf(o, "%6.2f %%  %6u  %s\n", run ? 100.0 * rows[r].n / run : 0.0, rows[r].n, rows[r].name);
                 if (r < (pass ? 6 : 8) && run >= 200) printf("splat_cpuprof:   %s %5.1f %%  %s\n", pass ? "incl" : "self", run ? 100.0 * rows[r].n / run : 0.0, rows[r].name);
@@ -498,6 +519,7 @@ static DWORD WINAPI cp_main(void *arg) {
             if (pcs[0] >= nt_lo && pcs[0] < nt_hi) { g_cp_thr[t].waits++; continue; }
             uint64_t g0 = cp_guest(pcs[0]);
             cp_add(g_cp_self, g0 ? g0 | 1ULL << 63 : pcs[0], (uint32_t)t);
+            if (!g0) cp_chain_add(pcs, n, (uint32_t)t);
             uint64_t seen[48]; int ns = 0;
             for (int k = 0; k < n; k++) {
                 uint64_t g = cp_guest(pcs[k]); if (!g) continue;
