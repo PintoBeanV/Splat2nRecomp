@@ -2829,11 +2829,11 @@ static void cb_sync(void) {                        /* guest memory must hold wha
     }
     cb_land(mid);
 }
-/* SPLAT_SYNC_LAG (2026-12-04, default on): at a batch start the last batch's compute buffers become kept WITHOUT waiting for the GPU
+/* SPLAT_SYNC_LAG=1 (2026-12-04, off by default): at a batch start the last batch's compute buffers become kept WITHOUT waiting for the GPU
  * (the wait was 3-8 ms/frame once the GPU runs a frame behind). Which ones a dispatch really wrote is unknown then, so all
  * count as written (stale: they land later, only the words compute changed). The barrier after each dispatch orders the
  * GPU side; a CPU read of a kept buffer waits for its submission (cb_kept_land). */
-static int sync_lag_on(void) { static int on = -1; if (on < 0) on = !(getenv("SPLAT_SYNC_LAG") && !atoi(getenv("SPLAT_SYNC_LAG"))); return on; }      /* default on (mission 2 replay 43-54 -> 56-60 fps); =0 = old */
+static int sync_lag_on(void) { static int on = -1; if (on < 0) on = getenv("SPLAT_SYNC_LAG") && atoi(getenv("SPLAT_SYNC_LAG")); return on; }      /* opt-in: mission 2 replay 43-54 -> 56-60 fps, but Tentakeel Outpost tinted blue (2026-12-04, user); off until fixed */
 static void cb_sync_batch_start(void) {
     if (sync_lag_on() && !g_cb_live && g_cb_pending && g_cb_keep > 0 && R.done < g_cb_serial) {
         for (int i = 0; i < 256; i++) if (g_cb[i].state == 2) g_cb[i].dirty = 1;
@@ -4461,7 +4461,7 @@ static void vk_sync_wait(void *arg) {
         if ((g_esync_early + g_esync_waited) % 600 == 0) { printf("splat_esync: frame %lld: game SyncWaits answered early %lld, waited for the GPU %lld (write-back / query / compute copy-back)%c", (long long)nvn_front_frame_next(), (long long)g_esync_early, (long long)g_esync_waited, 10); fflush(stdout); }
         if (ok) { j->result = 1; return; }
     }
-    /* 2026-12-04, SPLAT_SYNC_LAG (default on; =0 = old): splat_swait showed the game waiting, at the start of each frame, on the newest
+    /* 2026-12-04, SPLAT_SYNC_LAG=1 (off by default): splat_swait showed the game waiting, at the start of each frame, on the newest
      * fence (made the previous frame, nothing submitted after it): game, replay and GPU ran in series. Such a wait now waits
      * only for the submissions of the frames BEFORE that fence's frame: one frame of GPU work stays in flight, and what the
      * GPU writes back for the guest (linear targets, query reports) reaches the game one frame later. */

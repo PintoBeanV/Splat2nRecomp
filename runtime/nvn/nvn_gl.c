@@ -5477,11 +5477,11 @@ static void sync_wait(Ctx *c) {                         /* (sync, timeoutNs) -> 
     static int fast = -1;
     if (fast < 0) fast = !(getenv("SPLAT_SYNC_FAST") && !atoi(getenv("SPLAT_SYNC_FAST")));
     if (o && fast && g_rb == &rb_vk && !o->pend && o->s && nvn_vk_serial_done((uint64_t)(uintptr_t)o->s - 1)) { InterlockedIncrement64(&g_sync_fast_n); RET(0); return; }      /* NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED */
-    /* SPLAT_SYNC_LAG (2026-12-04, default on; =0 = old): the window texture's sync, never fenced, is answered here: its trip through the queue
+    /* SPLAT_SYNC_LAG=1 (2026-12-04, off by default): the window texture's sync, never fenced, is answered here: its trip through the queue
      * only held the game until the render thread had replayed the last frame (4-5 ms/frame in mission 2). The lagged fence
      * wait (nvn_vk_draw.c vk_sync_wait) still bounds how far the game runs ahead. */
     static int lag = -1;
-    if (lag < 0) lag = !(getenv("SPLAT_SYNC_LAG") && !atoi(getenv("SPLAT_SYNC_LAG")));
+    if (lag < 0) lag = getenv("SPLAT_SYNC_LAG") && atoi(getenv("SPLAT_SYNC_LAG"));
     if (lag && g_rb == &rb_vk && o && o == g_window_sync && !o->pend && !o->s) j.result = 3;
     else if (o) { LONG64 tw = swait_seclog() ? pf_now() : 0; gl_run(g_rb->sync_wait, &j); if (tw) swait_note(c->x[30], &j, pf_now() - tw); }
     if (o && o == g_window_sync && A1 && j.result == 3) {      /* P3 round 3: the window texture's sync (never fenced by us): it is free at the refresh that shows the queued frame (display.c) */
