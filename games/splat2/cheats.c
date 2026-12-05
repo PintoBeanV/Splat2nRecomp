@@ -92,6 +92,81 @@ static void egg_fill(void) {
     }
 }
 
+/* One-hit enemies (2026-12-05, user: replays could not clear "defeat all enemies" arenas, so the gate stayed shut).
+ * Every enemy type's health is an int param named "mLife" (string 0x71024313b1; made inline in the param objects'
+ * constructors, e.g. 0x71005ee31c: defaults 300 / 700 / 1000 / 10000). A param is 48 bytes: +0 vtable, +16 name,
+ * +24 next, +32 owner (list head at owner + 48, added by 0x7101971d58); vtable + 216 returns the pointer to its value.
+ * The heap is searched (~0.5 s) once a new player object appears (a scene load); the values found
+ * are kept at 1 while the cheat is on. Default: on in input replays (SPLAT_REPLAY_ONEHIT=0 = off), off in normal play. */
+#define MLIFE_NAME    0x71024313b1ull
+#define MLIFE_VALUE   44         /* the int value inside the param (its getter, vtable slot 27 = 0x710002ab6c, returns +44) */
+#define ONEHIT_MAX    1024
+static volatile int g_onehit;
+static uint64_t g_oh_par[ONEHIT_MAX]; static int g_oh_n, g_oh_hooks; static long long g_oh_set;
+static SRWLOCK g_oh_lock = SRWLOCK_INIT;
+static long long g_oh_frames, g_oh_scan_at = -1; static uint64_t g_oh_player;
+static int oh_image(uint64_t a) { return a >= 0x7100000000ull && a < 0x7104000000ull; }
+/* an mLife param: its value -> 1, and kept in the list (re-applied every player update) */
+static void oh_note(uint64_t par) {
+    if (*(volatile uint64_t *)(uintptr_t)(par + 16) != MLIFE_NAME) return;
+    volatile int32_t *v = (volatile int32_t *)(uintptr_t)(par + MLIFE_VALUE);
+    if (*v > 1) { *v = 1; g_oh_set++; }
+    AcquireSRWLockExclusive(&g_oh_lock);
+    int i = 0; while (i < g_oh_n && g_oh_par[i] != par) i++;
+    if (i == g_oh_n && g_oh_n < ONEHIT_MAX) g_oh_par[g_oh_n++] = par;
+    ReleaseSRWLockExclusive(&g_oh_lock);
+}
+static void onehit_scan(void) {      /* backup for params loaded before the cheat was switched on */
+    uint64_t base, size; os_heap_range(&base, &size);
+    ULONGLONG t0 = GetTickCount64(); int hits = 0;
+    for (uint64_t p = base; p < base + size; ) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void *)(uintptr_t)p, &mi, sizeof mi)) break;
+        uint64_t end = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize; if (end > base + size) end = base + size;
+        if (mi.State == MEM_COMMIT && (mi.Protect & PAGE_READWRITE) && !(mi.Protect & PAGE_GUARD))
+            for (uint64_t q = ((p + 7) & ~7ull) + 16; q + 32 <= end; q += 8) {
+                if (*(const uint64_t *)(uintptr_t)q != MLIFE_NAME) continue;
+                uint64_t par = q - 16;
+                if (!oh_image(*(const uint64_t *)(uintptr_t)par) || !*(const uint64_t *)(uintptr_t)(par + 32)) continue;
+                int32_t life = *(const int32_t *)(uintptr_t)(par + MLIFE_VALUE);
+                if (life < 1 || life > 1000000) continue;
+                oh_note(par); hits++;
+            }
+        p = end;
+    }
+    printf("splat_cheat: one-hit enemies: search found %d mLife params (%d listed, %lld set to 1 by the loader hooks so far), %llu ms\n",
+           hits, g_oh_n, g_oh_set, (unsigned long long)(GetTickCount64() - t0)); fflush(stdout);
+}
+/* The search alone came too late (2026-12-05 level2 replay: 13 params set, arena still not cleared): an enemy copies its
+ * health when it spawns, during the scene load. So the int param class's own methods are wrapped (vtable 0x71029e9bb0,
+ * found with SPLAT_ONEHIT_DUMP): every slot that calls the getter (loaders, copiers) is followed by "mLife -> 1", before
+ * anything reads the loaded value. Calls made directly (not through the vtable) are not seen: the search covers those. */
+#define OH_SLOTS 12
+static const uint64_t g_oh_slot_at[OH_SLOTS] = {0x710002a6b8, 0x710002a6ec, 0x710002a730, 0x710002a780, 0x710002ad54, 0x710002a918,
+                                                0x710002aa40, 0x710002aa70, 0x710002aab8, 0x710002ab74, 0x710002abb8, 0x710002ac30};
+static void (*g_oh_orig[OH_SLOTS])(Ctx *c);
+#define OH_WRAP(k) static void oh_wrap##k(Ctx *c) { uint64_t par = c->x[0]; g_oh_orig[k](c); if (g_onehit && par) oh_note(par); }
+OH_WRAP(0) OH_WRAP(1) OH_WRAP(2) OH_WRAP(3) OH_WRAP(4) OH_WRAP(5) OH_WRAP(6) OH_WRAP(7) OH_WRAP(8) OH_WRAP(9) OH_WRAP(10) OH_WRAP(11)
+static void (*const g_oh_wrap[OH_SLOTS])(Ctx *c) = {oh_wrap0, oh_wrap1, oh_wrap2, oh_wrap3, oh_wrap4, oh_wrap5, oh_wrap6, oh_wrap7, oh_wrap8, oh_wrap9, oh_wrap10, oh_wrap11};
+static int onehit_hook(void) {
+    int n = 0;
+    for (int k = 0; k < OH_SLOTS; k++) if ((g_oh_orig[k] = rt_hook_indirect(g_oh_slot_at[k], g_oh_wrap[k]))) n++;
+    return n;
+}
+static void onehit_tick(uint64_t pl) {
+    if (pl != g_oh_player) { g_oh_player = pl; g_oh_frames = 0; g_oh_scan_at = 2; }      /* new scene: search soon */
+    g_oh_frames++;
+    if (g_oh_frames == g_oh_scan_at) { onehit_scan(); g_oh_scan_at = -1; }      /* once, while the scene fades in (a second search 3 s in was a 0.3-1.2 s hitch in perf runs) */
+    AcquireSRWLockExclusive(&g_oh_lock);
+    for (int i = 0; i < g_oh_n; i++) {
+        uint64_t par = g_oh_par[i];
+        if (*(volatile uint64_t *)(uintptr_t)(par + 16) != MLIFE_NAME) { g_oh_par[i--] = g_oh_par[--g_oh_n]; continue; }      /* freed */
+        volatile int32_t *v = (volatile int32_t *)(uintptr_t)(par + MLIFE_VALUE);
+        if (*v > 1) { *v = 1; g_oh_set++; }
+    }
+    ReleaseSRWLockExclusive(&g_oh_lock);
+}
+
 static void player_calc_hook(Ctx *c) {
     uint64_t pl = c->x[0];
     if (pl) {      /* input replay safety net: back on the recorded position before this update (hle_hid.c hid_input_snap) */
@@ -112,6 +187,7 @@ static void player_calc_hook(Ctx *c) {
         if (on && pl && n++ % 30 == 0) { long long nvn_front_frame_next(void); long long fr = nvn_front_frame_next(); fwrite(&fr, 8, 1, f); fwrite(&pl, 8, 1, f); fwrite((const void *)(uintptr_t)pl, 1, 0x2000, f); fflush(f); }
     }
     if (g_inf_eggs) egg_fill(); else g_egg_n = 0;
+    if (g_onehit && pl) onehit_tick(pl); else g_oh_player = 0;
     if (!g_inf_ink || !pl) return;
     uint64_t ink = *(volatile uint64_t *)(uintptr_t)(pl + PLAYER_INK);
     if (!ink || *(volatile uint64_t *)(uintptr_t)ink != pl) return;      /* not the layout we know: leave it alone */
@@ -135,5 +211,11 @@ void splat2_cheats_init(void) {
     testing_add_toggle("Infinite Ink", "The ink tank is refilled after every player update (shots and bombs never run dry).", &g_inf_ink);
     testing_add_toggle("Infinite Power Eggs", "Power Eggs are kept at 9999 (Octo Canyon: spend them at Sheldon's; refilled at once).\n"
                        "Saved into the save file the next time the game saves. Needs the slot to have been loaded or saved once.", &g_inf_eggs);
+    testing_add_toggle("One-Hit Enemies", "Enemies are defeated by the first hit (their health is set to 1).\n"
+                       "On by default in input replays, so arenas that need every enemy defeated still open.", &g_onehit);
+    {   const char *o = getenv("SPLAT_REPLAY_ONEHIT"), *r = getenv("SPLAT_INPUT_REPLAY");
+        g_onehit = o ? atoi(o) != 0 : (r && r[0]); }
+    g_oh_hooks = onehit_hook();
+    if (g_onehit) printf("splat_cheat: one-hit enemies on (%d of %d param methods hooked)\n", g_oh_hooks, OH_SLOTS);
     if (g_inf_ink) printf("splat_cheat: infinite ink on (SPLAT_INFINK)\n");
 }

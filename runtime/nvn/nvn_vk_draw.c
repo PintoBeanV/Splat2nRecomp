@@ -4478,9 +4478,22 @@ static void vk_sync_wait(void *arg) {
     if (sync_lag_on() && !g_esync_server && want == R.serial && g_sub_frame[want & 255] < nvn_front_frame_next()) {
         long long f = g_sub_frame[want & 255]; uint64_t upto = 0;
         for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && R.slot[i].serial < want && g_sub_frame[R.slot[i].serial & 255] < f && R.slot[i].serial > upto) upto = R.slot[i].serial;
+        /* E055 hunt (2026-12-05): bit 8 = no lag when a skipped submission writes linear targets back (E026 SH), bit 16 = none
+         * when one carries query reports; splat_synclag line every 600 lagged-or-refused waits */
+        int bits = nvn_sync_lag_bits(), refuse = 0;
+        static LONG64 n_wb, n_oq, n_ok;
+        for (int i = 0; i < NSLOT; i++) {
+            if (!R.slot[i].pending || R.slot[i].serial <= upto || R.slot[i].serial > want) continue;
+            if (g_wb[i].n) { n_wb++; if (bits & 8) refuse = 1; }
+            if (g_oq_on > 0 && g_oq[i].nev) { n_oq++; if (bits & 16) refuse = 1; }
+        }
+        if (!refuse) n_ok++;
+        if ((g_lag_n + 1) % 600 == 0) { printf("splat_synclag: frame %lld: waits %lld lagged %lld; skipped submissions with write-backs %lld, with query reports %lld%c", (long long)nvn_front_frame_next(), (long long)g_lag_n + 1, (long long)n_ok, (long long)n_wb, (long long)n_oq, 10); fflush(stdout); }
         g_lag_n++;
-        if (!upto) { j->result = 1; return; }
-        want = upto;
+        if (!refuse) {
+            if (!upto) { j->result = 1; return; }
+            want = upto;
+        }
     }
     for (int i = 0; i < NSLOT; i++) {
         Slot *s = &R.slot[i];
