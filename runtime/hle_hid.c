@@ -23,6 +23,7 @@
 #define ATTR_CONNECTED_WIRED 3u
 
 static volatile LONG64 g_sampling;
+static volatile LONG64 g_p1_reads;                       /* player 1's pad reads (one per game frame): the sensor's clock in a recording / replay */
 static volatile uint64_t g_buttons;              /* set by the input layer (input_host.c) */
 static volatile int32_t g_stick[4];
 void hid_set_pad(uint64_t buttons, int lx, int ly, int rx, int ry) {
@@ -48,28 +49,63 @@ void hid_force_pad(int on, int lx, int ly, uint64_t buttons) { g_force_lx = lx; 
  * different length do not shift the route. hid_input_mark(name) = a scene change: a new segment; the replay keeps segments
  * in order and waits at each one for its anchor. Before the first anchor of a segment the replay sends nothing (other aids,
  * like SPLAT_AUTOPRESS, still work there and are switched off by the first anchor).
- * File (text): "#mark <name>" then one line per frame: buttons(hex) lx ly rx ry gyro_yaw gyro_pitch (revolutions). */
+ * File (text): "#mark <name>" then one line per frame: buttons(hex) lx ly rx ry gyro_yaw gyro_pitch (revolutions).
+ * 2026-12-04 drift check: "#pos <frame> x y z" every 60 frames = the player's position the game layer reports
+ * (hid_input_player); a replay prints input_drift lines where it is off (first over 1 / 10 / 50 units, every 600 frames). */
+static SRWLOCK g_rec_lock = SRWLOCK_INIT;
 static FILE *g_rec_f; static int g_rec_mode = -1;          /* 1 record, 2 replay */
 static int g_rec_live;                                     /* anchored: counting frames */
 static double g_rec_gyro[2];                               /* record: gyro consumed since the last pad read */
 typedef struct { uint64_t b; int32_t st[4]; float gy[2]; } RecFrame;
-typedef struct { char name[48]; RecFrame *f; int n, cap; } RecSeg;
+typedef struct { int at; float p[3]; } RecPos;
+typedef struct { char name[48]; RecFrame *f; int n, cap; RecPos *pos; int npos, poscap; } RecSeg;
 static RecSeg *g_seg; static int g_nseg, g_cur_seg = -1, g_rep_pos;
 static double g_rep_gyro[2];
-static SRWLOCK g_rec_lock = SRWLOCK_INIT;
+static LONG64 g_mark_reads;                               /* player 1's pad reads at the last mark */
+static int g_rec_n, g_rep_ck, g_drift_lvl;                 /* record: frames of this segment; replay: next checkpoint, drift reported so far */
+static struct { uint64_t obj; long long n; float p[3]; } g_pl[4];      /* player objects updated in this segment (the busiest one is the player) */
+/* Anchor rule 2 (2026-12-04; recordings with "#anchor 2"): the previous scene's player object can still update for a while
+ * after the mark (hub -> mission: until the hub is torn down), and anchoring on it made the frame count depend on the load
+ * time (level 3 drifted from mission frame ~360). Its updates are ignored while it keeps updating without a break of 30 pad
+ * reads; the anchor is the first update of any other object (or of the same address after such a break: memory reused). */
+static int g_anchor2, g_anchor_ok;
+static struct { uint64_t obj; LONG64 last; } g_old[4];
+void hid_input_player(uint64_t obj, float x, float y, float z) {
+    if (g_rec_mode <= 0 || !obj) return;
+    AcquireSRWLockExclusive(&g_rec_lock);
+    if (g_anchor2 && !g_rec_live) {
+        int old = 0;
+        for (int i = 0; i < 4; i++) if (g_old[i].obj == obj && g_p1_reads - g_old[i].last < 30) { g_old[i].last = g_p1_reads; old = 1; }
+        if (old) { ReleaseSRWLockExclusive(&g_rec_lock); return; }
+        g_anchor_ok = 1;
+    }
+    int k = 0; while (k < 4 && g_pl[k].obj && g_pl[k].obj != obj) k++;
+    if (k == 4) { k = 0; for (int i = 1; i < 4; i++) if (g_pl[i].n < g_pl[k].n) k = i; g_pl[k].n = 0; }
+    if (g_pl[k].obj != obj || !g_pl[k].n) { printf("input_player: segment %d: player object %llx updates first at pad read %lld since the mark (anchored %d)%c", g_cur_seg, (unsigned long long)obj, (long long)(g_p1_reads - g_mark_reads), g_rec_live, 10); fflush(stdout); }
+    g_pl[k].obj = obj; g_pl[k].n++; g_pl[k].p[0] = x; g_pl[k].p[1] = y; g_pl[k].p[2] = z;
+    ReleaseSRWLockExclusive(&g_rec_lock);
+}
+static const float *player_pos(void) { int k = -1; for (int i = 0; i < 4; i++) if (g_pl[i].obj && (k < 0 || g_pl[i].n > g_pl[k].n)) k = i; return k < 0 ? NULL : g_pl[k].p; }
 extern volatile int g_autopress_stop;
 static void rec_init(void) {
     if (g_rec_mode >= 0) return;
     const char *r = getenv("SPLAT_INPUT_RECORD"), *p = getenv("SPLAT_INPUT_REPLAY");
     g_rec_mode = 0;
-    if (r && *r) { g_rec_f = fopen(r, "w"); if (g_rec_f) { g_rec_mode = 1; fprintf(g_rec_f, "# Splat2PC input recording: buttons lx ly rx ry gyro_yaw gyro_pitch per game frame%c", 10);
+    if (r && *r && !(p && *p)) { g_rec_f = fopen(r, "w"); if (g_rec_f) { g_rec_mode = 1; g_anchor2 = 1; fprintf(g_rec_f, "# Splat2PC input recording: buttons lx ly rx ry gyro_yaw gyro_pitch per game frame%c#anchor 2%c", 10, 10);
         fprintf(g_rec_f, "#start scene=%s save=%s%c", getenv("SPLAT_SCENE") ? getenv("SPLAT_SCENE") : "", getenv("SPLAT_SAVE") ? getenv("SPLAT_SAVE") : "", 10); fflush(g_rec_f); } }
     else if (p && *p) {
-        FILE *f = fopen(p, "r"); char ln[256];
+        FILE *f = fopen(p, "r"); char ln[256], start[256] = "#start scene= save=\n";
         if (!f) { rt_warn("hid", "input replay: cannot open %s", p); return; }
         while (fgets(ln, sizeof ln, f)) {
+            if (!strncmp(ln, "#anchor 2", 9)) { g_anchor2 = 1; continue; }
+            if (!strncmp(ln, "#start ", 7)) { snprintf(start, sizeof start, "%s", ln); continue; }
             if (!strncmp(ln, "#mark ", 6)) { g_seg = realloc(g_seg, sizeof *g_seg * (size_t)(g_nseg + 1)); RecSeg *sg = &g_seg[g_nseg++]; memset(sg, 0, sizeof *sg);
                 sscanf(ln + 6, "%47s", sg->name); continue; }
+            if (!strncmp(ln, "#pos ", 5) && g_nseg) { RecSeg *sg = &g_seg[g_nseg - 1]; RecPos q;
+                if (sscanf(ln + 5, "%d %f %f %f", &q.at, &q.p[0], &q.p[1], &q.p[2]) == 4) {
+                    if (sg->npos == sg->poscap) { sg->poscap = sg->poscap ? sg->poscap * 2 : 256; sg->pos = realloc(sg->pos, sizeof *sg->pos * (size_t)sg->poscap); }
+                    sg->pos[sg->npos++] = q; }
+                continue; }
             if (ln[0] == '#' || !g_nseg) continue;
             RecSeg *sg = &g_seg[g_nseg - 1]; RecFrame fr; unsigned long long b; float gy0, gy1;
             if (sscanf(ln, "%llx %d %d %d %d %f %f", &b, &fr.st[0], &fr.st[1], &fr.st[2], &fr.st[3], &gy0, &gy1) != 7) continue;
@@ -81,15 +117,19 @@ static void rec_init(void) {
         int tot = 0; for (int i = 0; i < g_nseg; i++) tot += g_seg[i].n;
         rt_log("hid", "input replay: %s, %d segments, %d frames", p, g_nseg, tot);
         printf("input_replay: %s: %d segments, %d frames%c", p, g_nseg, tot, 10); fflush(stdout);
+        /* SPLAT_INPUT_RECORD as well (2026-12-04): the replay is written out again, with this run's position checkpoints */
+        if (r && *r && (g_rec_f = fopen(r, "w"))) { fprintf(g_rec_f, "# Splat2PC input recording (re-recorded from %s)%c%s%s", p, 10, g_anchor2 ? "#anchor 2\n" : "", start); fflush(g_rec_f); }
     }
 }
 /* the game layer: a scene change (a new segment) and the moment the player can act (frames count from here) */
 void hid_input_mark(const char *name) {
     rec_init(); if (!g_rec_mode) return;
     AcquireSRWLockExclusive(&g_rec_lock);
-    g_rec_live = 0;
-    if (g_rec_mode == 1) { fprintf(g_rec_f, "#mark %s%c", name, 10); fflush(g_rec_f); }
-    else {      /* replay: the next segment with this name */
+    g_mark_reads = g_p1_reads;
+    for (int i = 0; i < 4; i++) { g_old[i].obj = g_pl[i].obj; g_old[i].last = g_mark_reads; }
+    g_rec_live = 0; g_rec_n = 0; g_rep_ck = 0; g_drift_lvl = 0; g_anchor_ok = 0; memset(g_pl, 0, sizeof g_pl);
+    if (g_rec_f) { fprintf(g_rec_f, "#mark %s%c", name, 10); fflush(g_rec_f); }
+    if (g_rec_mode == 2) {      /* replay: the next segment with this name */
         int k = g_cur_seg + 1; while (k < g_nseg && _stricmp(g_seg[k].name, name)) k++;
         if (k < g_nseg) { g_cur_seg = k; g_rep_pos = 0; printf("input_replay: segment %d (%s, %d frames) waits for the player%c", k, name, g_seg[k].n, 10); }
         else { g_cur_seg = g_nseg; printf("input_replay: scene %s is not next in the recording: replay over%c", name, 10); }
@@ -98,7 +138,7 @@ void hid_input_mark(const char *name) {
     ReleaseSRWLockExclusive(&g_rec_lock);
 }
 void hid_input_anchor(void) {
-    if (g_rec_live || g_rec_mode <= 0) return;
+    if (g_rec_live || g_rec_mode <= 0 || (g_anchor2 && !g_anchor_ok)) return;
     AcquireSRWLockExclusive(&g_rec_lock);
     if (!g_rec_live) { g_rec_live = 1; g_rec_gyro[0] = g_rec_gyro[1] = 0;
         if (g_rec_mode == 2) { g_autopress_stop = 1; printf("input_replay: player active: segment %d starts%c", g_cur_seg, 10); fflush(stdout); }
@@ -118,10 +158,32 @@ static int rec_frame(uint64_t *btn, int32_t st[4]) {
     AcquireSRWLockExclusive(&g_rec_lock);
     int r = 0;
     if (g_rec_mode == 1) {
+        const float *pp = player_pos();
+        if (g_rec_n % 60 == 0 && pp) fprintf(g_rec_f, "#pos %d %.2f %.2f %.2f%c", g_rec_n, pp[0], pp[1], pp[2], 10);
+        g_rec_n++;
         fprintf(g_rec_f, "%llx %d %d %d %d %.6f %.6f%c", (unsigned long long)*btn, st[0], st[1], st[2], st[3], g_rec_gyro[0], g_rec_gyro[1], 10);
         g_rec_gyro[0] = g_rec_gyro[1] = 0;
         { static int nf; if (++nf % 300 == 0) fflush(g_rec_f); }      /* a crash loses at most 5 s */
     } else if (g_cur_seg >= 0 && g_cur_seg < g_nseg && g_rep_pos < g_seg[g_cur_seg].n) {
+        RecSeg *sg = &g_seg[g_cur_seg];
+        while (g_rep_ck < sg->npos && sg->pos[g_rep_ck].at < g_rep_pos) g_rep_ck++;
+        const float *pp = player_pos();
+        if (g_rep_ck < sg->npos && sg->pos[g_rep_ck].at == g_rep_pos && pp) {      /* drift check */
+            const float *q = sg->pos[g_rep_ck].p;
+            double d = sqrt((pp[0] - q[0]) * (pp[0] - q[0]) + (pp[1] - q[1]) * (pp[1] - q[1]) + (pp[2] - q[2]) * (pp[2] - q[2]));
+            int lvl = d > 50 ? 3 : d > 10 ? 2 : d > 1 ? 1 : 0;
+            if (lvl > g_drift_lvl || g_rep_pos % 600 == 0) {
+                printf("input_drift: segment %d (%s) frame %d: %.1f units off (recorded %.1f %.1f %.1f, now %.1f %.1f %.1f)%s%c", g_cur_seg, sg->name, g_rep_pos, d,
+                       q[0], q[1], q[2], pp[0], pp[1], pp[2], lvl > g_drift_lvl ? (lvl == 1 ? " FIRST > 1" : lvl == 2 ? " FIRST > 10" : " FIRST > 50") : "", 10);
+                fflush(stdout); if (lvl > g_drift_lvl) g_drift_lvl = lvl;
+            }
+        }
+        if (g_rec_f) {
+            const RecFrame *w = &sg->f[g_rep_pos];
+            if (g_rep_pos % 60 == 0 && pp) fprintf(g_rec_f, "#pos %d %.2f %.2f %.2f%c", g_rep_pos, pp[0], pp[1], pp[2], 10);
+            fprintf(g_rec_f, "%llx %d %d %d %d %.6f %.6f%c", (unsigned long long)w->b, w->st[0], w->st[1], w->st[2], w->st[3], w->gy[0], w->gy[1], 10);
+            if (g_rep_pos % 300 == 0) fflush(g_rec_f);
+        }
         RecFrame *f = &g_seg[g_cur_seg].f[g_rep_pos++];
         *btn = f->b; memcpy(st, f->st, 16);
         g_rep_gyro[0] += f->gy[0]; g_rep_gyro[1] += f->gy[1]; r = 1;
@@ -136,6 +198,7 @@ static void style_set(Ctx *c) { RET(rd32(A0) == NPAD_NO1 ? STYLE_FULLKEY : 0); }
 static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, int count, const NpadIdType &id), newest first */
     int n = (int)A1;
     int on = fullkey && rd32(A2) == NPAD_NO1;
+    if (on) InterlockedIncrement64(&g_p1_reads);
     if (on && g_hid_frame_hook) { uint64_t a0 = A0, a1 = A1, a2 = A2; g_hid_frame_hook(c); c->x[0] = a0; c->x[1] = a1; c->x[2] = a2; }
     int64_t s = InterlockedIncrement64(&g_sampling);
     for (int i = 0; i < n; i++) {
@@ -252,6 +315,14 @@ static void six_states(Ctx *c) {
     double dt = (double)(now.QuadPart - last.QuadPart) / (double)fq.QuadPart;
     last = now;
     if (dt > 0.5) dt = 0.5;
+    {   /* 2026-12-04: while recording or replaying, the sensor's clock is the game's (1/60 s per pad read since the last
+         * call), not the wall clock: the same turn becomes the same samples at any frame rate. SPLAT_REC_WALLDT=1 = old. */
+        static int wall = -1; static int64_t seen;
+        if (wall < 0) wall = getenv("SPLAT_REC_WALLDT") && atoi(getenv("SPLAT_REC_WALLDT"));
+        int64_t s = g_p1_reads;
+        if (g_rec_mode > 0 && !wall) dt = (double)(s - seen) / 60.0;
+        seen = s;
+    }
     static double test = -1; static long long calls; static double moved;
     if (test < 0) { const char *e = getenv("SPLAT_GYRO_TEST"); test = e ? atof(e) : 0; }      /* TEST: constant yaw, revolutions/s */
     double dyaw = g_gyro_acc[0] + test * dt, dpitch = g_gyro_acc[1];

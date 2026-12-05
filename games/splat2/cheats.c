@@ -27,6 +27,7 @@
 #define OBF_SET_F32   0x71000c041cull
 #define PLAYER_INK    0xF80
 #define INK_FILL      48
+#define PLAYER_POS    0x748      /* world position x y z (floats; copies at +0x754, +0xeb0); tools/48_posscan.py, 2026-12-04 */
 
 static volatile int g_inf_ink, g_inf_eggs;
 static void (*g_player_calc)(Ctx *c);
@@ -93,7 +94,13 @@ static void egg_fill(void) {
 static void player_calc_hook(Ctx *c) {
     uint64_t pl = c->x[0];
     g_player_calc(c);
+    if (pl) { void hid_input_player(uint64_t, float, float, float); const float *p = (const float *)(uintptr_t)(pl + PLAYER_POS); hid_input_player(pl, p[0], p[1], p[2]); }      /* drift check */
     { void hid_input_anchor(void); hid_input_anchor(); }      /* input recording/replay: the player acts from here */
+    {   /* SPLAT_POSSCAN=1 (2026-12-04, search aid): the player object's first 8 KB every 30 player updates -> logs/posscan.bin */
+        static int on = -1; static FILE *f; static unsigned n;
+        if (on < 0) { on = getenv("SPLAT_POSSCAN") && atoi(getenv("SPLAT_POSSCAN")); if (on) f = fopen("logs\\posscan.bin", "wb"); if (!f) on = 0; }
+        if (on && pl && n++ % 30 == 0) { long long nvn_front_frame_next(void); long long fr = nvn_front_frame_next(); fwrite(&fr, 8, 1, f); fwrite(&pl, 8, 1, f); fwrite((const void *)(uintptr_t)pl, 1, 0x2000, f); fflush(f); }
+    }
     if (g_inf_eggs) egg_fill(); else g_egg_n = 0;
     if (!g_inf_ink || !pl) return;
     uint64_t ink = *(volatile uint64_t *)(uintptr_t)(pl + PLAYER_INK);
