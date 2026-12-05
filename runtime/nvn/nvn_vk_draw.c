@@ -2833,9 +2833,12 @@ static void cb_sync(void) {                        /* guest memory must hold wha
  * (the wait was 3-8 ms/frame once the GPU runs a frame behind). Which ones a dispatch really wrote is unknown then, so all
  * count as written (stale: they land later, only the words compute changed). The barrier after each dispatch orders the
  * GPU side; a CPU read of a kept buffer waits for its submission (cb_kept_land). */
-static int sync_lag_on(void) { static int on = -1; if (on < 0) on = getenv("SPLAT_SYNC_LAG") && atoi(getenv("SPLAT_SYNC_LAG")); return on; }      /* opt-in: mission 2 replay 43-54 -> 56-60 fps, but Tentakeel Outpost tinted blue (2026-12-04, user); off until fixed */
+/* SPLAT_SYNC_LAG bits (2026-12-04, E055 hunt): 1 = the lagged frame fence wait, 2 = the window sync on the game thread (nvn_gl.c),
+ * 4 = compute buffers kept at a batch start without a GPU wait; 7 = all three. Off by default. */
+int nvn_sync_lag_bits(void) { static int on = -1; if (on < 0) on = getenv("SPLAT_SYNC_LAG") ? atoi(getenv("SPLAT_SYNC_LAG")) : 0; return on; }
+static int sync_lag_on(void) { return nvn_sync_lag_bits() & 1; }      /* opt-in: mission 2 replay 43-54 -> 56-60 fps, but Tentakeel Outpost tinted blue (2026-12-04, user); off until fixed */
 static void cb_sync_batch_start(void) {
-    if (sync_lag_on() && !g_cb_live && g_cb_pending && g_cb_keep > 0 && R.done < g_cb_serial) {
+    if ((nvn_sync_lag_bits() & 4) && !g_cb_live && g_cb_pending && g_cb_keep > 0 && R.done < g_cb_serial) {
         for (int i = 0; i < 256; i++) if (g_cb[i].state == 2) g_cb[i].dirty = 1;
         g_ncdisp = 0;                              /* their write masks are not read: every one counts as written */
         g_lag_cb++;
