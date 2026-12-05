@@ -91,6 +91,22 @@ void hid_input_player(uint64_t obj, float x, float y, float z) {
     g_pl[k].obj = obj; g_pl[k].n++; g_pl[k].p[0] = x; g_pl[k].p[1] = y; g_pl[k].p[2] = z;
     ReleaseSRWLockExclusive(&g_rec_lock);
 }
+static int g_snap_pending; static float g_snap_to[3]; static LONG64 g_snaps;
+static const float *player_pos(void);
+/* 2026-12-04 replay safety net (SPLAT_REPLAY_SNAP, default on in a replay; =0 off): the game is not deterministic (level 3
+ * mission drifts from frame ~300 even with identical input, clock and synchronous GPU), so at a checkpoint that is off by
+ * more than 0.25 units the player is put back on the recorded position, right before its next update (the game layer
+ * asks here and writes it). The route stays the same at any frame rate; frame-rate runs need no more. */
+int hid_input_snap(uint64_t obj, float out[3]) {
+    if (!g_snap_pending || g_rec_mode != 2) return 0;
+    AcquireSRWLockExclusive(&g_rec_lock);
+    const float *pp = player_pos(); int k = -1;
+    for (int i = 0; i < 4; i++) if (g_pl[i].obj && (k < 0 || g_pl[i].n > g_pl[k].n)) k = i;
+    int r = g_snap_pending && pp && k >= 0 && g_pl[k].obj == obj;
+    if (r) { memcpy(out, g_snap_to, 12); g_snap_pending = 0; g_snaps++; }
+    ReleaseSRWLockExclusive(&g_rec_lock);
+    return r;
+}
 static const float *player_pos(void) { int k = -1; for (int i = 0; i < 4; i++) if (g_pl[i].obj && (k < 0 || g_pl[i].n > g_pl[k].n)) k = i; return k < 0 ? NULL : g_pl[k].p; }
 extern volatile int g_autopress_stop;
 static void rec_init(void) {
@@ -180,6 +196,10 @@ static int rec_frame(uint64_t *btn, int32_t st[4]) {
         if (g_rep_ck < sg->npos && sg->pos[g_rep_ck].at == g_rep_pos && pp) {      /* drift check */
             const float *q = sg->pos[g_rep_ck].p;
             double d = sqrt((pp[0] - q[0]) * (pp[0] - q[0]) + (pp[1] - q[1]) * (pp[1] - q[1]) + (pp[2] - q[2]) * (pp[2] - q[2]));
+            static int snap = -1; if (snap < 0) snap = !(getenv("SPLAT_REPLAY_SNAP") && !atoi(getenv("SPLAT_REPLAY_SNAP")));
+            if (snap && d > 0.25) { memcpy(g_snap_to, q, 12); g_snap_pending = 1; }
+            if (snap && g_rep_pos % 600 == 0) { printf("input_snap: segment %d frame %d: %.2f units off; player put back %lld times so far%c", g_cur_seg, g_rep_pos, d, (long long)g_snaps, 10); fflush(stdout); }
+            if (snap) d = 0;      /* drift lines are for runs without the safety net */
             int lvl = d > 50 ? 3 : d > 10 ? 2 : d > 1 ? 1 : 0;
             if (lvl > g_drift_lvl || g_rep_pos % 600 == 0) {
                 printf("input_drift: segment %d (%s) frame %d: %.1f units off (recorded %.1f %.1f %.1f, now %.1f %.1f %.1f)%s%c", g_cur_seg, sg->name, g_rep_pos, d,

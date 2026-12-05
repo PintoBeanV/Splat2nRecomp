@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <stdint.h>
 #include <windows.h>
 #include "hostrt.h"
@@ -93,6 +94,15 @@ static void egg_fill(void) {
 
 static void player_calc_hook(Ctx *c) {
     uint64_t pl = c->x[0];
+    if (pl) {      /* input replay safety net: back on the recorded position before this update (hle_hid.c hid_input_snap) */
+        int hid_input_snap(uint64_t, float *); float to[3];
+        if (hid_input_snap(pl, to)) {
+            static const int offs[3] = {PLAYER_POS, 0x754, 0xeb0};      /* the position and its two copies */
+            float *p0 = (float *)(uintptr_t)(pl + PLAYER_POS); float cur[3] = {p0[0], p0[1], p0[2]};
+            for (int i = 0; i < 3; i++) { float *p = (float *)(uintptr_t)(pl + offs[i]);
+                if (fabsf(p[0] - cur[0]) < 1 && fabsf(p[1] - cur[1]) < 1 && fabsf(p[2] - cur[2]) < 1) { p[0] = to[0]; p[1] = to[1]; p[2] = to[2]; } }
+        }
+    }
     g_player_calc(c);
     if (pl) { void hid_input_player(uint64_t, float, float, float); const float *p = (const float *)(uintptr_t)(pl + PLAYER_POS); hid_input_player(pl, p[0], p[1], p[2]); }      /* drift check */
     { void hid_input_anchor(void); hid_input_anchor(); }      /* input recording/replay: the player acts from here */
