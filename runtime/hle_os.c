@@ -19,7 +19,30 @@ static uint64_t ticks_now(void) {
     uint64_t q = (uint64_t)f.QuadPart;      /* no 128-bit division on MSVC targets */
     return d / q * TICK_HZ + d % q * TICK_HZ / q;
 }
-static void o_tick(Ctx *c) { c->x[0] = ticks_now(); }
+/* 2026-12-04, game clock while recording / replaying input (hle_hid.c hid_game_frames): once the player is active the
+ * system tick advances exactly 1/60 s per game frame (player 1's pad reads), so game code that measures time sees the same
+ * values at any frame rate; while not active (loading) it follows the wall clock. Each thread adds 1 tick per call of its
+ * own, so the clock never stands still for a caller. Opt-in (SPLAT_REC_GAMECLOCK=1): it did not remove the level 3 drift. */
+int hid_game_frames(int64_t *frames);
+static uint64_t game_tick(void) {
+    static int on = -1; static SRWLOCK lk = SRWLOCK_INIT; static uint64_t gt, last_real; static int64_t last_fr = -1;
+    static __declspec(thread) uint64_t seen_gt, step;
+    if (on < 0) on = getenv("SPLAT_REC_GAMECLOCK") && atoi(getenv("SPLAT_REC_GAMECLOCK"));
+    uint64_t real = ticks_now();
+    int64_t fr; int live = hid_game_frames(&fr);
+    if (!on || live < 0) return real;
+    AcquireSRWLockExclusive(&lk);
+    if (!last_real) { gt = real; last_real = real; }
+    if (live) { if (last_fr >= 0 && fr > last_fr) gt += (uint64_t)(fr - last_fr) * (TICK_HZ / 60); }
+    else gt += real - last_real;
+    last_real = real; last_fr = live ? fr : -1;
+    uint64_t t = gt;
+    ReleaseSRWLockExclusive(&lk);
+    if (t != seen_gt) { seen_gt = t; step = 0; }
+    if (step < TICK_HZ / 240) step++;
+    return t + step;
+}
+static void o_tick(Ctx *c) { c->x[0] = game_tick(); }
 static void o_tickfreq(Ctx *c) { c->x[0] = TICK_HZ; }
 static void o_tick2span(Ctx *c) { uint64_t t = c->x[0]; c->x[0] = t / 12 * 625 + t % 12 * 625 / 12; }
 static void o_span2tick(Ctx *c) { uint64_t n = c->x[0]; c->x[0] = n / 625 * 12 + n % 625 * 12 / 625; }

@@ -4396,6 +4396,11 @@ static void vk_submit(void *arg) {
       for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);
       nvn_front_racechk(j->handles, j->count, 2); }
     cb_batch_end();
+    {   /* TEST 2026-12-04, SPLAT_DETERMINISM=1 (with SSBU_SYNC_SUBMIT=1): every batch is finished by the GPU and its results are
+         * in guest memory before the game goes on, so what the game reads back never depends on GPU timing (input replays) */
+        static int det = -1; if (det < 0) { det = getenv("SPLAT_DETERMINISM") && atoi(getenv("SPLAT_DETERMINISM")); if (det) printf("splat_determinism: on%c", 10); }
+        if (det) { cmd_wait_all(); cb_poll(); cb_landing_poll(); }
+    }
     g_tm[7] += t1 - t0; g_tm[3] += tk() - t1;
     nvn_front_count(3, 1);
 }

@@ -23,6 +23,7 @@
 #define ATTR_CONNECTED_WIRED 3u
 
 static volatile LONG64 g_sampling;
+static volatile DWORD g_p1_tid;
 static volatile LONG64 g_p1_reads;                       /* player 1's pad reads (one per game frame): the sensor's clock in a recording / replay */
 static volatile uint64_t g_buttons;              /* set by the input layer (input_host.c) */
 static volatile int32_t g_stick[4];
@@ -82,6 +83,11 @@ void hid_input_player(uint64_t obj, float x, float y, float z) {
     int k = 0; while (k < 4 && g_pl[k].obj && g_pl[k].obj != obj) k++;
     if (k == 4) { k = 0; for (int i = 1; i < 4; i++) if (g_pl[i].n < g_pl[k].n) k = i; g_pl[k].n = 0; }
     if (g_pl[k].obj != obj || !g_pl[k].n) { printf("input_player: segment %d: player object %llx updates first at pad read %lld since the mark (anchored %d)%c", g_cur_seg, (unsigned long long)obj, (long long)(g_p1_reads - g_mark_reads), g_rec_live, 10); fflush(stdout); }
+    if (g_rec_live && obj == g_pl[0].obj) {      /* diagnosis: player 1's pad reads between two updates of the player */
+        static LONG64 last, h[3], n; LONG64 d = g_p1_reads - last; last = g_p1_reads;
+        h[d <= 0 ? 0 : d == 1 ? 1 : 2]++;
+        if (++n % 600 == 0) { printf("input_sync: segment %d: pad reads between player updates over the last 600: none %lld, one %lld, two+ %lld%c", g_cur_seg, (long long)h[0], (long long)h[1], (long long)h[2], 10); fflush(stdout); h[0] = h[1] = h[2] = 0; }
+    }
     g_pl[k].obj = obj; g_pl[k].n++; g_pl[k].p[0] = x; g_pl[k].p[1] = y; g_pl[k].p[2] = z;
     ReleaseSRWLockExclusive(&g_rec_lock);
 }
@@ -145,6 +151,9 @@ void hid_input_anchor(void) {
         else rt_log("hid", "input record: player active, frames count from here"); }
     ReleaseSRWLockExclusive(&g_rec_lock);
 }
+/* the game clock (hle_os.c game_tick): -1 = no recording or replay, 0 = the player is not active (loading), 1 = active;
+ * frames = player 1's pad reads so far */
+int hid_game_frames(int64_t *frames) { *frames = g_p1_reads; return g_rec_mode <= 0 ? -1 : g_rec_live; }
 /* 1 = the recording is over (all segments played), 2 = the current segment is played out but more follow (the caller
  * waits a while for the next scene: a replay that went another way never gets there) */
 int hid_input_replay_done(void) {
@@ -198,7 +207,7 @@ static void style_set(Ctx *c) { RET(rd32(A0) == NPAD_NO1 ? STYLE_FULLKEY : 0); }
 static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, int count, const NpadIdType &id), newest first */
     int n = (int)A1;
     int on = fullkey && rd32(A2) == NPAD_NO1;
-    if (on) InterlockedIncrement64(&g_p1_reads);
+    if (on) { InterlockedIncrement64(&g_p1_reads); g_p1_tid = GetCurrentThreadId(); }
     if (on && g_hid_frame_hook) { uint64_t a0 = A0, a1 = A1, a2 = A2; g_hid_frame_hook(c); c->x[0] = a0; c->x[1] = a1; c->x[2] = a2; }
     int64_t s = InterlockedIncrement64(&g_sampling);
     for (int i = 0; i < n; i++) {
@@ -321,6 +330,11 @@ static void six_states(Ctx *c) {
         if (wall < 0) wall = getenv("SPLAT_REC_WALLDT") && atoi(getenv("SPLAT_REC_WALLDT"));
         int64_t s = g_p1_reads;
         if (g_rec_mode > 0 && !wall) dt = (double)(s - seen) / 60.0;
+        if (g_rec_mode > 0) {      /* diagnosis: pad reads between two sensor reads, and whether both come from one thread */
+            static LONG64 h[3], n, same;
+            h[s - seen <= 0 ? 0 : s - seen == 1 ? 1 : 2]++; same += GetCurrentThreadId() == g_p1_tid;
+            if (++n % 600 == 0) { printf("input_sync: sensor reads: pad reads since the last sensor read none %lld, one %lld, two+ %lld; on the pad's thread %lld of 600%c", (long long)h[0], (long long)h[1], (long long)h[2], (long long)same, 10); fflush(stdout); h[0] = h[1] = h[2] = same = 0; }
+        }
         seen = s;
     }
     static double test = -1; static long long calls; static double moved;
