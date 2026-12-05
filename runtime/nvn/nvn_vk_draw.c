@@ -601,6 +601,7 @@ static void pt_mark(int w, int h, int ncol, int cf, int depth, int win, int what
     vkCmdWriteTimestamp(R.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pt_pool, (uint32_t)(si * PT_MAX + g_pt_slot[si].n));
     g_pt_slot[si].kind[g_pt_slot[si].n++] = (uint8_t)k; g_pt_slot[si].fight = g_in_fight; g_pt_slot[si].last_what = what;
 }
+static long long g_sub_frame[256];                 /* game frame of each submission (by serial), for splat_swait */
 /* Ends the command buffer being recorded and gives it to the queue. Returns its number (the last one when nothing was recorded). */
 static uint64_t cmd_submit(VkSemaphore wait, VkSemaphore signal) {
     if (!R.recording) { if (!wait && !signal) return R.serial; cmd_begin(); }
@@ -618,6 +619,7 @@ static uint64_t cmd_submit(VkSemaphore wait, VkSemaphore signal) {
     sb.commandBufferCount = 1; sb.pCommandBuffers = &s->cmd;
     { LONG64 tq = tk(); VKC(vkQueueSubmit(V.queue, 1, &sb, s->fence)); g_rw[RW_QSUBMIT] += tk() - tq; }
     s->pending = 1; s->serial = ++R.serial;
+    g_sub_frame[R.serial & 255] = nvn_front_frame_next();
     R.recording = 0; R.cmd = NULL; R.flushes++;
     return R.serial;
 }
@@ -2500,6 +2502,7 @@ typedef struct { uint64_t wm_off; uint32_t written; int16_t cb[16]; } CDisp;
 static CB g_cb[256];
 static CDisp g_cdisp[2048];
 static int g_ncdisp, g_cb_live, g_cb_pending, g_cb_cached = -1;
+static LONG64 g_lag_cb;                            /* SPLAT_SYNC_LAG: batch starts that kept the last batch's compute buffers without waiting */
 static uint64_t g_cb_serial;                       /* the submission the pending CBs wait for */
 /* SSBU_VK_CBKEEP: the buffer's bytes go to guest memory. With the snapshot of the fill (SSBU_VK_CBMERGE, the default) only
  * the words compute changed since the fill are written, and a word the game changed since then stays the game's. */
@@ -2600,6 +2603,10 @@ static void cb_ring_wrap(void) { if (g_cb_pending) cb_land(0); else cb_masks(); 
  * that used it last has finished (it became "kept" only then); its Vulkan buffer is not given out again before the
  * submission that ended that batch has finished (busy). */
 static void cb_kept_land(CB *c, int cause) {
+    if (R.done < c->kserial) {                     /* SPLAT_SYNC_LAG: kept before its submission finished (cb_sync_batch_start) */
+        if (R.recording && c->kserial > R.serial) cmd_submit(NULL, NULL);
+        for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && R.slot[i].serial <= c->kserial) slot_wait(&R.slot[i]);
+    }
     LONG64 t0 = tk();
     cg_unguard((int)(c - g_cb));
     cb_keep_back(c, NULL);
@@ -2821,6 +2828,21 @@ static void cb_sync(void) {                        /* guest memory must hold wha
         R.cb_waits++; R.cb_wait_ticks += t1.QuadPart - t0.QuadPart;
     }
     cb_land(mid);
+}
+/* SPLAT_SYNC_LAG (2026-12-04, default on): at a batch start the last batch's compute buffers become kept WITHOUT waiting for the GPU
+ * (the wait was 3-8 ms/frame once the GPU runs a frame behind). Which ones a dispatch really wrote is unknown then, so all
+ * count as written (stale: they land later, only the words compute changed). The barrier after each dispatch orders the
+ * GPU side; a CPU read of a kept buffer waits for its submission (cb_kept_land). */
+static int sync_lag_on(void) { static int on = -1; if (on < 0) on = !(getenv("SPLAT_SYNC_LAG") && !atoi(getenv("SPLAT_SYNC_LAG"))); return on; }      /* default on (mission 2 replay 43-54 -> 56-60 fps); =0 = old */
+static void cb_sync_batch_start(void) {
+    if (sync_lag_on() && !g_cb_live && g_cb_pending && g_cb_keep > 0 && R.done < g_cb_serial) {
+        for (int i = 0; i < 256; i++) if (g_cb[i].state == 2) g_cb[i].dirty = 1;
+        g_ncdisp = 0;                              /* their write masks are not read: every one counts as written */
+        g_lag_cb++;
+        cb_land(0);
+        return;
+    }
+    cb_sync();
 }
 /* PR #41 (v1Ta44): finalization runs in queue order, while the guest storage still exists. Drain every overlapping CB,
  * including state 4 (an asynchronous landing). Never use the per-batch kept index here: cb_sync can add entries to it
@@ -4355,7 +4377,7 @@ static void vk_submit(void *arg) {
     if (!V.alive) return;                          /* after the shutdown at exit: the device is gone */
     prewarm_wait();
     LONG64 t0 = tk();
-    cb_sync();                                     /* what the last batch's dispatches wrote is in guest memory before this batch reads it */
+    cb_sync_batch_start();                         /* what the last batch's dispatches wrote is in guest memory before this batch reads it */
     g_cb_batch++;
     if (g_cb_nkept) cb_kept_age();
     cb_kept_index();
@@ -4416,6 +4438,7 @@ static void vk_poll_done(void) {
  * game, our replay and the GPU run one after another (level 3, slow seconds: SyncWait fence 3.7 ms/frame). Not for
  * QueueWaitSync (server waits). Counts: splat_esync line every 600 waits. */
 static int g_esync = -1, g_esync_server;
+static LONG64 g_lag_n;
 static LONG64 g_esync_early, g_esync_waited;
 static int esync_ok(uint64_t want) {
     if (g_cb_pending) return 0;
@@ -4438,9 +4461,23 @@ static void vk_sync_wait(void *arg) {
         if ((g_esync_early + g_esync_waited) % 600 == 0) { printf("splat_esync: frame %lld: game SyncWaits answered early %lld, waited for the GPU %lld (write-back / query / compute copy-back)%c", (long long)nvn_front_frame_next(), (long long)g_esync_early, (long long)g_esync_waited, 10); fflush(stdout); }
         if (ok) { j->result = 1; return; }
     }
+    /* 2026-12-04, SPLAT_SYNC_LAG (default on; =0 = old): splat_swait showed the game waiting, at the start of each frame, on the newest
+     * fence (made the previous frame, nothing submitted after it): game, replay and GPU ran in series. Such a wait now waits
+     * only for the submissions of the frames BEFORE that fence's frame: one frame of GPU work stays in flight, and what the
+     * GPU writes back for the guest (linear targets, query reports) reaches the game one frame later. */
+    static int said;
+    if (!said && sync_lag_on()) { said = 1; printf("splat_synclag: on%c", 10); fflush(stdout); }
+    if (sync_lag_on() && !g_esync_server && want == R.serial && g_sub_frame[want & 255] < nvn_front_frame_next()) {
+        long long f = g_sub_frame[want & 255]; uint64_t upto = 0;
+        for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && R.slot[i].serial < want && g_sub_frame[R.slot[i].serial & 255] < f && R.slot[i].serial > upto) upto = R.slot[i].serial;
+        g_lag_n++;
+        if (!upto) { j->result = 1; return; }
+        want = upto;
+    }
     for (int i = 0; i < NSLOT; i++) {
         Slot *s = &R.slot[i];
         if (!s->pending || s->serial != want) continue;
+        j->gpu_waited = 1; j->gap_frames = (int)(nvn_front_frame_next() - g_sub_frame[want & 255]); j->gap_subs = (int)(R.serial - want); j->unsubmitted = R.recording;
         LONG64 tw0 = tk();
         VkResult r = vkWaitForFences(V.device, 1, &s->fence, VK_TRUE, j->timeout);
         g_rw[RW_SYNCFENCE] += tk() - tw0;

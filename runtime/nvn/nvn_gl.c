@@ -5439,6 +5439,34 @@ static void job_sync_wait(void *arg) {
     GLenum r = glClientWaitSync(j->o->s, 1 /* SYNC_FLUSH_COMMANDS_BIT */, j->timeout);
     j->result = r == 0x911A ? 0 : r == 0x911C ? 1 : r == 0x911B ? 2 : 3;       /* already signaled, condition satisfied, timeout expired, failed */
 }
+/* 2026-12-04, SPLAT_SECLOG splat_swait (every ~2 s): the game's SyncWaits that went to the render thread, by guest caller:
+ * ms/frame the game thread waited, and for those that waited on the GPU, how many frames / submissions newer than the
+ * waited fence existed (0 frames = the game waits for the frame it just submitted: game, replay and GPU run in series). */
+static int swait_seclog(void) { static int on = -1; if (on < 0) on = getenv("SPLAT_SECLOG") && atoi(getenv("SPLAT_SECLOG")); return on; }
+typedef struct { uint64_t lr; LONG64 n, tk, ngpu, tkgpu, fr0, fr1, frn, subs, unsub; } SwaitRow;
+static SwaitRow g_sw[12]; static SRWLOCK g_sw_lock; static LONG64 g_sw_t0; static long long g_sw_f0;
+static void swait_note(uint64_t lr, const SyncJob *j, LONG64 dt) {
+    AcquireSRWLockExclusive(&g_sw_lock);
+    int k = 0; while (k < 11 && g_sw[k].lr && g_sw[k].lr != lr) k++;
+    SwaitRow *r = &g_sw[k]; r->lr = k == 11 ? 0 : lr;
+    r->n++; r->tk += dt;
+    if (j->gpu_waited) { r->ngpu++; r->tkgpu += dt; if (j->gap_frames <= 0) r->fr0++; else if (j->gap_frames == 1) r->fr1++; else r->frn++; r->subs += j->gap_subs; r->unsub += j->unsubmitted; }
+    LONG64 now = pf_now(); long long fr = nvn_front_frame_next();
+    if (!g_sw_t0) { g_sw_t0 = now; g_sw_f0 = fr; }
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    if (now - g_sw_t0 >= 2 * fq.QuadPart && fr > g_sw_f0) {
+        double kq = 1000.0 / (double)fq.QuadPart, nf = (double)(fr - g_sw_f0);
+        char buf[1400]; int o = snprintf(buf, sizeof buf, "splat_swait: frame %lld | game SyncWaits by caller: lr n/frame ms/frame (GPU-waited n, ms/frame; fence age 0/1/2+ frames; newer submissions avg; unsubmitted work)", fr);
+        for (int q = 0; q < 12; q++) if (g_sw[q].n && o < (int)sizeof buf - 160) {
+            SwaitRow *s = &g_sw[q];
+            o += snprintf(buf + o, sizeof buf - (size_t)o, " | %llx %.1f %.2f (%lld, %.2f; %lld/%lld/%lld; %.1f; %lld)", (unsigned long long)s->lr, (double)s->n / nf, (double)s->tk * kq / nf,
+                          (long long)s->ngpu, (double)s->tkgpu * kq / nf, (long long)s->fr0, (long long)s->fr1, (long long)s->frn, s->ngpu ? (double)s->subs / (double)s->ngpu : 0.0, (long long)s->unsub);
+        }
+        printf("%s%c", buf, 10); fflush(stdout);
+        memset(g_sw, 0, sizeof g_sw); g_sw_t0 = now; g_sw_f0 = fr;
+    }
+    ReleaseSRWLockExclusive(&g_sw_lock);
+}
 static void sync_wait(Ctx *c) {                         /* (sync, timeoutNs) -> NVNsyncWaitResult */
     L1T("sync wait %llx%s", (unsigned long long)A0, hobj(A0, K_SYNC) == g_window_sync ? " (WINDOW texture)" : "");
     SyncObj *o = hobj(A0, K_SYNC);
@@ -5449,7 +5477,13 @@ static void sync_wait(Ctx *c) {                         /* (sync, timeoutNs) -> 
     static int fast = -1;
     if (fast < 0) fast = !(getenv("SPLAT_SYNC_FAST") && !atoi(getenv("SPLAT_SYNC_FAST")));
     if (o && fast && g_rb == &rb_vk && !o->pend && o->s && nvn_vk_serial_done((uint64_t)(uintptr_t)o->s - 1)) { InterlockedIncrement64(&g_sync_fast_n); RET(0); return; }      /* NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED */
-    if (o) gl_run(g_rb->sync_wait, &j);
+    /* SPLAT_SYNC_LAG (2026-12-04, default on; =0 = old): the window texture's sync, never fenced, is answered here: its trip through the queue
+     * only held the game until the render thread had replayed the last frame (4-5 ms/frame in mission 2). The lagged fence
+     * wait (nvn_vk_draw.c vk_sync_wait) still bounds how far the game runs ahead. */
+    static int lag = -1;
+    if (lag < 0) lag = !(getenv("SPLAT_SYNC_LAG") && !atoi(getenv("SPLAT_SYNC_LAG")));
+    if (lag && g_rb == &rb_vk && o && o == g_window_sync && !o->pend && !o->s) j.result = 3;
+    else if (o) { LONG64 tw = swait_seclog() ? pf_now() : 0; gl_run(g_rb->sync_wait, &j); if (tw) swait_note(c->x[30], &j, pf_now() - tw); }
     if (o && o == g_window_sync && A1 && j.result == 3) {      /* P3 round 3: the window texture's sync (never fenced by us): it is free at the refresh that shows the queued frame (display.c) */
         if (l1_pipe_wait()) j.result = 1; else {      /* L1 round 2: pipe mode does not hold here */
         l1_early_present();                                    /* L1 (latency = early / SSBU_L1_EARLY=1): the picture the game finished before this wait goes to the window now (at its tick) */
