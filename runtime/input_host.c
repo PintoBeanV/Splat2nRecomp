@@ -7,7 +7,7 @@
  * button / wheel direction, a gamepad button or a gamepad axis direction; the gamepad's sticks as analog sticks; the mouse
  * as the motion sensor (gyro aiming, hle_hid.c six_states) or as the right stick. Profiles are files in
  * <exe folder>\..\config\input\ (<name>.ini; active.txt names the one in use), edited in the options menu (Esc / F1,
- * menu.cpp Input page). F2 turns mouse look off / on (to get the cursor back). While the menu is open the game gets a
+ * menu.cpp Input page). F2 turns mouse look off / on (to get the cursor back). Hold G: fast-forward dialogue (A pressed repeatedly). While the menu is open the game gets a
  * neutral controller (menu_input_blocked), the live state is still read for the menu's highlights. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -491,6 +491,15 @@ static DWORD WINAPI input_thread(void *arg) {
         /* stick direction bits, as the console sets them (half deflection) */
         if (lx < -16384) b |= 1ull << B_LSL; if (lx > 16384) b |= 1ull << B_LSR; if (ly > 16384) b |= 1ull << B_LSU; if (ly < -16384) b |= 1ull << B_LSD;
         if (rx < -16384) b |= 1ull << B_RSL; if (rx > 16384) b |= 1ull << B_RSR; if (ry > 16384) b |= 1ull << B_RSU; if (ry < -16384) b |= 1ull << B_RSD;
+        {   /* 2026-12-05, hold G = fast-forward dialogue (user: replaying a long talk to re-test was a hassle): A pressed and released
+             * in turn, 32 ms each (~15 presses a second; each state lasts at least one frame even at 30 fps). Not a real skip: the
+             * game's event flow runs as normal, so story flags and saves stay as they would be. Choices get their default (A). */
+            static int ff_said;
+            if (focused() && key('G') && !menu_is_open()) {
+                if (!ff_said) { ff_said = 1; printf("input: fast-forward (G held): A pressed repeatedly\n"); fflush(stdout); }
+                if ((tick / 8) & 1) b |= 1ull << k_target_bit[IM_A]; else b &= ~(1ull << k_target_bit[IM_A]);
+                any = 1;
+            } }
         InterlockedExchange64(&g_live_buttons, (LONG64)b);
         InterlockedExchange(&g_live_sticks[0], lx); InterlockedExchange(&g_live_sticks[1], ly);
         InterlockedExchange(&g_live_sticks[2], rx); InterlockedExchange(&g_live_sticks[3], ry);
