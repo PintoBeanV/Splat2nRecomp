@@ -382,6 +382,8 @@ static int oq_event(int kind, uint64_t addr, uint64_t ts) {      /* 0 = not take
 }
 static void wb_record(void); static void wb_collect_slot(int si);      /* E026: linear render targets written back to guest memory */
 static Tex *g_wb_tgt[8]; static int g_wb_ntgt, g_wb_on = -1; static LONG64 g_wb_n, g_wb_bytes, g_wb_skip;
+static int g_wb_split; static LONG64 g_wb_splits;      /* E055 (SPLAT_SYNC_LAG bit 32): a pass with write-backs ended: submit before the next pass */
+int nvn_sync_lag_bits(void);
 static int wb_on(void) { if (g_wb_on < 0) { const char *e = getenv("SPLAT_RTWB"); g_wb_on = !(e && !atoi(e)); } return g_wb_on; }
 static void pass_end(void) { if (R.in_pass) { oq_end(); vkCmdEndRendering(R.cmd); R.in_pass = 0; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); blk_flush(); wb_record(); } }
 static LONG64 g_tm[12];                          /* ticks: 0 wait for a submission, 1 copy-back, 2 dispatch, 3 batch replay, 4 present, 5 pipelines, 6 modules, 7 copy-back wait at batch start, 8 draw preparation */
@@ -1942,6 +1944,12 @@ static int pass_begin(void) {
     g_wb_ntgt = 0;
     if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : VK_SPLIT_DEFAULT; }
     if (g_split > 0 && R.recording && g_cmd_draws >= g_split) { cmd_submit(NULL, NULL); g_splits++; }      /* round 16: the GPU starts on what is recorded so far (a pass has just ended: nothing is cut in two) */
+    /* E055, 2026-12-05 (SPLAT_SYNC_LAG bit 32): the SH write-back passes go to the GPU in their own submission at once, so the
+     * game's lagged frame wait can wait for just that submission (vk_sync_wait) and the rest of the frame stays in flight */
+    if (g_wb_split) {      /* once per run of write-back passes (the SH passes come in a row: a submit after each was ~13 a frame) */
+        int lin = 0; for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex; if (nvn_front_tex_alive(t) && (t->b.flags & 0x50)) lin = 1; }
+        if (!lin) { g_wb_split = 0; if ((nvn_sync_lag_bits() & 32) && R.recording) { cmd_submit(NULL, NULL); g_wb_splits++; } }
+    }
     cmd_begin();
     R.pass_rs = 0;
     memset(ca, 0, sizeof ca); memset(&da, 0, sizeof da);
@@ -2835,8 +2843,10 @@ static void cb_sync(void) {                        /* guest memory must hold wha
  * GPU side; a CPU read of a kept buffer waits for its submission (cb_kept_land). */
 /* SPLAT_SYNC_LAG bits (2026-12-04, E055 hunt): 1 = the lagged frame fence wait, 2 = the window sync on the game thread (nvn_gl.c),
  * 4 = compute buffers kept at a batch start without a GPU wait; 7 = all three. Off by default. */
-int nvn_sync_lag_bits(void) { static int on = -1; if (on < 0) on = getenv("SPLAT_SYNC_LAG") ? atoi(getenv("SPLAT_SYNC_LAG")) : 0; return on; }
-static int sync_lag_on(void) { return nvn_sync_lag_bits() & 1; }      /* opt-in: mission 2 replay 43-54 -> 56-60 fps, but Tentakeel Outpost tinted blue (2026-12-04, user); off until fixed */
+/* 2026-12-05: default 47 = 1 lagged frame wait, 2 window sync on the game thread, 4 compute kept, 8+32 SH write-back passes
+ * submitted early and waited for (E055 fix). Mission 2 replay back to back: 54.9 vs 47.1 fps. SPLAT_SYNC_LAG=0 = old. */
+int nvn_sync_lag_bits(void) { static int on = -1; if (on < 0) on = getenv("SPLAT_SYNC_LAG") ? atoi(getenv("SPLAT_SYNC_LAG")) : 47; return on; }
+static int sync_lag_on(void) { return nvn_sync_lag_bits() & 1; }      /* the blue tint (E055) came from the SH write-backs: bits 8 + 32 */
 static void cb_sync_batch_start(void) {
     if ((nvn_sync_lag_bits() & 4) && !g_cb_live && g_cb_pending && g_cb_keep > 0 && R.done < g_cb_serial) {
         for (int i = 0; i < 256; i++) if (g_cb[i].state == 2) g_cb[i].dirty = 1;
@@ -3763,6 +3773,7 @@ static void wb_record(void) {
         if (was != VK_IMAGE_LAYOUT_UNDEFINED) vt_layout(vt, was);
         g_wb[si].n++; any = 1;
     }
+    if (any) g_wb_split = 1;
     if (any) {                                     /* the copies are visible to the host once the fence has signalled */
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -4480,15 +4491,22 @@ static void vk_sync_wait(void *arg) {
         for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && R.slot[i].serial < want && g_sub_frame[R.slot[i].serial & 255] < f && R.slot[i].serial > upto) upto = R.slot[i].serial;
         /* E055 hunt (2026-12-05): bit 8 = no lag when a skipped submission writes linear targets back (E026 SH), bit 16 = none
          * when one carries query reports; splat_synclag line every 600 lagged-or-refused waits */
+        /* bit 32: instead of refusing, wait up to the newest skipped submission with write-backs (bit 32 also submits those early) */
         int bits = nvn_sync_lag_bits(), refuse = 0;
-        static LONG64 n_wb, n_oq, n_ok;
+        uint64_t wbmax = 0;
+        static LONG64 n_wb, n_oq, n_ok, n_part, n_part_left;
         for (int i = 0; i < NSLOT; i++) {
             if (!R.slot[i].pending || R.slot[i].serial <= upto || R.slot[i].serial > want) continue;
-            if (g_wb[i].n) { n_wb++; if (bits & 8) refuse = 1; }
+            if (g_wb[i].n) { n_wb++; if (bits & 8) refuse = 1; if (R.slot[i].serial > wbmax) wbmax = R.slot[i].serial; }
             if (g_oq_on > 0 && g_oq[i].nev) { n_oq++; if (bits & 16) refuse = 1; }
         }
+        if (refuse && (bits & 32) && wbmax) {
+            int oq_late = 0;      /* a query report after the write-back submission still needs the full wait with bit 16 */
+            if (bits & 16) for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && R.slot[i].serial > wbmax && R.slot[i].serial <= want && g_oq_on > 0 && g_oq[i].nev) oq_late = 1;
+            if (!oq_late) { refuse = 0; if (wbmax > upto) { upto = wbmax; n_part++; n_part_left += (LONG64)(want - wbmax); } }
+        }
         if (!refuse) n_ok++;
-        if ((g_lag_n + 1) % 600 == 0) { printf("splat_synclag: frame %lld: waits %lld lagged %lld; skipped submissions with write-backs %lld, with query reports %lld%c", (long long)nvn_front_frame_next(), (long long)g_lag_n + 1, (long long)n_ok, (long long)n_wb, (long long)n_oq, 10); fflush(stdout); }
+        if ((g_lag_n + 1) % 600 == 0) { printf("splat_synclag: frame %lld: waits %lld lagged %lld (%lld only up to the write-back submission, %.2f submissions left in flight each; early submits %lld); skipped submissions with write-backs %lld, with query reports %lld%c", (long long)nvn_front_frame_next(), (long long)g_lag_n + 1, (long long)n_ok, (long long)n_part, n_part ? (double)n_part_left / (double)n_part : 0.0, (long long)g_wb_splits, (long long)n_wb, (long long)n_oq, 10); fflush(stdout); }
         g_lag_n++;
         if (!refuse) {
             if (!upto) { j->result = 1; return; }
