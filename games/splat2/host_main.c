@@ -89,8 +89,14 @@ int main(int argc, char **argv) {
          * SSBU_VK_PREWARM_WAIT_MS=15000: the first frame waits up to 15 s for those (~3 s on a warm cache) so the first
          * screens draw complete; a cold cache starts after 15 s and builds the rest in the background (draws skipped).
          * SSBU_VK_SCALE=0.6667: the scene at 1280x720 (Splatoon 2's own docked resolution) instead of 1080p. Run 147: character
-         * creation ~32 -> ~55 fps; the AMD laptop GPU was the limit (55 ms GPU wait per frame at 1080p). SSBU_VK_SCALE=1 = 1080p. */
-        static const char *const def[][2] = {{"SSBU_VK_HANDOVER", "0"}, {"SSBU_VK_PREWARM_WAIT_MS", "15000"}, {"SSBU_VK_SCALE", "0.6667"}};
+         * creation ~32 -> ~55 fps; the AMD laptop GPU was the limit (55 ms GPU wait per frame at 1080p). SSBU_VK_SCALE=1 = 1080p.
+         * SSBU_VK_PREP=1 (2026-12-06): the first start compiles EVERY shader stage of the game's data (3113 containers, ~22k
+         * stages, written to cache/vk_containers2 by tools/51_bnsh_extract.py) behind a "PREPARING SHADERS NN %" screen,
+         * then never again on this GPU + driver (marker in cache/vk). No container files: nothing happens. Off: SSBU_VK_PREP=0.
+         * SPLAT_PREP_AREA=1 (same day, after a full pass looked like 1-2 h on the laptop): the first start makes only common.txt
+         * (layouts, effects, Shader/, System/), each model's container is made when the game loads it (once per PC).
+         * SPLAT_PREP_AREA=0 = everything at the first start. Stages over SPLAT_PREP_BIG=12288 bytes are left to their draw. */
+        static const char *const def[][2] = {{"SSBU_VK_HANDOVER", "0"}, {"SSBU_VK_PREWARM_WAIT_MS", "15000"}, {"SSBU_VK_SCALE", "0.6667"}, {"SSBU_VK_PREP", "1"}, {"SPLAT_PREP_AREA", "1"}};
         for (int i = 0; i < (int)(sizeof def / sizeof def[0]); i++) if (!getenv(def[i][0])) _putenv_s(def[i][0], def[i][1]);
     }
     setvbuf(stdout, NULL, _IONBF, 0);

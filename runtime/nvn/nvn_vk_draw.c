@@ -4659,11 +4659,11 @@ static int g_isem;
  *   - while the container store is read from data.arc (first start) and while the preparation runs: a thinner bar on every
  *     presented frame, NOT near a fight.
  * SSBU_VK_PROGRESS=0 turns it off. The image: 8x8, two layers (bar colour, track colour), cleared once; drawn by two blits. */
-static struct { VkImage img; VMem mem; int made, on; float frac; int thick; void *bar_arg; int screen; char text[4][48]; } g_ovl = {.on = -1};
+static struct { VkImage img; VMem mem; int made, on; float frac; int thick; void *bar_arg; int screen; char text[10][64]; } g_ovl = {.on = -1};      /* text 0-3: the screen; 4-9: the debug lines (SPLAT_PREP_DEBUG) */
 /* Session 14: text of the first-run preparation screen. A built-in 5x7 dot font (digits, capitals, % / : . -), each lit dot
  * one blit of the overlay's light layer; no game asset. */
 static void ovl_text(uint32_t index, int x, int y, int dot, const char *s) {
-    static const char k_ch[] = "0123456789%/:.-ABCDEFGHIKLMNOPRSTUVWXY";
+    static const char k_ch[] = "0123456789%/:.-ABCDEFGHIKLMNOPRSTUVWXYJQZ_=(),";      /* lower case is drawn as capitals */
     static const uint8_t k_gl[][7] = {
         {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}, {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},
         {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C},
@@ -4672,11 +4672,14 @@ static void ovl_text(uint32_t index, int x, int y, int dot, const char *s) {
         {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, {0x11,0x12,0x14,0x18,0x14,0x12,0x11},
         {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},
         {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, {0x11,0x11,0x11,0x11,0x11,0x0A,0x04},
-        {0x11,0x11,0x11,0x15,0x15,0x15,0x0A}, {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, {0x11,0x11,0x11,0x0A,0x04,0x04,0x04}};
+        {0x11,0x11,0x11,0x15,0x15,0x15,0x0A}, {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, {0x11,0x11,0x11,0x0A,0x04,0x04,0x04},
+        {0x07,0x02,0x02,0x02,0x02,0x12,0x0C}, {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, {0x00,0x00,0x00,0x00,0x00,0x00,0x1F},
+        {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00}, {0x02,0x04,0x08,0x08,0x08,0x04,0x02}, {0x08,0x04,0x02,0x02,0x02,0x04,0x08}, {0x00,0x00,0x00,0x00,0x0C,0x04,0x08}};
     int W = (int)V.extent.width, H = (int)V.extent.height;
     for (; *s; s++, x += 6 * dot) {
-        const char *q = strchr(k_ch, *s);
-        if (!q || *s == ' ') continue;
+        char ch = *s >= 'a' && *s <= 'z' ? (char)(*s - 32) : *s;
+        const char *q = ch ? strchr(k_ch, ch) : NULL;
+        if (!q || ch == ' ') continue;
         const uint8_t *g = k_gl[q - k_ch];
         for (int r = 0; r < 7; r++) for (int c = 0; c < 5; c++) {
             if (!(g[r] >> (4 - c) & 1)) continue;
@@ -4791,8 +4794,13 @@ static void overlay_draw(uint32_t index) {
         vkCmdBlitImage(R.cmd, g_ovl.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, V.images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
     }
     if (g_ovl.screen) {                             /* session 14: the first-run preparation screen: four lines of text over the bar */
-        int dot = H / 180 > 1 ? H / 180 : 2;
-        for (int i = 0; i < 4; i++) if (g_ovl.text[i][0]) { int d = i ? dot : dot * 2; ovl_text(index, (W - (int)strlen(g_ovl.text[i]) * 6 * d) / 2, H / 4 + i * dot * 22, d, g_ovl.text[i]); }
+        int dot = H / 180 > 1 ? H / 180 : 2, dbg = 0, y = 0;
+        for (int i = 4; i < 10; i++) if (g_ovl.text[i][0]) dbg = 1;
+        y = dbg ? H / 10 : H / 4;
+        for (int i = 0; i < 4; i++) if (g_ovl.text[i][0]) { int d = i ? dot : dot * 2; ovl_text(index, (W - (int)strlen(g_ovl.text[i]) * 6 * d) / 2, y, d, g_ovl.text[i]); y += dot * 22; }
+        {   int d = dot / 2 > 2 ? dot / 2 : 2, x = W / 10;      /* the debug lines: smaller, left-aligned */
+            for (int i = 4; i < 10; i++) if (g_ovl.text[i][0]) { ovl_text(index, x, y, d, g_ovl.text[i]); y += d * 12; }
+        }
     }
 }
 static void vk_present2(void *arg, int progress);
@@ -4859,6 +4867,7 @@ static void prep_first_hold(LONG64 frame) {
         g_prep_urgent = 1;
         WakeAllConditionVariable(&g_jq_cv);
         LONG64 dn = g_pq_done, qd = g_pq_queued, left_files = g_prep_nfiles - g_prep_read;
+        if (g_prep_total > 0) { left_files = 0; if (qd < g_prep_total) qd = g_prep_total; }      /* Splat2PC: the index's real count, not 90 a file */
         double el = (double)(tk() - t0) / (double)fq.QuadPart, f;
         if (loadall) {   /* a safety net, never seen: no job done and no file read for 30 s = let the game go on (the loading screens make the rest) */
             if (dn + g_prep_read != dn_last) { dn_last = dn + g_prep_read; tprog = tk(); }
@@ -4877,12 +4886,26 @@ static void prep_first_hold(LONG64 frame) {
         else snprintf(g_ovl.text[1], sizeof g_ovl.text[1], "%lld / %lld", (long long)dn, (long long)(qd + left_files * 90));
         if (eta >= 0) snprintf(g_ovl.text[2], sizeof g_ovl.text[2], "ABOUT %d:%02d LEFT", eta / 60, eta % 60); else snprintf(g_ovl.text[2], sizeof g_ovl.text[2], "TIME LEFT: ...");
         snprintf(g_ovl.text[3], sizeof g_ovl.text[3], loadall ? "NO SHADER LOADING BEFORE A FIGHT" : "FIRST START ONLY");
+        if (pdbg_on()) {   /* Splat2PC 2026-12-06: the debug lines (SPLAT_PREP_DEBUG=0 hides them) */
+            static const char *const sn[] = {"VS", "FS", "S2", "S3", "S4", "S5"};
+            LONG64 cs = g_pdbg_busy > 0 ? (tk() - g_pdbg_cur_t0) * 10 / fq.QuadPart : 0, lst = g_pdbg_last_stage, mst = g_pdbg_max_stage;
+            PROCESS_MEMORY_COUNTERS_EX pm; memset(&pm, 0, sizeof pm); pm.cb = sizeof pm;
+            K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof pm);
+            snprintf(g_ovl.text[4], sizeof g_ovl.text[4], "FILE %d / %d  %.36s", g_prep_read, g_prep_nfiles, g_pdbg_file);
+            snprintf(g_ovl.text[5], sizeof g_ovl.text[5], "STAGES %lld  FROM RECORDS %lld  LIBRARIES %lld  FAILED %lld", (long long)g_prep_stages, (long long)g_prep_fromrec, (long long)g_prep_libs, (long long)g_pdbg_fail);
+            snprintf(g_ovl.text[6], sizeof g_ovl.text[6], "WORKERS %d  BUSY %lld  JOBS %lld / %lld  SEEN %lld", g_pw_nthread, (long long)g_pdbg_busy, (long long)dn, (long long)qd, (long long)(g_prep_dup + g_prep_had));
+            snprintf(g_ovl.text[7], sizeof g_ovl.text[7], "NOW %016llX %lld.%lldS  LAST %016llX %s %.2fS", (unsigned long long)g_pdbg_cur_hb, (long long)(cs / 10), (long long)(cs % 10),
+                     (unsigned long long)g_pdbg_last_hb, lst >= 0 && lst < 6 ? sn[lst] : "-", (double)g_pdbg_last_us / 1e6);
+            snprintf(g_ovl.text[8], sizeof g_ovl.text[8], "SLOWEST %016llX %s %.1fS", (unsigned long long)g_pdbg_max_hb, mst >= 0 && mst < 6 ? sn[mst] : "-", (double)g_pdbg_max_us / 1e6);
+            snprintf(g_ovl.text[9], sizeof g_ovl.text[9], "ELAPSED %d:%02d  RATE %.1f /S  MEMORY %llu MB  BIG LEFT OUT %lld", (int)el / 60, (int)el % 60, el > 1 ? (double)g_prep_stages / el : 0.0, (unsigned long long)(pm.PrivateUsage >> 20), (long long)g_pdbg_bigskip);
+        }
         present_progress((float)f);
         if (tk() - tlog > 10 * fq.QuadPart) { tlog = tk(); printf("nvn_vk_prep: %s screen: %d %%, %lld of about %lld stages, %.0f s so far, about %d s left\n", loadall ? "loading" : "first-run", pct, (long long)dn, (long long)(qd + left_files * 90), el, eta); fflush(stdout); }
         Sleep(100);
     }
     g_prep_urgent = 0;
     g_ovl.screen = 0;
+    for (int i = 4; i < 10; i++) g_ovl.text[i][0] = 0;
     double el = (double)(tk() - t0) / (double)fq.QuadPart;
     if (loadall) {
         if (stopped) printf("nvn_vk_prep: LOADING SHADERS stopped after %.1f s (the window was closed)\n", el);

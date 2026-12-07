@@ -1334,7 +1334,8 @@ static void variants_known(const SSrc *src, uint64_t hb) {
 }
 static int g_pix_ready;
 static LONG64 g_pix_ambiguous;
-static uint8_t g_pix_announced[1024];
+#define PREP_MAX_FILES 4096                        /* container files of the preparation (Splat2PC 2026-12-06: Splatoon 2 has 3113, one per model archive; SSBU had 393) */
+static uint8_t g_pix_announced[PREP_MAX_FILES];
 static int pix_find(uint64_t hb, int *files);
 static void pix_announce(int f, int why);
 static void job_prog(Job *j) {
@@ -1424,8 +1425,8 @@ static LONG64 g_cs_vars, g_cs_jobs, g_cs_tk;
  * fight all failed or were given up at their time budget, and those programs came one by one, in the fight). */
 typedef struct { uint64_t hb; uint16_t file; } PixEnt;
 static PixEnt g_pix[1 << 18];
-static uint64_t g_pix_pool[1024], g_pix_lo;
-static uint8_t g_pix_announced[1024];
+static uint64_t g_pix_pool[PREP_MAX_FILES], g_pix_lo;
+static uint8_t g_pix_announced[PREP_MAX_FILES];
 static int g_pix_cur, g_pix_ready;
 static LONG64 g_pix_shared, g_cs_skipped;
 static LONG64 g_pix_n, g_pix_ann_pool, g_pix_ann_prog, g_pix_ann_vars, g_pix_ann_fight, g_pix_pool_hit, g_pix_pool_miss;
@@ -1446,25 +1447,43 @@ static int pix_find(uint64_t hb, int *files) {     /* any thread: the container 
     for (int n = 0; n < 4096 && nf < 4; n++, i = (i + 1) & ((1u << 18) - 1)) { if (g_pix[i].hb == hb) files[nf++] = g_pix[i].file; else if (!g_pix[i].hb) break; }
     return nf;
 }
-typedef struct { char name[40]; uint32_t size; uint8_t layout /* a layout archive's container ("...ArchiveShader...") */, late /* its pool was laid inside a fight (this run or an earlier one) */; } PrepFile;
-static PrepFile g_prep_file[1024];
+typedef struct { char name[40]; uint32_t size; uint8_t layout /* a layout archive's container ("...ArchiveShader...") */, late /* its pool was laid inside a fight (this run or an earlier one) */,
+                 common /* Splat2PC area mode: on the first-run list (common.txt) */, done /* area mode: prepared by an earlier run (area_done.txt) */; int nvar; } PrepFile;
+/* Splat2PC 2026-12-06, AREA MODE (SPLAT_PREP_AREA=1): the first start prepares only the containers named in the store's
+ * common.txt (tools/51_bnsh_extract.py: everything that is not a model's own archive); a model's container is prepared
+ * into the cache (background queue) when the game lays its pool (its loading), once per PC: area_done.txt in the cache
+ * folder lists them under the preparation's marker name. Stages over SPLAT_PREP_BIG bytes (default 12288, 0 = no limit)
+ * are left out of every preparation (run of 2026-12-06: 10 stages over 12 KB took 150-340 s each, half of all the time). */
+static int g_area = -1, g_prep_big = -1;
+static LONG64 g_prep_total, g_pdbg_bigskip, g_area_ann, g_area_skip, g_area_opens, g_area_hits;
+static int area_on(void) { if (g_area < 0) g_area = getenv("SPLAT_PREP_AREA") ? atoi(getenv("SPLAT_PREP_AREA")) != 0 : 0; return g_area; }
+static int prep_big(void) { if (g_prep_big < 0) g_prep_big = getenv("SPLAT_PREP_BIG") ? atoi(getenv("SPLAT_PREP_BIG")) : 12288; return g_prep_big; }
+static PrepFile g_prep_file[PREP_MAX_FILES];
 /* A worker: container file `f` is read and every variation goes to the background queue (the barrier and the callers of
  * nvnProgramSetShaders outside a fight wait for that queue). why: 0 a pool was laid over its code, 1 one of its programs was handed over. */
 static void pix_announce(int f, int why) {
     char path[400];
-    if (f < 0 || f >= 1024) return;
+    if (f < 0 || f >= PREP_MAX_FILES) return;
     EnterCriticalSection(&g_sh_lock);
     int was = g_pix_announced[f];
     g_pix_announced[f] = 1;
     LeaveCriticalSection(&g_sh_lock);
     if (was) return;
+    if (area_on() && (g_prep_file[f].done || g_prep_file[f].common)) { InterlockedIncrement64(&g_area_skip); return; }      /* prepared already (an earlier run, or the first-run list) */
     snprintf(path, sizeof path, "%s/%s", g_prep_dir, g_prep_file[f].name);
     FILE *fp = fopen(path, "rb");
     if (!fp) return;
     size_t n = g_prep_file[f].size;
     uint8_t *raw = malloc(n + 128), *buf = raw ? raw + 16 : NULL;
     int nj = 0, nv = -1;
-    if (buf && fread(buf, 1, n, fp) == n) nv = cont_walk((uint64_t)(uintptr_t)buf, (uint64_t)n, -4, &nj, 0);
+    if (buf && fread(buf, 1, n, fp) == n) nv = cont_walk((uint64_t)(uintptr_t)buf, (uint64_t)n, area_on() ? -5 : -4, &nj, 0);
+    if (area_on() && nv >= 0) {                     /* once per PC: listed now (a run closed before its jobs end leaves the rest to the draws, as before) */
+        g_prep_file[f].done = 1; InterlockedIncrement64(&g_area_ann);
+        EnterCriticalSection(&g_sh_lock);
+        FILE *df = fopen(vkc_file("area_done.txt"), "ab");
+        if (df) { fprintf(df, "%s\n", g_prep_file[f].name); fclose(df); }
+        LeaveCriticalSection(&g_sh_lock);
+    }
     free(raw);
     fclose(fp);
     InterlockedIncrement64(why ? &g_pix_ann_prog : &g_pix_ann_pool); InterlockedAdd64(&g_pix_ann_vars, nv > 0 ? nv : 0);
@@ -1495,6 +1514,12 @@ static void job_scan(Job *j) {                     /* session 7: a container met
 typedef struct { uint64_t key; uint32_t in_attr, out_attr; int ok, done; } PrepSt;
 static PrepSt g_prep_st[1 << 17];
 static LONG64 g_prep_stages, g_prep_fromrec, g_prep_dup, g_prep_had, g_prep_libs, g_prep_tr_tk, g_prep_lib_tk;
+/* Splat2PC 2026-12-06: what the debug screen (nvn_vk_draw.c prep_first_hold, SPLAT_PREP_DEBUG) shows: the stage being made
+ * now, the slowest so far, failures, the container file being read. Racy reads by the render thread; display only. */
+static volatile LONG64 g_pdbg_busy, g_pdbg_fail, g_pdbg_last_hb, g_pdbg_last_us, g_pdbg_last_stage, g_pdbg_max_hb, g_pdbg_max_us, g_pdbg_max_stage, g_pdbg_cur_hb, g_pdbg_cur_t0;
+static char g_pdbg_file[48];
+static int g_pdbg_on = -1;
+static int pdbg_on(void) { if (g_pdbg_on < 0) g_pdbg_on = getenv("SPLAT_PREP_DEBUG") ? atoi(getenv("SPLAT_PREP_DEBUG")) != 0 : 1; return g_pdbg_on; }
 static PrepSt prep_stage(const SSrc *src, uint32_t fo, int alone) {
     static const uint32_t zero[4];
     PrepSt r;
@@ -1503,6 +1528,12 @@ static PrepSt prep_stage(const SSrc *src, uint32_t fo, int alone) {
     unsigned i = (unsigned)(key * 0x9E3779B97F4A7C15ull >> 47);
     int how;
     memset(&r, 0, sizeof r);
+    if (prep_big() > 0 && src->code_len > prep_big()) {      /* Splat2PC: a giant stage is left to its first draw (SPLAT_PREP_BIG) */
+        LONG64 n = InterlockedIncrement64(&g_pdbg_bigskip);
+        if (n <= 20 && pdbg_on()) { printf("nvn_vk_prep_dbg: stage %016llx (%d bytes) left out: over SPLAT_PREP_BIG=%d (file %s)\n", (unsigned long long)hb, (int)src->code_len, prep_big(), g_pdbg_file); fflush(stdout); }
+        r.done = 1;
+        return r;
+    }
     if (!key) key = 2;
     EnterCriticalSection(&g_sh_lock);
     v = vstage_find(hb, src->stage, src->code_len, zero, fo, &busy);
@@ -1521,6 +1552,7 @@ static PrepSt prep_stage(const SSrc *src, uint32_t fo, int alone) {
     }
     VStage *t = calloc(1, sizeof *t);
     LONG64 t0 = tk();
+    InterlockedIncrement64(&g_pdbg_busy); g_pdbg_cur_hb = (LONG64)hb; g_pdbg_cur_t0 = t0;
     t->hb = hb; t->stage = src->stage; t->code_len = src->code_len; t->fo = fo; t->state = 1; t->temp = 1;
     vstage_build(t, src);
     LONG64 t1 = tk();
@@ -1531,6 +1563,14 @@ static PrepSt prep_stage(const SSrc *src, uint32_t fo, int alone) {
         stagelib_ensure(t, 0, &lh); InterlockedIncrement64(&g_prep_libs);
         if (alone) { stagelib_ensure(t, 1, &lh); InterlockedIncrement64(&g_prep_libs); }
         InterlockedAdd64(&g_prep_lib_tk, tk() - t1);
+    }
+    {   static LONG64 qf; if (!qf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); qf = f.QuadPart; }
+        LONG64 us = (tk() - t0) * 1000000 / qf;
+        if (!t->ok) InterlockedIncrement64(&g_pdbg_fail);
+        g_pdbg_last_hb = (LONG64)hb; g_pdbg_last_us = us; g_pdbg_last_stage = src->stage;
+        if (us > g_pdbg_max_us) { g_pdbg_max_us = us; g_pdbg_max_hb = (LONG64)hb; g_pdbg_max_stage = src->stage; }
+        if (pdbg_on() && us > 2000000) { printf("nvn_vk_prep_dbg: SLOW stage %016llx (%s, %u bytes) took %.1f s (%s, file %s)\n", (unsigned long long)hb, src->stage == 1 ? "fragment" : src->stage == 0 ? "vertex" : "other", (unsigned)src->code_len, (double)us / 1e6, t->ok ? "ok" : "FAILED", g_pdbg_file); fflush(stdout); }
+        InterlockedDecrement64(&g_pdbg_busy);
     }
     if (t->lib) vkDestroyPipeline(V.device, t->lib, NULL);
     if (t->lib2) vkDestroyPipeline(V.device, t->lib2, NULL);
@@ -1951,6 +1991,8 @@ static void m4_report(void) {
     }
     if (D.has_gpl) printf("nvn_vk_gpl: mode %s; pipelines linked again with optimisation by the workers: %lld of %lld queued, %.0f ms of worker time\n", gpl_sep() ? "2 (a library per stage)" : "1 (a library per stage pair)", (long long)g_gpl_opt_n, (long long)g_gpl_opt_q, (double)g_gpl_opt_tk * 1000.0 / (double)fq.QuadPart);
     printf("nvn_vk_skip: shader_wait = %s; draws left out because a stage or pipeline was not ready: %lld in %lld frames (stage not ready %lld, pipeline not ready %lld)\n", skip_on() ? "skip (near a fight)" : "hold (the default)", (long long)g_skip_n, (long long)g_skip_frames, (long long)g_skip_stage, (long long)g_skip_pipe);
+    if (area_on()) printf("nvn_vk_prep: AREA MODE at exit: %lld game files opened, %lld containers queued by them; %lld containers prepared at their loading in this run, %lld were prepared already; stages left out (over SPLAT_PREP_BIG) %lld\n",
+                          (long long)g_area_opens, (long long)g_area_hits, (long long)g_area_ann, (long long)g_area_skip, (long long)g_pdbg_bigskip);
     if (g_pix_ready) printf("nvn_vk_prep: containers announced whole from the index: %lld because a pool was laid over their code, %lld because one of their programs was handed over (%lld of all these while IN A FIGHT), %lld variations queued; pools looked up: %lld found in the index, %lld not; programs handed over whose variation several files hold (no container named): %lld; header searches not made near a fight: %lld\n",
                             (long long)g_pix_ann_pool, (long long)g_pix_ann_prog, (long long)g_pix_ann_fight, (long long)g_pix_ann_vars, (long long)g_pix_pool_hit, (long long)g_pix_pool_miss, (long long)g_pix_ambiguous, (long long)g_cs_skipped);
     if (g_prep_state == 1 || g_prep_state == 2) { prep_line(g_prep_state == 2 ? "report (finished)" : "report (NOT finished)"); printf("nvn_vk_prep: fight frames that passed while it ran: %lld; times the render thread raised the workers' priority because it had to wait for one: %lld; loading-screen frames that also waited for the containers kept in memory: %lld, %.0f ms in all\n", (long long)g_prep_fight_frames, (long long)g_boosts, (long long)g_bar_keep_n, (double)g_bar_keep_tk * 1000.0 / (double)fq.QuadPart); }
@@ -2235,7 +2277,7 @@ static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t
     vars = CW_RB(vars);
     if (vars < size) vars += base;                 /* not relocated yet */
     if (nvar <= 0 || nvar > 200000 || vars < base || vars + (uint64_t)nvar * 0x40 > end) return -1;
-    if (g_game_tables) {                           /* the game's own offset tables (13.0.4); the defaults above are what they held when read */
+    if (g_game_tables && GA(0x71052a32d8ull) && GA(0x7104470aa8ull)) {      /* the game's own offset tables (SSBU 13.0.4; other games: ga() = 0, the defaults); the defaults above are what they held when read */
         uint64_t t = g64(GA(0x71052a32d8ull));
         for (int i = 0; i < 3 && t; i++) { uint64_t v = g64(t + (uint64_t)i * 8); if (v < 0x40) voff[i] = v; }
         for (int i = 0; i < 6; i++) { uint64_t v = g64(GA(0x7104470aa8ull) + (uint64_t)i * 8); if (v && v < 0x70) soff[i] = v; }
@@ -2285,12 +2327,12 @@ static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t
         Job *j = calloc(1, sizeof *j + need);
         uint8_t *d = j->data;
         j->cont = tag < 0 ? 0 : tag;               /* tag -1 / -2 (session 10): a container of the preparation, read from the game's data: no pair bookkeeping, its own queue (-1 made into memory, -2 into the cache only); -4: a container file announced from the index (background queue, as the scan's) */
-        j->prep = tag == -4 ? 3 : tag < 0 ? -tag : 0;
+        j->prep = tag == -4 ? 3 : tag == -5 ? 2 : tag < 0 ? -tag : 0;      /* -5 (Splat2PC area mode): into the cache only, on the background queue (ahead of the preparation's) */
         for (int i = 0; i < 3; i++) if (has[i]) job_copy_src(j, &d, i, &s[i]);
         if (tag >= 0) InterlockedAdd64(&g_cs_bytes, (LONG64)need);
         EnterCriticalSection(&g_sh_lock);
         if (holdlog_on() && !g_offline) for (int i = 0; i < 2; i++) if (has[i]) ho_note(ssrc_hb(&s[i]), tag < 0 ? 2 : 1);
-        if (tag < 0 && tag != -4) job_push_prep(j); else job_push_bg(j);
+        if (tag < 0 && tag != -4 && tag != -5) job_push_prep(j); else job_push_bg(j);
         LeaveCriticalSection(&g_sh_lock);
         (*njobs)++;
     }
@@ -2299,7 +2341,9 @@ static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t
 /* GUEST thread, nvnProgramSetShaders (front end), once per stage handed over: `control` = the guest address of its control
  * section. A container not met before is scanned whole. */
 void nvn_vk_container_seen(uint64_t control, uint64_t prog) {
-    if (!g_cscan || !g_m4_on || !control || !prog) return;
+    if (!control || !prog) return;
+    int scan = g_cscan && g_m4_on;                 /* Splat2PC area mode: only the index lookup of a pool below, no header search */
+    if (!scan && !(area_on() && control == prog && g_pix_ready)) return;
     if (g_cscan_log) { static LONG nl; if (InterlockedIncrement(&nl) <= 6) { printf("nvn_vk_cscan: control %llx, variation program %llx:", (unsigned long long)control, (unsigned long long)prog); for (int i = 0; i < 16; i++) printf(" %llx", (unsigned long long)g64(prog + (uint64_t)i * 8)); printf("\n"); } }
     int from_pool = control == prog;               /* nvn_front_pool_made: a container's code section was given a pool */
     control = prog;                                /* the address the container is looked for around */
@@ -2308,7 +2352,7 @@ void nvn_vk_container_seen(uint64_t control, uint64_t prog) {
         if (VirtualQuery((const void *)(uintptr_t)control, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && control + 0x30 + 1024 <= (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize) {
             uint64_t k = fnv(0xcbf29ce484222325ULL, (const void *)(uintptr_t)(control + 0x30), 1024);
             int hit = 0;
-            for (int f = 0; f < 1024; f++) if (g_pix_pool[f] == k && k) {
+            for (int f = 0; f < PREP_MAX_FILES; f++) if (g_pix_pool[f] == k && k) {
                 hit = 1;
                 if (g_pix_announced[f]) continue;
                 Job *j = calloc(1, sizeof *j);
@@ -2329,6 +2373,7 @@ void nvn_vk_container_seen(uint64_t control, uint64_t prog) {
             }
         }
     }
+    if (!scan) return;                             /* area mode without the container scan: a pool the index does not know is left to the draws */
     unsigned ns = (unsigned)((control * 0x9E3779B97F4A7C15ull) >> 54);
     static int negiv_on = -1;
     if (negiv_on < 0) negiv_on = !(getenv("SSBU_VK_CSCAN_NEGIV") && !atoi(getenv("SSBU_VK_CSCAN_NEGIV")));      /* =0: every address searched, as before session 8 */
@@ -2466,6 +2511,79 @@ static int g_prep_loadall;                          /* shader_load = start on a 
 static void pcache_save(void);
 static volatile int g_store_pct;
 #include "nvn_vk_store.c"                          /* session 11: the container store made by the host from data.arc */
+/* Splat2PC 2026-12-06, the debug screen: the container's own name (BNSH +0x10, e.g. the model it belongs to) as the file
+ * being read; with SPLAT_PREP_DEBUG on (default) a log line BEFORE the walk, so a crash's last line names the file. */
+static void pdbg_file(const uint8_t *buf, size_t n, int i, const char *what) {
+    uint32_t no = *(const uint32_t *)(buf + 0x10);
+    char nm[48] = "";
+    if (no && no + 40 < n) snprintf(nm, sizeof nm, "%.40s", (const char *)buf + no);
+    for (char *p = nm; *p; p++) if ((unsigned char)*p < 32) { *p = 0; break; }
+    snprintf(g_pdbg_file, sizeof g_pdbg_file, "%s", nm[0] ? nm : g_prep_file[i].name);
+    if (pdbg_on()) { printf("nvn_vk_prep_dbg: %s file %d of %d: %s (%s, %u KB)\n", what, i + 1, g_prep_nfiles, g_prep_file[i].name, nm, (unsigned)(n >> 10)); fflush(stdout); }
+}
+/* Splat2PC 2026-12-06, area mode trigger: Splatoon 2 lays ONE big pool over all its shader code (run 3: 2 pools in the
+ * whole run, neither a container), so the pool hook cannot tell which model loaded. The game's FILE OPENS can: the store's
+ * sources.txt says which game file holds which container ("<file>.bnsh\t<path under the mount>"); hle_fs.c calls
+ * area_file_opened for every file opened for reading, and the containers of that file are queued (job kind 8, a worker
+ * runs pix_announce). Opens before the lists are loaded wait in a small buffer. */
+typedef struct { uint64_t ph; int file; } AreaSrc;
+static AreaSrc *g_asrc;
+static int g_nasrc;
+static volatile LONG g_area_ready;
+static uint64_t g_area_pend[1024];
+static LONG g_area_npend;
+static uint64_t area_path_hash(const char *p) {     /* the path after its mount ("content:/"), lower case, '\' = '/' */
+    const char *m = strstr(p, ":/");
+    if (m) p = m + 2;
+    while (*p == '/') p++;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (; *p; p++) { unsigned char ch = (unsigned char)*p; if (ch >= 'A' && ch <= 'Z') ch += 32; if (ch == '\\') ch = '/'; h = (h ^ ch) * 0x100000001b3ULL; }
+    return h ? h : 1;
+}
+static int asrc_cmp(const void *a, const void *b) { const AreaSrc *x = a, *y = b; return x->ph < y->ph ? -1 : x->ph > y->ph; }
+static void area_queue(uint64_t ph) {               /* any thread */
+    int lo = 0, hi = g_nasrc;
+    while (lo < hi) { int mid = (lo + hi) / 2; if (g_asrc[mid].ph < ph) lo = mid + 1; else hi = mid; }
+    for (int i = lo; i < g_nasrc && g_asrc[i].ph == ph; i++) {
+        int f = g_asrc[i].file;
+        if (g_pix_announced[f] || g_prep_file[f].done || g_prep_file[f].common) continue;
+        InterlockedIncrement64(&g_area_hits);
+        Job *j = calloc(1, sizeof *j);
+        j->kind = 8; j->cont = f;
+        EnterCriticalSection(&g_sh_lock);
+        job_push(j);
+        LeaveCriticalSection(&g_sh_lock);
+    }
+}
+static void area_file_opened(const char *gp) {      /* hle_fs.c, the game's thread */
+    uint64_t ph = area_path_hash(gp);
+    InterlockedIncrement64(&g_area_opens);
+    if (!g_area_ready) { LONG n = InterlockedIncrement(&g_area_npend) - 1; if (n < 1024) g_area_pend[n] = ph; return; }
+    area_queue(ph);
+}
+static void area_load_sources(const char *dir) {    /* the preparation thread, after the file list and area_done.txt */
+    char path[400], ln[600];
+    snprintf(path, sizeof path, "%s/sources.txt", dir);
+    FILE *sf = fopen(path, "rb");
+    int cap = 0;
+    while (sf && fgets(ln, sizeof ln, sf)) {
+        ln[strcspn(ln, "\r\n")] = 0;
+        char *tab = strchr(ln, '\t');
+        if (!tab) continue;
+        *tab = 0;
+        int f = -1;
+        for (int i = 0; i < g_prep_nfiles; i++) if (!strcmp(ln, g_prep_file[i].name)) { f = i; break; }
+        if (f < 0) continue;
+        if (g_nasrc == cap) { cap = cap ? cap * 2 : 4096; g_asrc = realloc(g_asrc, (size_t)cap * sizeof *g_asrc); }
+        g_asrc[g_nasrc].ph = area_path_hash(tab + 1); g_asrc[g_nasrc].file = f; g_nasrc++;
+    }
+    if (sf) fclose(sf);
+    if (g_nasrc) qsort(g_asrc, (size_t)g_nasrc, sizeof *g_asrc, asrc_cmp);
+    InterlockedExchange(&g_area_ready, 1);
+    LONG np = InterlockedExchange(&g_area_npend, 1 << 30);      /* later opens no longer go to the buffer (g_area_ready is set) */
+    for (LONG i = 0; i < np && i < 1024; i++) area_queue(g_area_pend[i]);
+    printf("nvn_vk_prep: AREA MODE: %d (container, game file) pairs from %s; %ld files opened before the list was ready were looked up now\n", g_nasrc, sf ? "sources.txt" : "NO sources.txt: no container is prepared at its loading", (long)(np < 1024 ? np : 1024));
+}
 static int prepfile_cmp(const void *a, const void *b) { const PrepFile *x = a, *y = b; return x->size < y->size ? 1 : x->size > y->size ? -1 : strcmp(x->name, y->name); }
 static void prep_line(const char *what) {
     PROCESS_MEMORY_COUNTERS_EX pm;
@@ -2489,7 +2607,7 @@ static int prep_list(const char *dir) {
     snprintf(pat, sizeof pat, "%s/*.bnsh", dir);
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h != INVALID_HANDLE_VALUE) {
-        do { if (g_prep_nfiles < 1024 && strlen(fd.cFileName) < 40) { strcpy(g_prep_file[g_prep_nfiles].name, fd.cFileName); g_prep_file[g_prep_nfiles++].size = fd.nFileSizeLow; } } while (FindNextFileA(h, &fd));
+        do { if (g_prep_nfiles < PREP_MAX_FILES && strlen(fd.cFileName) < 40) { strcpy(g_prep_file[g_prep_nfiles].name, fd.cFileName); g_prep_file[g_prep_nfiles++].size = fd.nFileSizeLow; } } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
     return g_prep_nfiles;
@@ -2540,7 +2658,7 @@ static DWORD WINAPI prep_main(void *arg) {
     g_prep_state = 0;
     qsort(g_prep_file, (size_t)g_prep_nfiles, sizeof g_prep_file[0], prepfile_cmp);
     snprintf(g_prep_dir, sizeof g_prep_dir, "%s", dir);
-    {   /* the index: every stage code of every file -> its file (hashing only) */
+    if (!area_on()) {   /* the index: every stage code of every file -> its file (hashing only); area mode goes by file opens instead (sources.txt) and needs no index */
         LONG64 ti = tk();
         long long bytes = 0;
         for (int i = 0; i < g_prep_nfiles && !g_m4_quit; i++) {
@@ -2552,7 +2670,9 @@ static DWORD WINAPI prep_main(void *arg) {
             if (buf && fread(buf, 1, n, fp) == n && g32((uint64_t)(uintptr_t)buf) == 0x48534E42u) {
                 int nj = 0;
                 g_pix_cur = i; g_pix_lo = 0;
+                if (pdbg_on() > 1) pdbg_file(buf, n, i, "index");      /* SPLAT_PREP_DEBUG=2: a line per file of the index too */
                 cont_walk((uint64_t)(uintptr_t)buf, (uint64_t)n, -3, &nj, 0);
+                g_prep_file[i].nvar = nj;
                 if (g_pix_lo && g_pix_lo + 1024 <= (uint64_t)(uintptr_t)buf + n) g_pix_pool[i] = fnv(0xcbf29ce484222325ULL, (const void *)(uintptr_t)g_pix_lo, 1024);
                 bytes += (long long)n;
                 {   uint32_t no = g32((uint64_t)(uintptr_t)buf + 0x10);
@@ -2564,10 +2684,28 @@ static DWORD WINAPI prep_main(void *arg) {
             free(raw);
             fclose(fp);
         }
-        for (int i = 0; i < g_prep_keep && i < 1024; i++) g_pix_announced[i] = 1;      /* made into memory by this thread anyway */
+        for (int i = 0; i < g_prep_keep && i < PREP_MAX_FILES; i++) g_pix_announced[i] = 1;      /* made into memory by this thread anyway */
         g_pix_ready = 1;
         printf("nvn_vk_prep: index of the game's containers ready %.1f s after the start of the preparation (frame %lld): %d files, %lld MB, %lld (variation, file) entries, %lld of them a variation that another file holds too\n", (double)(tk() - ti) / (double)fq.QuadPart, (long long)nvn_front_frame_next(), g_prep_nfiles, bytes >> 20, (long long)g_pix_n, (long long)g_pix_shared);
         fflush(stdout);
+    }
+    if (area_on()) {   /* Splat2PC area mode: the first-run list and the containers an earlier run prepared at their loading */
+        char ln[400], mk[300];
+        int nc = 0, nd = 0, ok = 0;
+        snprintf(path, sizeof path, "%s/common.txt", dir);
+        FILE *cf = fopen(path, "rb");
+        while (cf && fgets(ln, sizeof ln, cf)) { ln[strcspn(ln, "\r\n")] = 0; for (int i = 0; i < g_prep_nfiles; i++) if (!strcmp(ln, g_prep_file[i].name)) { g_prep_file[i].common = 1; nc++; break; } }
+        if (cf) fclose(cf);
+        snprintf(mk, sizeof mk, "marker %s", g_prep_marker);
+        EnterCriticalSection(&g_sh_lock);
+        FILE *df = fopen(vkc_file("area_done.txt"), "rb");
+        if (df && fgets(ln, sizeof ln, df)) { ln[strcspn(ln, "\r\n")] = 0; ok = !strcmp(ln, mk); }
+        while (ok && df && fgets(ln, sizeof ln, df)) { ln[strcspn(ln, "\r\n")] = 0; for (int i = 0; i < g_prep_nfiles; i++) if (!strcmp(ln, g_prep_file[i].name)) { g_prep_file[i].done = 1; nd++; break; } }
+        if (df) fclose(df);
+        if (!ok) { df = fopen(vkc_file("area_done.txt"), "wb"); if (df) { fprintf(df, "%s\n", mk); fclose(df); } }      /* another GPU, driver or version: the list starts again */
+        LeaveCriticalSection(&g_sh_lock);
+        printf("nvn_vk_prep: AREA MODE: %d containers on the first-run list (%s), %d prepared at their loading by earlier runs; the others are prepared when the game loads them; stages over %d bytes left out\n", nc, nc ? "common.txt" : "NO common.txt: nothing at the first start", nd, prep_big());
+        area_load_sources(dir);
     }
     int todo = g_prep_marked && g_prep_nfiles > g_prep_keep ? g_prep_keep : g_prep_nfiles;      /* marked: an earlier run prepared everything; only the containers kept in memory */
     if (getenv("SSBU_VK_PREP_LIMIT") && atoi(getenv("SSBU_VK_PREP_LIMIT")) > 0 && atoi(getenv("SSBU_VK_PREP_LIMIT")) < todo) { todo = atoi(getenv("SSBU_VK_PREP_LIMIT")); g_prep_limited = 1; printf("nvn_vk_prep: TEST: only the first %d containers are prepared (SSBU_VK_PREP_LIMIT): no marker will be written\n", todo); }
@@ -2581,7 +2719,7 @@ static DWORD WINAPI prep_main(void *arg) {
      * layout archives' containers, smallest first (124 files, 9.6 MB: 12 of the 13 pools laid inside the first fight of run
      * s11n1 were of this kind: the fight's own screen layouts), (3) the others, largest first as before. Containers kept in
      * memory (SSBU_VK_PREP_KEEP, off) keep their old place: the first g_prep_keep of the size order. */
-    static int ord[1024];
+    static int ord[PREP_MAX_FILES];
     int no = 0, nlate = 0, nlay = 0;
     {   FILE *lf = fopen(vkc_file("late_containers.txt"), "rb");
         char ln[80];
@@ -2593,14 +2731,17 @@ static DWORD WINAPI prep_main(void *arg) {
     for (int i = g_prep_nfiles - 1; i >= (g_prep_keep > 0 ? g_prep_keep : 0); i--) if (!g_prep_file[i].late && g_prep_file[i].layout) { ord[no++] = i; nlay++; }
     for (int i = g_prep_keep > 0 ? g_prep_keep : 0; i < g_prep_nfiles; i++) if (!g_prep_file[i].late && !g_prep_file[i].layout) ord[no++] = i;
     printf("nvn_vk_prep: order: %d file(s) whose pool an earlier run saw laid inside a fight, then %d layout-archive containers (smallest first), then %d others (largest first)\n", nlate, nlay, no - nlate - nlay);
+    {   LONG64 t = 0; for (int oi = 0; oi < todo; oi++) if (!area_on() || g_prep_file[ord[oi]].common) t += g_prep_file[ord[oi]].nvar; g_prep_total = t; }      /* the screen's real total (variations = jobs) */
     for (int oi = 0; oi < todo && !g_m4_quit; oi++) {
         int i = ord[oi];
+        if (area_on() && !g_prep_file[i].common) { g_prep_read = oi + 1; continue; }      /* area mode: at its loading */
         snprintf(path, sizeof path, "%s/%s", dir, g_prep_file[i].name);
         FILE *fp = fopen(path, "rb");
         if (!fp) continue;
         size_t n = g_prep_file[i].size;
         uint8_t *raw = n >= 0x60 ? malloc(n + 128) : NULL, *buf = raw ? raw + 16 : NULL;
         if (buf && fread(buf, 1, n, fp) == n && g32((uint64_t)(uintptr_t)buf) == 0x48534E42u) {
+            pdbg_file(buf, n, i, "queue");
             int nj = 0, nv = cont_walk((uint64_t)(uintptr_t)buf, (uint64_t)n, i < g_prep_keep ? -1 : -2, &nj, 0);
             if (nv < 0) g_prep_bad++; else g_prep_vars += nv;
         }
@@ -2705,6 +2846,7 @@ static void prep_start(void) {
 #define VK_KEYS_VERSION 1
     char kv[16] = "";
     if (VK_KEYS_VERSION > 1) snprintf(kv, sizeof kv, "_k%d", VK_KEYS_VERSION);
+    if (area_on() && !kv[0]) snprintf(kv, sizeof kv, "_area");      /* Splat2PC: the area mode's first-run list has a marker of its own (not the full preparation's) */
     snprintf(g_prep_marker, sizeof g_prep_marker, "%s/prepared_v%u%s_s%d_%s_%04x_%04x_%08x.txt", vkc_dir(), MX_VK_VERSION, kv, RS_ON ? 1 : 0, D.has_gpl && gpl_sep() ? "lib" : D.has_vids ? "nolib" : "novi" /* a pass without libraries (SSBU_VK_PREP=1, run s10n0) must not make a later run with libraries skip theirs */, (unsigned)V.props.vendorID, (unsigned)V.props.deviceID, (unsigned)V.props.driverVersion);
     if (on && GetFileAttributesA(g_prep_marker) != INVALID_FILE_ATTRIBUTES && !(e && atoi(e) == 2)) {
         /* 2026-10-16, the owner's order ("all of them during the white screen at the start, with a small loading screen"):
@@ -2714,12 +2856,25 @@ static void prep_start(void) {
          * first present waits for the end behind the "LOADING SHADERS" screen (prep_first_hold). */
         const char *la = getenv("SSBU_VK_LOAD_AT_START");
         g_prep_loadall = la ? atoi(la) != 0 : gfx_options()->shader_load == 0;
-        if (g_prep_loadall && !getenv("SSBU_VK_PREP_KEEP")) g_prep_keep = 1024; else g_prep_loadall = 0;
+        if (g_prep_loadall && !getenv("SSBU_VK_PREP_KEEP")) g_prep_keep = PREP_MAX_FILES; else g_prep_loadall = 0;
         printf("nvn_vk_prep: every container of the game's data was prepared for this GPU and driver by an earlier run (%s): %s (SSBU_VK_PREP=2 does everything again)\n", g_prep_marker,
                g_prep_loadall ? "shader_load = start: ALL of them are made into memory now, from their records, before the game's first frame" : g_prep_keep > 0 ? "only the container(s) kept in memory (SSBU_VK_PREP_KEEP) are made again, from their records" : "shader_load = loading: each is made at its loading screen");
         g_prep_marked = 1;
         /* session 11: the thread still runs: it makes the INDEX (hashing, under a second), so that a container is announced
          * whole at its loading screen on every start; it queues nothing (before: no thread, so no index, on a marked start) */
+    }
+    /* Splat2PC 2026-12-06: with handover off (SSBU_VK_HANDOVER=0) the preparation still runs when SSBU_VK_PREP is set: it
+     * needs only the workers. Its index is used only by the handover and the container scan, so a start already prepared
+     * makes nothing (no index, no shader_load = start: Splatoon 2's 22k stage libraries would be cache hits of ~46 ms each). */
+    if (on && !g_m4_on && e && atoi(e)) {
+        if (area_on()) { extern void (*volatile rt_fs_open_hook)(const char *); rt_fs_open_hook = area_file_opened; }      /* from now: file opens are buffered until prep_main has its lists */
+        if (g_prep_marked) {
+            g_prep_loadall = 0; g_prep_keep = 0;
+            if (!area_on()) { printf("nvn_vk_prep: prepared earlier (%s); handover off: nothing to make at this start\n", g_prep_marker); return; }
+            printf("nvn_vk_prep: first-run list prepared earlier (%s); area mode: the index is made (no stage), containers are prepared at their loading\n", g_prep_marker);
+        }
+        g_prep_thread = CreateThread(NULL, 0, prep_main, NULL, 0, NULL);
+        return;
     }
     if (!on || !g_m4_on) { printf("nvn_vk_prep: the preparation of every container is off (%s)\n", e ? "SSBU_VK_PREP=0" : "no stage libraries: SSBU_VK_GPL is not 2 or the driver lacks VK_EXT_graphics_pipeline_library"); return; }
     g_prep_thread = CreateThread(NULL, 0, prep_main, NULL, 0, NULL);

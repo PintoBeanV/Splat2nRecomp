@@ -155,6 +155,9 @@ static void fs_commit(Ctx *c) { rt_log("fs", "CommitSaveData(%s)", (const char *
 
 /* files */
 static FileSlot *file(uint64_t h) { return h && h < MAX_FILES && g_files[h].h ? &g_files[h] : NULL; }
+/* A listener told of every file the game opens for reading (its guest path, e.g. "content:/Model/X.szs"), on the game's
+ * thread, after the open: the renderer's shader preparation uses it (nvn_vk_m4.c area mode). Must return quickly. */
+void (*volatile rt_fs_open_hook)(const char *guest_path);
 static void fs_open(Ctx *c) {                                                   /* (FileHandle *out, path, int mode: 1 read, 2 write, 4 append) */
     char p[MAX_PATH]; int w = 0;
     const char *gp = (const char *)(uintptr_t)A1;
@@ -171,6 +174,7 @@ static void fs_open(Ctx *c) {                                                   
     ReleaseSRWLockExclusive(&g_lock);
     if (i == MAX_FILES) { CloseHandle(h); rt_warn("fs", "too many open files"); RET(R_FAIL); return; }
     rt_log("fs", "open %s -> %d", gp, i);
+    if (rt_fs_open_hook && !(mode & 2)) rt_fs_open_hook(gp);
     {   /* SPLAT_AUTOPRESS_UNTIL=<text>: the auto-press test aid stops once a file whose path holds <text> is opened
          * (e.g. Fld_Tutorial: Play.bat -ToTutorial presses through the start, then hands over) */
         static const char *until = (const char *)1;
