@@ -159,7 +159,7 @@ void load_art() {
 }
 
 // ------------------------------------------------------------------ slots
-enum { ST_N = 12 };
+enum { ST_N = 13 };
 struct Slot {
     char name[48] = "", title[64] = "", when[64] = "";
     bool has_save = false, is_new = false;
@@ -170,9 +170,9 @@ struct Slot {
 };
 /* saves\<slot>\summary.txt keys. weapons = 9 digits, 1 = unlocked (WEAPON_TEX order); last = canyon | metro (the mode
  * played last: its trackers are on the small card, both modes on the selected one) */
-enum { ST_LEVEL, ST_WEAPONS, ST_LAST, ST_KETTLES, ST_ZAPFISH, ST_SCROLLS, ST_SARDINIUM, ST_EGGS, ST_STATIONS, ST_CAKES, ST_THANGS, ST_CQ };
+enum { ST_LEVEL, ST_WEAPONS, ST_LAST, ST_KETTLES, ST_ZAPFISH, ST_SCROLLS, ST_SARDINIUM, ST_EGGS, ST_STATIONS, ST_CAKES, ST_THANGS, ST_CQ, ST_OPEN };
 const char *const STAT_KEY[ST_N] = {"level", "weapons", "last", "canyon_levels", "zapfish", "scrolls", "sardinium", "eggs",
-                                    "metro_stations", "cakes", "thangs", "cq"};
+                                    "metro_stations", "cakes", "thangs", "cq", "metro_open"};
 Slot g_slot[64]; int g_nslot;
 
 unsigned name_hash(const char *s) { unsigned h = 2166136261u; for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u; return h; }
@@ -219,6 +219,21 @@ void read_progress(Slot &s) {
     if (!s.stat[ST_SCROLLS][0]) snprintf(s.stat[ST_SCROLLS], sizeof s.stat[ST_SCROLLS], "%d", scr);
     if (!s.stat[ST_SARDINIUM][0]) snprintf(s.stat[ST_SARDINIUM], sizeof s.stat[ST_SARDINIUM], "%d", sar);
     if (!s.stat[ST_EGGS][0]) snprintf(s.stat[ST_EGGS], sizeof s.stat[ST_EGGS], "%d", u32(0x3cbb4));
+    /* Octo Expansion (mapped 2026-12-09 from one clear, save 0183 -> 0184, station record 44; marked (?) until a 2nd clear
+     * confirms): station records from 0x86808, 85 x 20 bytes: +0 mem cake (? -1 none, 1 after the clear), +4 cleared (?),
+     * +8 state (0 locked, 2/3 open: the neighbours 42 and 43 opened). u32 0x87c14 = CQ points (1000 -> 1520),
+     * u32 0x87d48 = the station cleared last, u32 0x87bfc = the station being played (-1 none). */
+    int st_clear = 0, st_open = 0, cakes = 0;
+    for (int r = 0; r < 85; r++) {
+        size_t o = 0x86808 + (size_t)r * 20;
+        if (u32(o + 4) > 0) st_clear++;
+        if (u32(o + 8) > 0) st_open++;
+        if (u32(o) > 0) cakes++;
+    }
+    if (!s.stat[ST_STATIONS][0]) snprintf(s.stat[ST_STATIONS], sizeof s.stat[ST_STATIONS], "%d", st_clear);
+    if (!s.stat[ST_CAKES][0]) snprintf(s.stat[ST_CAKES], sizeof s.stat[ST_CAKES], "%d", cakes);
+    if (!s.stat[ST_CQ][0] && st_open) snprintf(s.stat[ST_CQ], sizeof s.stat[ST_CQ], "%d", u32(0x87c14));
+    if (!s.stat[ST_OPEN][0] && st_open) snprintf(s.stat[ST_OPEN], sizeof s.stat[ST_OPEN], "%d", st_open);      // stations unlocked (cleared ones included)
 }
 void scan_slots() {
     g_nslot = 0;
@@ -457,6 +472,7 @@ void mode_row(const Slot &s, bool metro, float x, float cy, float a) {
         else otext("Octo Expansion", x, cy - 13, bw, AL_L, true, 20, D2D1::ColorF(1, 1, 1, a));
         float tx = x + bw + 14;
         tx = tracker(S.tram, s.stat[ST_STATIONS], "80", tx, cy, a);
+        if (s.stat[ST_OPEN][0]) { char op[32]; snprintf(op, sizeof op, "%s open", s.stat[ST_OPEN]); otext(op, tx - 16, cy - 12, 120, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.8f * a)); tx += tw(op, false, 17) + 8; }      // stations unlocked
         tx = tracker(S.cake, s.stat[ST_CAKES], "80", tx, cy, a);
         tracker(S.thang, s.stat[ST_THANGS], "4", tx, cy, a);
         /* CQ points (the currency) left out, like power eggs */

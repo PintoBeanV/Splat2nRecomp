@@ -724,7 +724,7 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     LONG64 dt = tk() - t0;
     fb_note(0, &fb_all, dt);
     if ((fb_all.flags & 1) && !(fb_all.flags & 2)) {      /* 2026-11-27: every stage the driver compiles (not in its cache), to compare runs */
-        static LONG nmiss; if (InterlockedIncrement(&nmiss) <= 200) printf("splat_stagemiss: %s spv %016llx%s compiled by the driver in %.0f ms\n", isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone ? " alone" : "", (double)fb_all.duration / 1e6);
+        static LONG nmiss; if (InterlockedIncrement(&nmiss) <= 200) printf("splat_stagemiss: %s spv %016llx%s compiled by the driver in %.0f ms (hb %016llx key %08x %08x %08x %08x fo %x dep %x in_attr %x from_rec %d)\n", isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone ? " alone" : "", (double)fb_all.duration / 1e6, (unsigned long long)v->hb, v->key[0], v->key[1], v->key[2], v->key[3], v->fo, v->dep, v->in_attr, v->from_rec);
     }
     EnterCriticalSection(&g_sh_lock);
     *state = 2;

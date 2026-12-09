@@ -571,6 +571,20 @@ static void tex_range_add(Tex *t) {
     g_tex_range_count++; if (i < g_tex_range_dirty) g_tex_range_dirty = i;
     ReleaseSRWLockExclusive(&g_tex_range_lock);
 }
+/* 2026-12-09 (Octo mission dip: 30+ ms a frame in SetRenderTargets / BindTexture): the live textures that start at mem, newest
+ * first, from the range index instead of a walk over every texture record ever made. Returns -1 when the index is off (walk). */
+static int tex_at_mem(const uint8_t *mem, Tex **out, int max) {
+    if (!mem) return 0;
+    int n = 0; uint64_t begin = (uint64_t)(uintptr_t)mem;
+    AcquireSRWLockShared(&g_tex_range_lock);
+    if (g_tex_range_fallback) { ReleaseSRWLockShared(&g_tex_range_lock); return -1; }
+    for (size_t i = tex_range_lower(begin); i < g_tex_range_count && g_tex_ranges[i].begin == begin && n < max; i++)
+        if (!g_tex_ranges[i].tex->dead) out[n++] = g_tex_ranges[i].tex;
+    ReleaseSRWLockShared(&g_tex_range_lock);
+    return n;
+}
+static int g_mem_idx = -1;            /* SPLAT_MEM_INDEX=0: the old walks (to compare) */
+static int mem_idx_on(void) { if (g_mem_idx < 0) { const char *e = getenv("SPLAT_MEM_INDEX"); g_mem_idx = !(e && *e == '0'); } return g_mem_idx; }
 static void tex_range_remove(Tex *t) {
     if (!t->mem || !t->storage) return;
     AcquireSRWLockExclusive(&g_tex_range_lock);
@@ -2215,6 +2229,7 @@ static const char *const k_op_name[OP_COUNT] = {
     "SetSubpixelPrecisionBias", "SetViewportSwizzles", "SetTessellationLevels", "Barrier", "Discard", "ClearTexture", "DownsampleTextureView", "DrawIndirect",
     "DispatchComputeIndirect", "SetRenderEnable", "ResetCounter", "ReportCounter", "ReportValue", "FenceSync", "WaitSync", "SignalEvent", "WaitEvent",
     "BindCoverageModulationTable", "DebugGroup", "DrawTexture"};
+const char *const *nvn_front_op_names(void) { return k_op_name; }      /* command names for nvn_vk_draw.c's per-command timing */
 
 typedef struct { uint8_t *data; size_t len; uint32_t gen, model_cmd, model_ctrl, dispatches; int finalized; LONG64 created, used; volatile LONG frames_used; volatile LONG called; int why; LONG64 freed_at, last_used; LONG last_fu; uint64_t pool, r0, r1; LONG64 dead_at; } List;   /* why/freed_at/last_*: how the slot's last list was freed (diagnostics: 1 finalized, 2 age) */
 static List *g_lists;
@@ -6270,7 +6285,8 @@ static Tex *tex_revive2(Tex *d, int any_size) {
     static int on = -1;
     if (on < 0) on = !(getenv("SPLAT_REVIVE") && !atoi(getenv("SPLAT_REVIVE")));
     if (!on || !d || !d->mem || g_rb != &rb_vk) return NULL;
-    for (Tex *q = g_all_tex; q; q = q->all_next)
+    Tex *cand[64]; int nc = mem_idx_on() ? tex_at_mem(d->mem, cand, 64) : -1, ci = 0;
+    for (Tex *q = nc >= 0 ? (nc ? cand[0] : NULL) : g_all_tex; q; q = nc >= 0 ? (++ci < nc ? cand[ci] : NULL) : q->all_next)
         if (!q->dead && q->mem == d->mem && (any_size || (q->b.width == d->b.width && q->b.height == d->b.height)) && q->b.target == d->b.target) {
             InterlockedExchange(&d->vk_dropped, 0);
             LONG64 n = InterlockedIncrement64(&g_revived);
@@ -6301,8 +6317,8 @@ Tex *nvn_front_tex_live(Tex *d) {
     if (!d->mem) return NULL;
     Tex *a = d->alias;
     if (a && !a->dead && a->mem == d->mem && a->b.format == d->b.format) return a;
-    Tex *same = NULL, *any = NULL;
-    for (Tex *q = g_all_tex; q; q = q->all_next) {
+    Tex *same = NULL, *any = NULL, *cand[64]; int nc = mem_idx_on() ? tex_at_mem(d->mem, cand, 64) : -1, ci = 0;
+    for (Tex *q = nc >= 0 ? (nc ? cand[0] : NULL) : g_all_tex; q; q = nc >= 0 ? (++ci < nc ? cand[ci] : NULL) : q->all_next) {
         if (q->dead || q->mem != d->mem || q->b.format != d->b.format) continue;
         if (q->b.width == d->b.width && q->b.height == d->b.height) { same = q; break; }
         if (!any && near_size(q, d)) any = q;      /* E021: not a texture of another size that shares the memory */
@@ -6340,8 +6356,8 @@ int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v
         /* Splat2PC: a descriptor only names memory. A game that finalizes a texture object and makes a new one over the same
          * memory (render targets rebuilt at a scene change) keeps sampling through the old pool entry without registering
          * again; take the live texture with the same memory, size and format, and put it into the entry */
-        Tex *d = *t, *live = NULL, *anysz = NULL;
-        for (Tex *q = g_all_tex; q; q = q->all_next) {
+        Tex *d = *t, *live = NULL, *anysz = NULL, *cand[64]; int nc = mem_idx_on() ? tex_at_mem(d->mem, cand, 64) : -1, ci = 0;
+        for (Tex *q = nc >= 0 ? (nc ? cand[0] : NULL) : g_all_tex; q; q = nc >= 0 ? (++ci < nc ? cand[ci] : NULL) : q->all_next) {
             if (q->dead || q->mem != d->mem || q->b.format != d->b.format) continue;
             if (q->b.width == d->b.width && q->b.height == d->b.height) { live = q; break; }
             if (!anysz && q->b.target == d->b.target && q->b.depth == d->b.depth && near_size(q, d)) anysz = q;      /* E021: near size only */      /* 2026-11-26: any size (dynamic resolution), same kind */

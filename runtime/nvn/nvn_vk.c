@@ -601,6 +601,7 @@ void nvn_vk_shutdown(void) {
     vkDestroyDevice(V.device, NULL);
     vkDestroySurfaceKHR(V.instance, V.surface, NULL);
     if (V.messenger && vkDestroyDebugUtilsMessengerEXT) vkDestroyDebugUtilsMessengerEXT(V.instance, V.messenger, NULL);
+    { void nvn_dip_summary(void); nvn_dip_summary(); }      /* logs/play/dips.txt: totals per cause + the worst dips */
     vkDestroyInstance(V.instance, NULL);
     printf("nvn_vk: shutdown clean: swapchain, sync objects, command pool, device, surface and instance destroyed (%lld frames presented, %lld Vulkan call failures, %lld validation messages%s)\n",
            (long long)g_vk_frames, (long long)g_vk_errors, (long long)g_vk_messages, V.validate ? "" : ": layer not active");

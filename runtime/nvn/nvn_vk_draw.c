@@ -4212,6 +4212,67 @@ static void dt_vk(int fight, int idx, int ok, const Cmd *m, int indexed, const B
 }
 uint64_t g_fake_counter[17];                         /* OP_COUNTER_REPORT with SPLAT_FAKE_COUNTERS */
 static void replay(uint64_t handle, int depth);
+static LONG64 g_op_tk[OP_COUNT], g_op_n[OP_COUNT], g_be_tk[3];      /* per command type: render-thread time and count; g_be_tk: -, cb_batch_end, front batch begin */
+/* 2026-12-09, user: "track as many causes for dips as we can, so I play a level and send the log". Every frame over
+ * SPLAT_DIP_MS (default 25 ms) between two presents is written to logs/play/dips.txt with where the time went; the cause
+ * is the biggest part. At the end: totals per cause and the 15 worst. Parts (ms, this frame):
+ *   build  shaders / pipelines made or waited for at a draw (holds)      upload  textures made or read at their use
+ *   cmd    other render-thread work in the batch replay (+ costliest command type)   gpu  waiting for the GPU
+ *   copy   copy-backs to guest memory      present  the present job      game  the render thread had nothing to do:
+ *   the game's own threads (logic, loading, or waiting on something of ours that is not counted here) */
+static const char *volatile g_dip_area = "?";
+void nvn_dip_area(const char *name) { if (name && *name) g_dip_area = name; }
+enum { DC_BUILD, DC_UPLOAD, DC_CMD, DC_GPU, DC_COPY, DC_PRESENT, DC_GAME, DC_N };
+static const char *const k_dc_name[DC_N] = {"shader/pipeline build", "texture upload", "render commands", "GPU wait", "copy-back", "present", "game threads"};
+static double g_dc_ms[DC_N]; static long long g_dc_n[DC_N], g_dip_frames, g_dip_total_frames;
+typedef struct { double ms; long long frame; int cause; char line[400]; } DipWorst;
+static DipWorst g_dip_worst[15]; static FILE *g_dip_f; static LONG64 g_dip_t0;
+void nvn_dip_summary(void);
+static void dip_frame(long long frame) {
+    static int on = -1; static double lim; static LONG64 last, l_tm[12], l_hold, l_op[OP_COUNT]; static LARGE_INTEGER fq;
+    if (on < 0) { const char *e = getenv("SPLAT_DIP_MS"); lim = e ? atof(e) : 25.0; on = lim > 0; QueryPerformanceFrequency(&fq); }
+    if (!on) return;
+    LONG64 now = tk(); double k = 1000.0 / (double)fq.QuadPart;
+    LONG64 hold = 0; for (int i = 0; i < 4; i++) hold += g_hold_tk[i];
+    if (last && frame > 30) {
+        g_dip_total_frames++;
+        double dt = (double)(now - last) * k;
+        if (dt >= lim) {
+            double p[DC_N];
+            double batch = (double)(g_tm[3] - l_tm[3]) * k, build = (double)(hold - l_hold) * k, up = (double)g_up_fr_tk * k;
+            p[DC_BUILD] = build; p[DC_UPLOAD] = up; p[DC_GPU] = (double)(g_tm[0] - l_tm[0]) * k;
+            p[DC_COPY] = (double)(g_tm[1] - l_tm[1] + g_tm[7] - l_tm[7]) * k; p[DC_PRESENT] = (double)(g_tm[4] - l_tm[4]) * k;
+            p[DC_CMD] = batch - build - up - p[DC_GPU]; if (p[DC_CMD] < 0) p[DC_CMD] = 0;
+            double busy = batch + p[DC_PRESENT] + (double)(g_tm[7] - l_tm[7]) * k;
+            p[DC_GAME] = dt - busy; if (p[DC_GAME] < 0) p[DC_GAME] = 0;
+            int c = 0; for (int i = 1; i < DC_N; i++) if (p[i] > p[c]) c = i;
+            int top = -1; LONG64 tb = 0; for (int o = 0; o < OP_COUNT; o++) if (g_op_tk[o] - l_op[o] > tb) { tb = g_op_tk[o] - l_op[o]; top = o; }
+            const char *const *nvn_front_op_names(void); const char *const *nm = nvn_front_op_names();
+            char line[400];
+            snprintf(line, sizeof line, "%8.1f s  frame %6lld  %-14s %6.1f ms  cause: %-22s | build %.1f upload %.1f cmd %.1f (most: %s %.1f) gpu %.1f copy %.1f present %.1f game %.1f%s",
+                     (double)(now - g_dip_t0) * k / 1000.0, frame, g_dip_area, dt, k_dc_name[c], p[DC_BUILD], p[DC_UPLOAD], p[DC_CMD], top >= 0 && nm ? nm[top] : "-", (double)tb * k,
+                     p[DC_GPU], p[DC_COPY], p[DC_PRESENT], p[DC_GAME], g_in_fight ? "  [fight]" : "");
+            if (!g_dip_f) { g_dip_f = fopen("logs/play/dips.txt", "w"); if (g_dip_f) fprintf(g_dip_f, "Dip report: every frame over %.0f ms. Parts in ms; cause = the biggest part. Summary: dips_summary.txt (rewritten every 30 s).\n", lim); }
+            if (g_dip_f && g_dip_frames < 20000) { fprintf(g_dip_f, "%s\n", line); fflush(g_dip_f); }
+            g_dip_frames++; g_dc_ms[c] += dt; g_dc_n[c]++;
+            int w = -1; for (int i = 0; i < 15; i++) if (w < 0 || g_dip_worst[i].ms < g_dip_worst[w].ms) w = i;
+            if (dt > g_dip_worst[w].ms) { g_dip_worst[w].ms = dt; g_dip_worst[w].frame = frame; g_dip_worst[w].cause = c; memcpy(g_dip_worst[w].line, line, sizeof line); }
+        }
+    } else if (!g_dip_t0) g_dip_t0 = now;
+    if (frame % 1800 == 0) nvn_dip_summary();
+    last = now; memcpy(l_tm, g_tm, sizeof l_tm); l_hold = hold; memcpy(l_op, g_op_tk, sizeof l_op);
+}
+void nvn_dip_summary(void) {
+    if (!g_dip_frames) return;
+    FILE *sf = fopen("logs/play/dips_summary.txt", "w");      /* rewritten during play too: closing the window skips the shutdown */
+    if (!sf) return;
+    fprintf(sf, "\n==== SUMMARY: %lld dip frames of %lld (%.2f %%) ====\nBy cause (frames, ms of those frames in all):\n", g_dip_frames, g_dip_total_frames, g_dip_total_frames ? 100.0 * (double)g_dip_frames / (double)g_dip_total_frames : 0.0);
+    for (int i = 0; i < DC_N; i++) if (g_dc_n[i]) fprintf(sf, "  %-22s %6lld frames  %9.0f ms\n", k_dc_name[i], g_dc_n[i], g_dc_ms[i]);
+    fprintf(sf, "Worst %d:\n", 15);
+    for (int r = 0; r < 15; r++) { int b = -1; for (int i = 0; i < 15; i++) if (g_dip_worst[i].ms > 0 && (b < 0 || g_dip_worst[i].ms > g_dip_worst[b].ms)) b = i; if (b < 0) break; fprintf(sf, "  %s\n", g_dip_worst[b].line); g_dip_worst[b].ms = -g_dip_worst[b].ms; }
+    for (int i = 0; i < 15; i++) if (g_dip_worst[i].ms < 0) g_dip_worst[i].ms = -g_dip_worst[i].ms;      /* restore: the summary is written again later */
+    fclose(sf);
+}
 static void exec(const Cmd *m, int depth) {
     const uint8_t *blob = BLOB(m);
     const uint64_t *a = m->a;
@@ -4486,7 +4547,8 @@ static void replay(uint64_t handle, int depth) {
     for (size_t off = 0; off + sizeof(Cmd) <= len;) {
         const Cmd *m = (const Cmd *)(data + off);
         if (m->size < sizeof(Cmd)) break;
-        exec(m, depth);
+        if (m->op == OP_CALL || m->op >= OP_COUNT) exec(m, depth);
+        else { LONG64 to = tk(); exec(m, depth); g_op_tk[m->op] += tk() - to; g_op_n[m->op]++; }      /* 2026-12-09: where batch replay time goes, per command */
         off += m->size;
     }
 }
@@ -4506,7 +4568,7 @@ static void vk_submit(void *arg) {
     cb_kept_index();
     LONG64 t1 = tk();
     if (g_in_fight) { g_tl_t0 = t0; g_tl_first = g_tl_last = 0; } else g_tl_t0 = 0;
-    nvn_front_batch_begin();
+    { LONG64 tb = tk(); nvn_front_batch_begin(); g_be_tk[2] += tk() - tb; }
     R.gen++;                                       /* guest memory may have changed since the last batch */
     if (g_rww < 0) { const char *e = getenv("SPLAT_RING_WW"); g_rww = e ? atoi(e) : 2; }      /* 2026-12-01: 2 (once a frame) by default: Tentakeel Outpost 35-47 -> 50-60 fps, vertex copies 16 -> 1 MB/frame; 0 = off, 1 = every batch */
     {   /* SPLAT_RING_WW=1: refresh every batch; =2 (2026-12-01): once a frame (the first batch of each frame), or after the
@@ -4518,7 +4580,7 @@ static void vk_submit(void *arg) {
     { void nvn_front_racechk(const uint64_t *handles, int count, int phase); nvn_front_racechk(j->handles, j->count, 1);      /* round 18, TEST (SSBU_RACECHK) */
       for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);
       nvn_front_racechk(j->handles, j->count, 2); }
-    cb_batch_end();
+    { LONG64 tb = tk(); cb_batch_end(); g_be_tk[1] += tk() - tb; }
     {   /* TEST 2026-12-04, SPLAT_DETERMINISM=1 (with SSBU_SYNC_SUBMIT=1): every batch is finished by the GPU and its results are
          * in guest memory before the game goes on, so what the game reads back never depends on GPU timing (input replays) */
         static int det = -1; if (det < 0) { det = getenv("SPLAT_DETERMINISM") && atoi(getenv("SPLAT_DETERMINISM")); if (det) printf("splat_determinism: on%c", 10); }
@@ -5486,6 +5548,7 @@ swap: ;
         t_prev = t_now;
         g_cur_frame = frame + 1;
     }
+    dip_frame(frame);                              /* 2026-12-09: the dip report (logs/play/dips.txt) */
     {   /* session 8: what this frame paid for textures made or read at their use (hold log), then the textures made ahead */
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
         if (holdlog_on() && g_up_fr_tk * 1000 > 3 * fq.QuadPart) { static int nl; if (nl++ < 300) printf("nvn_vk_upl: frame %lld (%s): %d textures made or read at their use, %.1f MB, %.1f ms\n", (long long)frame, g_in_fight ? "fight" : "no fight", g_up_fr_n, (double)g_up_fr_bytes / 1048576.0, (double)g_up_fr_tk * 1000.0 / (double)fq.QuadPart); }
@@ -5506,7 +5569,15 @@ swap: ;
                (double)(g_tm[0] - last[0]) * k, (double)(g_tm[1] - last[1]) * k, (double)(g_tm[7] - last[7]) * k, (double)(g_tm[4] - last[4]) * k, (double)(R.dispatches - last_disp) / 300.0, (double)(R.sets - last_sets) / 300.0, (double)(R.sets_reused - last_reused) / 300.0, (double)(R.flushes - last_flush) / 300.0, (long long)g_pipe_miss,
                (long long)(g_hold_n[0] + g_hold_n[1] + g_hold_n[2] + g_hold_n[3]), (double)(g_hold_tk[0] + g_hold_tk[1] + g_hold_tk[2] + g_hold_tk[3]) * k * 300.0, (double)g_hold_max * k * 300.0);
         RPT_CK(4778);
-        if (g_dp_n) {
+        {   /* 2026-12-09: the costliest command types of the batch replay in this window */
+            const char *const *nvn_front_op_names(void); const char *const *nm = nvn_front_op_names();
+            static LONG64 lo_tk[OP_COUNT], lo_n[OP_COUNT], lb[3]; int top[6] = {-1, -1, -1, -1, -1, -1};
+            for (int o = 0; o < OP_COUNT; o++) { LONG64 d = g_op_tk[o] - lo_tk[o]; for (int q = 0; q < 6; q++) if (top[q] < 0 || d > g_op_tk[top[q]] - lo_tk[top[q]]) { for (int r = 5; r > q; r--) top[r] = top[r - 1]; top[q] = o; break; } }
+            printf("nvn_vk_ops: frames %lld..%lld ms/frame: replay commands:", (long long)frame - 300, (long long)frame);
+            for (int q = 0; q < 6; q++) if (top[q] >= 0) printf(" %s %.2f (%.1f)", nm ? nm[top[q]] : "?", (double)(g_op_tk[top[q]] - lo_tk[top[q]]) * k, (double)(g_op_n[top[q]] - lo_n[top[q]]) / 300.0);
+            printf(" | front batch begin %.2f, batch end %.2f, heap page refresh so far %.0f ms\n", (double)(g_be_tk[2] - lb[2]) * k, (double)(g_be_tk[1] - lb[1]) * k, (double)g_rww_ref_tk * k * 300.0);
+            memcpy(lo_tk, g_op_tk, sizeof lo_tk); memcpy(lo_n, g_op_n, sizeof lo_n); memcpy(lb, g_be_tk, sizeof lb);
+        }        if (g_dp_n) {
             printf("nvn_vk_prep: frames %lld..%lld ms/frame: textures %.2f (handle %.2f, vt_get %.2f [check %.2f x%.0f, upload %.2f x%.1f], view+layout %.2f, sampler %.2f), buffers %.2f, pass+pipeline+state %.2f, vertex input %.2f, descriptors+push %.2f (%.1f draws/frame)%c",
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
             memset(g_dp, 0, sizeof g_dp); memset(g_rsx, 0, sizeof g_rsx); memset(g_vtc, 0, sizeof g_vtc); { void nvn_front_texprot_report(void); nvn_front_texprot_report(); } g_dp_n = 0;
