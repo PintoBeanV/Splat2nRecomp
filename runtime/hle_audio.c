@@ -1,27 +1,43 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * nn::audio, NULL renderer (game-agnostic, NintendoSDK 3.x AudioRenderer API). No sound yet: what it keeps is the
- * renderer's contract with the game, so audio threads and streams never wait forever:
- *   - the renderer's SystemEvent (OpenAudioRenderer) is signalled every frame (sampleCount / sampleRate, 5 ms at 240/48k);
- *   - each RequestUpdateAudioRenderer advances every Started voice by one frame (scaled by pitch and its sample rate),
- *     consumes appended WaveBuffers in order and releases them (GetReleasedWaveBuffer); looping buffers never release;
- *   - memory pools attach / detach at once; work-buffer sizes are generous (we never use the buffers).
- * Guest objects (VoiceType, MemoryPoolType, ...) are opaque: state lives in host tables keyed by their address.
- * Layouts (open-ead nnheaders audio.h, a newer SDK): AudioRendererParameter: only +0..+0x20 are used (see p_init); WaveBuffer {+0 buffer, +8 size,
- * +16 s32 start, +20 s32 end, +24 bool loop, +25 bool eos, +32 context, +40 contextSize}.
- * AudioIn (microphone): not available. TODO(audio): mix voices (PCM16 / ADPCM) to a host device (WASAPI or SDL3). */
+ * nn::audio AudioRenderer (game-agnostic, NintendoSDK 3.x API, HLE at the SDK level). 2026-12-09: a real mixer (was a
+ * null renderer). The game builds its graph with the SDK calls below; every RequestUpdateAudioRenderer renders whole
+ * frames (240 samples at 48 kHz) and hands them to audio_out.c (SDL3):
+ *   voices (PCM8/16/32/float or DSP-ADPCM, any channel count) -> resampled by rate x pitch (linear) -> two biquad filters
+ *   -> voice volume x mix volume[src][dst] (ramped over the frame) -> their destination mix (SubMix or FinalMix)
+ *   SubMix: aux effects (the game reads the send ring, runs its effect, writes the return ring) -> mix volume -> destination
+ *   FinalMix -> DeviceSink (its input map; 6 -> 2 down-mix) -> output.
+ * Frames rendered per update follow the wall clock (as before: streams keep their real speed), nudged by how much sound
+ * the device still has queued (target 40-100 ms); with input replays they follow the game clock and nothing is nudged.
+ * Voices advance by what is decoded: GetVoicePlayedSampleCount / GetReleasedWaveBuffer report real playback.
+ * Contract kept from the null renderer: the SystemEvent every frame, memory pools attach at once, generous buffer sizes.
+ * Layouts (SDK 3.x): AudioRendererParameter +0 rate, +4 sampleCount (+0..+0x24 only, see p_init). WaveBuffer {+0 buffer,
+ * +8 size, +16 s32 start, +20 s32 end, +24 bool loop, +25 bool eos, +32 context, +40 contextSize}. SampleFormat: 1 PcmInt8,
+ * 2 PcmInt16, 3 PcmInt24, 4 PcmInt32, 5 PcmFloat, 6 Adpcm. AdpcmParameter {u16 coef[16]; u16 header; s16 yn1, yn2}.
+ * BiquadFilterParameter {bool enable; s16 b[3]; s16 a[2]} (Q14). AudioIn (microphone): not used by the game: not found.
+ * SPLAT_AUDIOLOG=1: graph + long voices in audio.log. Splatoon 2's graph (2026-12-09): FinalMix 6 buffers (FL FR RL RR C LFE),
+ * DeviceSink inputs 0 1 4 5 2 3; one SubMix of 24 buffers = 4 x 6 (dry 0-5, two aux effects in place on 6-11 and 12-17, 18-23). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <windows.h>
 #include "hostrt.h"
+#include "audio_out.h"
 
 #define A0 (c->x[0])
 #define A1 (c->x[1])
 #define A2 (c->x[2])
 #define A3 (c->x[3])
 #define A4 (c->x[4])
+#define A5 (c->x[5])
+#define A6 (c->x[6])
+#define A7 (c->x[7])
 #define RET(v) (c->x[0] = (uint64_t)(v))
 #define P(i) ((void *)(uintptr_t)c->x[i])
+#define G8(a) (*(const uint8_t *)(uintptr_t)(a))
+#define G16(a) (*(const int16_t *)(uintptr_t)(a))
+#define G32(a) (*(const int32_t *)(uintptr_t)(a))
+#define G64(a) (*(const uint64_t *)(uintptr_t)(a))
 #define R_AUDIO_NOT_FOUND 0x2a6ULL                    /* placeholder failure Result (module 153) for AudioIn */
 
 void os_event_init(uint64_t key, int autoclear);     /* os_threads.c */
@@ -30,20 +46,27 @@ void os_event_signal(uint64_t key);
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static uint32_t g_rate = 48000, g_frame = 240;
 static int g_next_node = 1;
+#define FR_MAX 480                                    /* samples per frame we handle (240 at 48 kHz) */
+#define MCH 24                                        /* mix buffers */
+#define VCH 6                                         /* voice channels */
 
+typedef struct { uint64_t wb, addr, size, ctx; int32_t start, end; uint8_t loop; } QBuf;
+typedef struct { int on; float b0, b1, b2, a1, a2; float s0[VCH], s1[VCH]; } Biquad;
 typedef struct Voice {
     uint64_t key; struct Voice *next;
     int valid, state, node;                           /* PlayState: 0 started, 1 stopped, 2 paused */
-    uint32_t rate; float pitch; double pos;           /* position inside the head buffer, in samples */
+    uint32_t rate; float pitch, vol, vol_prev; int ch, fmt;
     uint64_t played;
-    uint64_t q[64]; int qh, qn;                       /* appended WaveBuffer pointers (ring) */
-    int32_t qlen[64]; uint8_t qloop[64];              /* E034: their sample count and loop flag, COPIED at append (the game reuses the struct) */
+    QBuf q[64]; int qh, qn; int32_t off;              /* appended buffers (COPIED at append: the game reuses the struct); off = samples into the head one */
     uint64_t rel[64]; int rh, rn;                     /* released, not yet fetched */
     uint64_t pool_addr, pool_size; int pool_state;    /* memory pools use the same record */
-    int starved; uint64_t appended, released_n;       /* SPLAT_AUDIOLOG */
+    int starved; uint64_t appended, released_n;
+    uint64_t dest;                                    /* SubMix / FinalMix (guest address) */
+    float mixv[VCH][MCH], mixv_prev[VCH][MCH];
+    int16_t coef[16]; int16_t h1, h2;                 /* ADPCM */
+    double frac; float s0[VCH], s1[VCH]; int primed;  /* resampler */
+    Biquad bq[2];
 } Voice;
-/* SPLAT_AUDIOLOG=1 (2026-11-28, E034 news never ends): long voices (streams) in audio.log: stops, running dry, a summary
- * every 5 s. Only voices that have played 1 s or more, so sound effects do not flood the log. */
 static int g_alog = -1;
 static int alog_on(void) { if (g_alog < 0) g_alog = getenv("SPLAT_AUDIOLOG") && atoi(getenv("SPLAT_AUDIOLOG")); return g_alog; }
 #define VSEC(v) ((double)(v)->played / (double)((v)->rate ? (v)->rate : 48000))
@@ -53,11 +76,31 @@ static Voice *rec(uint64_t key) {
     unsigned h = (unsigned)((key >> 3) * 2654435761u) & 1023;
     Voice *v = g_tab[h];
     while (v && v->key != key) v = v->next;
-    if (!v) { v = calloc(1, sizeof *v); v->key = key; v->next = g_tab[h]; g_tab[h] = v; v->pitch = 1.0f; v->state = 1; }
+    if (!v) { v = calloc(1, sizeof *v); v->key = key; v->next = g_tab[h]; g_tab[h] = v; v->pitch = 1.0f; v->state = 1; v->vol = v->vol_prev = 1.0f; }
     return v;
 }
 static Voice *g_voices[2048];
 static int g_nvoices;
+
+/* ---------------------------------------------------------------- mixes, aux, sink */
+typedef struct {
+    uint64_t key; int used, final, ch, depth; uint64_t dest; float vol[MCH][MCH];      /* vol[src][dst] into dest */
+    float buf[MCH][FR_MAX];
+} Mix;
+static Mix g_mix[16]; static int g_nmix;
+static Mix *mix_get(uint64_t key, int create) {
+    for (int i = 0; i < g_nmix; i++) if (g_mix[i].key == key) return &g_mix[i];
+    if (!create || g_nmix >= 16) return NULL;
+    Mix *m = &g_mix[g_nmix++]; memset(m, 0, sizeof *m); m->key = key; return m;
+}
+typedef struct { uint64_t key, mix; int used, on, n, primed; int8_t in[MCH], out[MCH]; int32_t *send, *ret; int cap, sh, sn, rh, rn; } Aux;      /* primed: the return ring held 2 frames once (the game's effect answers a frame or two late) */
+static Aux g_aux[8]; static int g_naux;
+static Aux *aux_get(uint64_t key, int create) {
+    for (int i = 0; i < g_naux; i++) if (g_aux[i].key == key) return &g_aux[i];
+    if (!create || g_naux >= 8) return NULL;
+    Aux *a = &g_aux[g_naux++]; memset(a, 0, sizeof *a); a->key = key; return a;
+}
+static struct { uint64_t key, mix; int n; int8_t in[MCH]; int downmix; } g_sink;
 
 /* ---------------------------------------------------------------- parameters and sizes */
 static void p_init(Ctx *c) {
@@ -69,15 +112,151 @@ static void p_init(Ctx *c) {
     memcpy(p, v, sizeof v);
 }
 static void p_valid(Ctx *c) {
-    uint32_t rate = rd32(A0), count = rd32(A0 + 4);
+    uint32_t rate = (uint32_t)G32(A0), count = (uint32_t)G32(A0 + 4);
     RET((rate == 48000 || rate == 32000) && count > 0 && count <= 1024);
 }
 static void sz_work(Ctx *c) { RET(0x200000); }
 static void sz_config(Ctx *c) { RET(0x80000); }
-static void sz_perf(Ctx *c) { RET(0x1000 * (uint64_t)(rd32(A0 + 0x1c) + 1)); }
-static void sz_circ(Ctx *c) { RET(((uint64_t)rd32(A0 + 4) * (uint32_t)A1 * (uint32_t)A2 * 4 + 0xfff) & ~0xfffULL); }      /* (param*, frames, channels, format) */
-static void sz_aux(Ctx *c) { RET(((uint64_t)rd32(A0 + 4) * (uint32_t)A1 * (uint32_t)A2 * 4 + 0xfff) & ~0xfffULL); }
+static void sz_perf(Ctx *c) { RET(0x1000 * (uint64_t)((uint32_t)G32(A0 + 0x1c) + 1)); }
+static void sz_circ(Ctx *c) { RET(((uint64_t)(uint32_t)G32(A0 + 4) * (uint32_t)A1 * (uint32_t)A2 * 4 + 0xfff) & ~0xfffULL); }      /* (param*, frames, channels, format) */
+static void sz_aux(Ctx *c) { RET(((uint64_t)(uint32_t)G32(A0 + 4) * (uint32_t)A1 * (uint32_t)A2 * 4 + 0xfff) & ~0xfffULL); }
 static void sample_bytes(Ctx *c) { static const int s[] = {0, 1, 2, 3, 4, 4, 0}; RET(A0 < 7 ? s[A0] : 0); }
+
+/* ---------------------------------------------------------------- decoding one source sample frame */
+static void release_head(Voice *v) {
+    uint64_t wb = v->q[v->qh].wb;
+    v->qh = (v->qh + 1) & 63; v->qn--; v->off = 0;
+    if (v->rn < 64) { v->rel[(v->rh + v->rn) & 63] = wb; v->rn++; }
+    v->released_n++;
+}
+static void load_ctx(Voice *v, uint64_t ctx) { if (ctx) { v->h1 = G16(ctx + 2); v->h2 = G16(ctx + 4); } }
+/* the next sample frame of the voice into out[ch]; 0 = nothing queued (silence) */
+static int fetch(Voice *v, float *out) {
+    for (int guard = 0; guard < 70; guard++) {
+        if (!v->qn) { for (int k = 0; k < v->ch; k++) out[k] = 0; return 0; }
+        QBuf *b = &v->q[v->qh];
+        int32_t idx = b->start + v->off;
+        if (b->end <= b->start || idx >= b->end) {
+            if (b->loop && b->end > b->start) { v->off = 0; if (v->fmt == 6) load_ctx(v, b->ctx); continue; }
+            release_head(v); continue;
+        }
+        if (v->off == 0 && b->start && v->fmt == 6 && b->ctx) load_ctx(v, b->ctx);
+        int ch = v->ch;
+        switch (v->fmt) {
+        case 2: { uint64_t o = ((uint64_t)idx * ch) * 2; if (o + ch * 2 > b->size) goto bad; for (int k = 0; k < ch; k++) out[k] = (float)G16(b->addr + o + 2 * k); break; }
+        case 1: { uint64_t o = (uint64_t)idx * ch; if (o + ch > b->size) goto bad; for (int k = 0; k < ch; k++) out[k] = (float)(int8_t)G8(b->addr + o + k) * 256.0f; break; }
+        case 4: { uint64_t o = ((uint64_t)idx * ch) * 4; if (o + ch * 4 > b->size) goto bad; for (int k = 0; k < ch; k++) out[k] = (float)G32(b->addr + o + 4 * k) / 65536.0f; break; }
+        case 5: { uint64_t o = ((uint64_t)idx * ch) * 4; if (o + ch * 4 > b->size) goto bad; for (int k = 0; k < ch; k++) { float f; memcpy(&f, (const void *)(uintptr_t)(b->addr + o + 4 * k), 4); out[k] = f * 32768.0f; } break; }
+        case 6: {                                     /* DSP-ADPCM: 8-byte frames of 14 samples, mono */
+            uint64_t fo = (uint64_t)(idx / 14) * 8; int n = idx % 14;
+            if (fo + 8 > b->size) goto bad;
+            uint8_t hd = G8(b->addr + fo), by = G8(b->addr + fo + 1 + n / 2);
+            int nib = (n & 1) ? (by & 15) : (by >> 4); if (nib >= 8) nib -= 16;
+            int pr = (hd >> 4) & 7, sc = hd & 15;
+            int32_t s = ((nib * (1 << sc)) << 11) + 1024 + (int32_t)v->coef[pr * 2] * v->h1 + (int32_t)v->coef[pr * 2 + 1] * v->h2;
+            s >>= 11; if (s > 32767) s = 32767; if (s < -32768) s = -32768;
+            v->h2 = v->h1; v->h1 = (int16_t)s;
+            out[0] = (float)s; for (int k = 1; k < ch; k++) out[k] = (float)s;
+            break; }
+        default: goto bad;
+        }
+        v->off++; v->played++;
+        return 1;
+    bad:
+        release_head(v);                              /* a buffer we cannot read (format / size): skip it */
+    }
+    for (int k = 0; k < v->ch; k++) out[k] = 0;
+    return 0;
+}
+
+/* one frame of the voice, resampled to 48 kHz, filtered, mixed into its destination */
+static float g_tmp[VCH][FR_MAX];
+static void voice_render(Voice *v, int n) {
+    Mix *d = v->dest ? mix_get(v->dest, 0) : NULL;
+    int ch = v->ch;
+    double step = (double)(v->rate ? v->rate : g_rate) * (double)v->pitch / (double)g_rate;
+    if (step > 8.0) step = 8.0; if (step <= 0) step = 1.0;
+    float f[VCH];
+    if (!v->primed) { fetch(v, f); for (int k = 0; k < ch; k++) { v->s0[k] = 0; v->s1[k] = f[k]; } v->frac = 0; v->primed = 1; }
+    for (int i = 0; i < n; i++) {
+        while (v->frac >= 1.0) { v->frac -= 1.0; fetch(v, f); for (int k = 0; k < ch; k++) { v->s0[k] = v->s1[k]; v->s1[k] = f[k]; } }
+        float t = (float)v->frac;
+        for (int k = 0; k < ch; k++) g_tmp[k][i] = v->s0[k] + (v->s1[k] - v->s0[k]) * t;
+        v->frac += step;
+    }
+    for (int q = 0; q < 2; q++) {                     /* biquad filters (Q14 coefficients) */
+        Biquad *b = &v->bq[q]; if (!b->on) continue;
+        for (int k = 0; k < ch; k++) {
+            float s0 = b->s0[k], s1 = b->s1[k];
+            for (int i = 0; i < n; i++) { float x = g_tmp[k][i], y = x * b->b0 + s0; s0 = x * b->b1 - y * b->a1 + s1; s1 = x * b->b2 - y * b->a2; g_tmp[k][i] = y; }
+            if (!(fabsf(s0) < 1e7f) || !(fabsf(s1) < 1e7f)) s0 = s1 = 0;      /* unstable: reset */
+            b->s0[k] = s0; b->s1[k] = s1;
+        }
+    }
+    if (!d) return;
+    for (int k = 0; k < ch; k++)
+        for (int j = 0; j < d->ch; j++) {
+            float g1 = v->vol * v->mixv[k][j], g0 = v->vol_prev * v->mixv_prev[k][j];
+            v->mixv_prev[k][j] = v->mixv[k][j];
+            if (g0 == 0 && g1 == 0) continue;
+            float *o = d->buf[j], dg = (g1 - g0) / (float)n;
+            for (int i = 0; i < n; i++) o[i] += g_tmp[k][i] * (g0 + dg * (float)i);
+        }
+    v->vol_prev = v->vol;
+}
+
+/* aux: the input buffers go to the send ring; the output buffers are replaced by the return ring (zeros until the game
+ * writes). Ring layout per frame: one block of n samples per channel, channel after channel. */
+static void aux_run(Aux *a, Mix *m, int n) {
+    if (!a->on || !a->send || a->n <= 0) return;
+    for (int k = 0; k < a->n; k++) {
+        int ci = a->in[k]; if (ci < 0 || ci >= m->ch) continue;
+        for (int i = 0; i < n; i++) {
+            if (a->sn >= a->cap) { a->sh = (a->sh + 1) % a->cap; a->sn--; }      /* full: the oldest goes */
+            float s = m->buf[ci][i]; a->send[(a->sh + a->sn) % a->cap] = (int32_t)(s > 2e9f ? 2e9f : s < -2e9f ? -2e9f : s); a->sn++;
+        }
+    }
+    if (!a->primed && a->rn >= 2 * a->n * n) a->primed = 1;
+    int have = a->primed && a->rn >= a->n * n;
+    if (a->primed && !have) a->primed = 0;      /* ran out: wait for 2 frames again (a short gap, not a stutter every frame) */
+    for (int k = 0; k < a->n; k++) {
+        int co = a->out[k];
+        for (int i = 0; i < n; i++) {
+            float s = 0;
+            if (have) { s = (float)a->ret[a->rh]; a->rh = (a->rh + 1) % a->cap; a->rn--; }
+            if (co >= 0 && co < m->ch) m->buf[co][i] = s;
+        }
+    }
+}
+
+static int depth_of(Mix *m) { int d = 0; for (Mix *p = m; p && !p->final && d < 8; p = mix_get(p->dest, 0)) d++; return d; }
+static float g_out[2 * FR_MAX];
+static void render_frame(void) {
+    int n = (int)g_frame; if (n > FR_MAX) n = FR_MAX;
+    for (int i = 0; i < g_nmix; i++) if (g_mix[i].used) for (int k = 0; k < g_mix[i].ch; k++) memset(g_mix[i].buf[k], 0, sizeof(float) * (size_t)n);
+    for (int i = 0; i < g_nvoices; i++) { Voice *v = g_voices[i]; if (v->valid && v->state == 0) voice_render(v, n); }
+    int maxd = 0; for (int i = 0; i < g_nmix; i++) if (g_mix[i].used) { g_mix[i].depth = depth_of(&g_mix[i]); if (g_mix[i].depth > maxd) maxd = g_mix[i].depth; }
+    for (int dp = maxd; dp >= 0; dp--)                /* deepest SubMix first; the FinalMix (depth 0) last */
+        for (int i = 0; i < g_nmix; i++) {
+            Mix *m = &g_mix[i]; if (!m->used || m->depth != dp) continue;
+            for (int a = 0; a < g_naux; a++) if (g_aux[a].used && g_aux[a].mix == m->key) aux_run(&g_aux[a], m, n);
+            Mix *d = m->final ? NULL : mix_get(m->dest, 0);
+            if (d) for (int s = 0; s < m->ch; s++) for (int t = 0; t < d->ch; t++) { float g = m->vol[s][t]; if (g != 0) for (int k = 0; k < n; k++) d->buf[t][k] += m->buf[s][k] * g; }
+        }
+    Mix *f = g_sink.mix ? mix_get(g_sink.mix, 0) : NULL;
+    for (int i = 0; i < n; i++) {
+        float l = 0, r = 0;
+        if (f && g_sink.n >= 2) {
+            #define FB(k) ((g_sink.in[k] >= 0 && g_sink.in[k] < f->ch) ? f->buf[g_sink.in[k]][i] : 0.0f)
+            l = FB(0); r = FB(1);
+            if (g_sink.n >= 6) { float cc = FB(2) * 0.707f, sl = FB(4) * 0.707f, sr = FB(5) * 0.707f; l += cc + sl; r += cc + sr; }
+            #undef FB
+        } else if (f && f->ch >= 2) { l = f->buf[0][i]; r = f->buf[1][i]; }
+        else if (f && f->ch == 1) l = r = f->buf[0][i];
+        g_out[2 * i] = l; g_out[2 * i + 1] = r;
+    }
+    audio_out_push(g_out, n);
+}
 
 /* ---------------------------------------------------------------- renderer */
 static uint64_t g_event;
@@ -92,55 +271,51 @@ static DWORD WINAPI frame_thread(LPVOID arg) {
     }
     return 0;
 }
-static void r_config_init(Ctx *c) { g_rate = rd32(A1) ? rd32(A1) : 48000; g_frame = rd32(A1 + 4) ? rd32(A1 + 4) : 240; }
+static void r_config_init(Ctx *c) { g_rate = G32(A1) ? (uint32_t)G32(A1) : 48000; g_frame = G32(A1 + 4) ? (uint32_t)G32(A1 + 4) : 240; }
 static void r_open(Ctx *c) {                          /* (AudioRendererHandle *, SystemEvent *, const Param &, void *, size_t) */
-    g_rate = rd32(A2) ? rd32(A2) : 48000; g_frame = rd32(A2 + 4) ? rd32(A2 + 4) : 240;
-    wr64(A0, 0x415544494f52ULL);                      /* non-null handle */
+    g_rate = G32(A2) ? (uint32_t)G32(A2) : 48000; g_frame = G32(A2 + 4) ? (uint32_t)G32(A2 + 4) : 240;
+    *(uint64_t *)(uintptr_t)A0 = 0x415544494f52ULL;  /* non-null handle */
     if (A1 && !g_event) { g_event = A1; os_event_init(A1, 1); CreateThread(NULL, 0, frame_thread, NULL, 0, NULL); }
-    rt_log("audio", "OpenAudioRenderer: %u Hz, %u samples per frame, %u voices (null renderer: no sound)", g_rate, g_frame, rd32(A2 + 16));
+    int out = audio_out_init();
+    rt_log("audio", "OpenAudioRenderer: %u Hz, %u samples per frame, %u voices (mixer; output %s)", g_rate, g_frame, (uint32_t)G32(A2 + 16), out ? "on" : "NONE");
     RET(0);
 }
 static void r_start(Ctx *c) { g_running = 1; RET(0); }
 static void r_stop(Ctx *c) { g_running = 0; }
-static void r_update(Ctx *c) {                        /* one frame of playback for every Started voice */
+static double g_acc;
+static void r_update(Ctx *c) {
     AcquireSRWLockExclusive(&g_lock);
-    {   /* 2026-11-28 (news segment never ends): updates per second vs the 200 the hardware does (240 samples at 48 kHz) */
+    {   /* updates per second vs the 200 the hardware does (240 samples at 48 kHz) */
         static LARGE_INTEGER t0, fq; static long long n0, n;
         LARGE_INTEGER now; QueryPerformanceCounter(&now); n++;
         if (!t0.QuadPart) { QueryPerformanceFrequency(&fq); t0 = now; n0 = n; }
         double dt = (double)(now.QuadPart - t0.QuadPart) / (double)fq.QuadPart;
-        if (dt >= 10.0) { rt_log("audio", "renderer updates: %.1f per second (hardware: %.1f)", (double)(n - n0) / dt, (double)g_rate / (double)g_frame); t0 = now; n0 = n; }
+        if (dt >= 10.0) { rt_log("audio", "renderer updates: %.1f per second (hardware: %.1f); sound queued %d ms", (double)(n - n0) / dt, (double)g_rate / (double)g_frame, audio_out_queued_ms()); t0 = now; n0 = n; }
     }
-    /* 2026-11-28: advance by the real time since the last update, not one frame per update: the game's audio thread got
-     * only ~187 of the 200 updates a second, so streams (the news segment is timed by STRM_News) ran 6.5 % slow.
-     * Capped at 4 frames so a stall (debugger, load) does not skip a stream ahead. SPLAT_AUDIO_PERUPDATE=1: old way. */
+    /* frames to render: the real time since the last update (the game's audio thread gets only ~190 of the 200 updates a
+     * second; streams such as the news segment are timed by what is played), capped at 4 so a stall does not skip ahead.
+     * Input replays: the game clock. SPLAT_AUDIO_PERUPDATE=1: one frame per update. */
     static LARGE_INTEGER last, qf; static int perupd = -1;
     if (perupd < 0) { perupd = getenv("SPLAT_AUDIO_PERUPDATE") && atoi(getenv("SPLAT_AUDIO_PERUPDATE")); QueryPerformanceFrequency(&qf); }
     LARGE_INTEGER tnow; QueryPerformanceCounter(&tnow);
     double frames = 1.0;
-    static int lock = -1; static double gt_last = -1;      /* input replay: audio follows the game's frame clock, not the wall clock */
+    static int lock = -1; static double gt_last = -1;
     if (lock < 0) lock = getenv("SPLAT_INPUT_REPLAY") || getenv("SPLAT_INPUT_RECORD") || getenv("SPLAT_AUDIO_GAMECLOCK");
     if (lock) { double nvn_front_game_time(void); double gt = nvn_front_game_time();
         frames = gt_last < 0 ? 1.0 : (gt - gt_last) * (double)g_rate / (double)g_frame; if (frames > 16.0) frames = 16.0; if (frames < 0) frames = 0; gt_last = gt; }
     else if (!perupd && last.QuadPart) { frames = (double)(tnow.QuadPart - last.QuadPart) / (double)qf.QuadPart * (double)g_rate / (double)g_frame; if (frames > 4.0) frames = 4.0; }
     last = tnow;
+    g_acc += frames;
+    int nf = (int)g_acc; g_acc -= nf;
+    if (!lock) {                                      /* keep 40-100 ms queued at the device: its clock wins over ours */
+        int q = audio_out_queued_ms();
+        if (q >= 0 && q < 40 && nf < 6) nf++;
+        else if (q > 100 && nf > 0) nf--;
+    }
+    for (int f = 0; f < nf; f++) render_frame();
     for (int i = 0; i < g_nvoices; i++) {
         Voice *v = g_voices[i];
         if (!v->valid || v->state != 0) continue;
-        double adv = frames * (double)g_frame * v->pitch * (double)(v->rate ? v->rate : g_rate) / (double)g_rate;
-        v->played += (uint64_t)(adv + 0.5);
-        while (adv > 0 && v->qn) {
-            uint64_t wb = v->q[v->qh];
-            int32_t len = v->qlen[v->qh];
-            if (v->qloop[v->qh]) { v->pos = 0; break; }  /* loop: plays forever, never released */
-            if (len <= 0 || v->pos + adv >= len) {
-                adv -= len > 0 ? len - v->pos : 0;
-                v->pos = 0;
-                v->qh = (v->qh + 1) & 63; v->qn--;
-                if (v->rn < 64) { v->rel[(v->rh + v->rn) & 63] = wb; v->rn++; }
-                v->released_n++;
-            } else { v->pos += adv; adv = 0; }
-        }
         if (!v->qn && !v->starved) { v->starved = 1;
             if (alog_on() && VSEC(v) >= 1.0) rt_log("audio", "voice %llx: ran dry (no buffers queued) after %.2f s played, %llu appended", (unsigned long long)v->key, VSEC(v), (unsigned long long)v->appended); }
     }
@@ -150,13 +325,7 @@ static void r_update(Ctx *c) {                        /* one frame of playback f
         if ((double)(tn.QuadPart - ts.QuadPart) / (double)qf.QuadPart >= 5.0) {
             ts = tn; int started = 0, dry = 0;
             for (int i = 0; i < g_nvoices; i++) { Voice *v = g_voices[i]; if (v->valid && v->state == 0) { started++; dry += v->starved; } }
-            rt_log("audio", "summary: %d voices started, %d of them dry; long ones:", started, dry);
-            for (int i = 0; i < g_nvoices; i++) { Voice *v = g_voices[i];
-                if (v->valid && v->state == 0 && VSEC(v) >= 5.0)
-                {   uint64_t hb = v->qn ? v->q[v->qh] : 0;
-                    rt_log("audio", "  voice %llx: %.1f s played, rate %u, pitch %.3f, queued %d, appended %llu, released %llu, fetched-pending %d%s; head buffer: samples %d..%d loop %d end-of-stream %d, at %.0f",
-                           (unsigned long long)v->key, VSEC(v), v->rate, v->pitch, v->qn, (unsigned long long)v->appended, (unsigned long long)v->released_n, v->rn, v->starved ? " DRY" : "",
-                           0, hb ? v->qlen[v->qh] : 0, hb ? v->qloop[v->qh] : 0, hb ? rd8(hb + 25) : 0, v->pos); } }
+            rt_log("audio", "summary: %d voices started, %d of them dry; output peak %.3f / %.3f", started, dry, audio_out_peak(0), audio_out_peak(1));
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -169,13 +338,12 @@ static void time_limit(Ctx *c) { RET(100); }
 static void node_id(Ctx *c) { AcquireSRWLockExclusive(&g_lock); Voice *v = rec(A0); if (!v->node) v->node = g_next_node++; int n = v->node; ReleaseSRWLockExclusive(&g_lock); RET(n); }
 
 /* ---------------------------------------------------------------- memory pools
- * State values of this SDK differ from nnheaders (newer). Proven: Splatoon 2 at 0x71016dcb20 does RequestAttach, then
- * sleeps while GetMemoryPoolState != 1, so Attached = 1. Detached = 2 is an assumption (not yet seen tested). Requests
- * complete at once, so the Request* states are never reported. */
+ * State values of this SDK differ from nnheaders (newer): Splatoon 2 at 0x71016dcb20 does RequestAttach, then sleeps while
+ * GetMemoryPoolState != 1, so Attached = 1. Detached = 2 is an assumption. Requests complete at once. */
 enum { MP_INVALID = 0, MP_ATTACHED = 1, MP_DETACHED = 2 };
-static void mp_acquire(Ctx *c) {                      /* (config, pool, void *addr, size_t size) -> bool */
+static void mp_acquire(Ctx *c) {
     AcquireSRWLockExclusive(&g_lock);
-    Voice *p = rec(A1); p->pool_addr = A2; p->pool_size = A3; p->pool_state = MP_DETACHED;   /* freshly acquired: not attached yet */
+    Voice *p = rec(A1); p->pool_addr = A2; p->pool_size = A3; p->pool_state = MP_DETACHED;
     ReleaseSRWLockExclusive(&g_lock);
     RET(1);
 }
@@ -192,7 +360,12 @@ static void v_acquire(Ctx *c) {                       /* (config, voice, int rat
     AcquireSRWLockExclusive(&g_lock);
     Voice *v = rec(A1);
     int fresh = !v->valid;
-    v->valid = 1; v->state = 1; v->rate = (uint32_t)A2; v->pitch = 1.0f; v->pos = 0; v->played = 0; v->qn = v->rn = 0;
+    v->valid = 1; v->state = 1; v->rate = (uint32_t)A2; v->pitch = 1.0f; v->played = 0; v->qn = v->rn = 0; v->off = 0;
+    v->ch = (int)(uint32_t)A3; if (v->ch < 1) v->ch = 1; if (v->ch > VCH) v->ch = VCH;
+    v->fmt = (int)(uint32_t)A4; v->vol = v->vol_prev = 1.0f; v->dest = 0; v->primed = 0; v->frac = 0; v->starved = 0;
+    memset(v->mixv, 0, sizeof v->mixv); memset(v->mixv_prev, 0, sizeof v->mixv_prev); memset(v->bq, 0, sizeof v->bq);
+    memset(v->coef, 0, sizeof v->coef); v->h1 = v->h2 = 0;
+    if (v->fmt == 6 && A6 && A7 >= 32) { for (int k = 0; k < 16; k++) v->coef[k] = G16(A6 + 2 * k); if (A7 >= 38) { v->h1 = G16(A6 + 34); v->h2 = G16(A6 + 36); } }
     if (fresh && g_nvoices < 2048) g_voices[g_nvoices++] = v;
     ReleaseSRWLockExclusive(&g_lock);
     RET(1);
@@ -205,24 +378,48 @@ static void v_set_state(Ctx *c) {
     if (alog_on() && v->state != (int)A1 && VSEC(v) >= 1.0)
         rt_log("audio", "voice %llx: state %d -> %d after %.2f s played (rate %u, pitch %.3f, %d buffers queued, %llu appended, %llu released)",
                (unsigned long long)v->key, v->state, (int)A1, VSEC(v), v->rate, v->pitch, v->qn, (unsigned long long)v->appended, (unsigned long long)v->released_n);
+    int was = v->state;
     v->state = (int)A1;
     if (v->state == 1) {                              /* stopped: every queued buffer is released */
-        while (v->qn) { if (v->rn < 64) { v->rel[(v->rh + v->rn) & 63] = v->q[v->qh]; v->rn++; } v->qh = (v->qh + 1) & 63; v->qn--; }
-        v->pos = 0; v->played = 0;
-    }
+        while (v->qn) release_head(v);
+        v->off = 0; v->played = 0; v->primed = 0; v->frac = 0;
+    } else if (v->state == 0 && was == 1) { v->primed = 0; v->frac = 0; memset(v->mixv_prev, 0, sizeof v->mixv_prev); }      /* start: fade in from silence */
     ReleaseSRWLockExclusive(&g_lock);
 }
 static void v_get_state(Ctx *c) { AcquireSRWLockExclusive(&g_lock); int s = rec(A0)->state; ReleaseSRWLockExclusive(&g_lock); RET(s); }
 static void v_pitch(Ctx *c) { AcquireSRWLockExclusive(&g_lock); rec(A0)->pitch = c->v[0].f[0] > 0 ? c->v[0].f[0] : 1.0f; ReleaseSRWLockExclusive(&g_lock); }
+static void v_volume(Ctx *c) { AcquireSRWLockExclusive(&g_lock); float f = c->v[0].f[0]; rec(A0)->vol = f >= 0 && f < 128.0f ? f : 0.0f; ReleaseSRWLockExclusive(&g_lock); }
+static void v_mixvol(Ctx *c) {                        /* (voice, mix, float volume, int src, int dst) */
+    AcquireSRWLockExclusive(&g_lock);
+    Voice *v = rec(A0); int s = (int)(uint32_t)A2, d = (int)(uint32_t)A3; float f = c->v[0].f[0];
+    if (s >= 0 && s < VCH && d >= 0 && d < MCH) v->mixv[s][d] = f >= -128.0f && f < 128.0f ? f : 0.0f;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static void v_dest(Ctx *c) { AcquireSRWLockExclusive(&g_lock); rec(A1)->dest = A2; ReleaseSRWLockExclusive(&g_lock); }
+static void v_biquad(Ctx *c) {                        /* (voice, int index, const BiquadFilterParameter &) */
+    AcquireSRWLockExclusive(&g_lock);
+    Voice *v = rec(A0); int i = (int)(uint32_t)A1;
+    if (i >= 0 && i < 2 && A2) {
+        Biquad *b = &v->bq[i]; int on = G8(A2) != 0;
+        if (on && !b->on) { memset(b->s0, 0, sizeof b->s0); memset(b->s1, 0, sizeof b->s1); }
+        b->on = on;
+        b->b0 = (float)G16(A2 + 2) / 16384.0f; b->b1 = (float)G16(A2 + 4) / 16384.0f; b->b2 = (float)G16(A2 + 6) / 16384.0f;
+        b->a1 = (float)G16(A2 + 8) / 16384.0f; b->a2 = (float)G16(A2 + 10) / 16384.0f;
+        if (alog_on() && on) { static int nb; if (nb++ < 8) rt_log("audio", "biquad %d on %d: b %.3f %.3f %.3f a %.3f %.3f", i, on, b->b0, b->b1, b->b2, b->a1, b->a2); }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
 static void v_append(Ctx *c) {                        /* (voice, const WaveBuffer *) -> bool */
     AcquireSRWLockExclusive(&g_lock);
     Voice *v = rec(A0);
     int ok = v->qn < 64;
-    if (alog_on()) { static int nd; if (nd++ < 12) { char hx[200]; int o = 0; for (int k = 0; k < 48; k += 4) o += snprintf(hx + o, sizeof hx - o, "%08x ", rd32(A1 + k));
-        rt_log("audio", "WaveBuffer %llx (voice %llx rate %u): %s", (unsigned long long)A1, (unsigned long long)A0, v->rate, hx); } }
-    if (ok) { int qi = (v->qh + v->qn) & 63; v->q[qi] = A1; v->qlen[qi] = (int32_t)rd32(A1 + 20) - (int32_t)rd32(A1 + 16); v->qloop[qi] = rd8(A1 + 24); v->qn++; v->appended++;
+    if (ok) {
+        QBuf *b = &v->q[(v->qh + v->qn) & 63];
+        b->wb = A1; b->addr = G64(A1); b->size = G64(A1 + 8); b->start = G32(A1 + 16); b->end = G32(A1 + 20); b->loop = G8(A1 + 24); b->ctx = G64(A1 + 32);
+        v->qn++; v->appended++;
         if (v->starved && alog_on()) rt_log("audio", "voice %llx: buffers again after running dry (%.2f s played)", (unsigned long long)v->key, VSEC(v));
-        v->starved = 0; }
+        v->starved = 0;
+    }
     ReleaseSRWLockExclusive(&g_lock);
     RET(ok);
 }
@@ -236,17 +433,104 @@ static void v_released(Ctx *c) {
 }
 static void v_played(Ctx *c) { AcquireSRWLockExclusive(&g_lock); uint64_t n = rec(A0)->played; ReleaseSRWLockExclusive(&g_lock); RET(n); }
 
-/* ---------------------------------------------------------------- aux, sinks, devices, performance */
-static void aux_read(Ctx *c) { RET(0); }              /* ReadAuxSendBuffer(aux, int32 *out, int count) -> samples read: none */
+/* ---------------------------------------------------------------- mixes */
+static void sub_acquire(Ctx *c) {                     /* (config, SubMix *, int rate, int bufferCount) -> bool */
+    AcquireSRWLockExclusive(&g_lock);
+    Mix *m = mix_get(A1, 1); int ok = m != NULL;
+    if (m) { m->used = 1; m->final = 0; m->ch = (int)(uint32_t)A3; if (m->ch < 1) m->ch = 1; if (m->ch > MCH) m->ch = MCH; }
+    rt_log("audio", "SubMix %llx: %d buffers, rate %d", (unsigned long long)A1, (int)(uint32_t)A3, (int)(uint32_t)A2);
+    ReleaseSRWLockExclusive(&g_lock);
+    RET(ok);
+}
+static void final_acquire(Ctx *c) {                   /* (config, FinalMix *, int bufferCount) -> bool */
+    AcquireSRWLockExclusive(&g_lock);
+    Mix *m = mix_get(A1, 1); int ok = m != NULL;
+    if (m) { m->used = 1; m->final = 1; m->ch = (int)(uint32_t)A2; if (m->ch < 1) m->ch = 1; if (m->ch > MCH) m->ch = MCH; }
+    rt_log("audio", "FinalMix %llx: %d buffers", (unsigned long long)A1, (int)(uint32_t)A2);
+    ReleaseSRWLockExclusive(&g_lock);
+    RET(ok);
+}
+static void sub_mixvol(Ctx *c) {                      /* (SubMix *, dest mix, float, int src, int dst) */
+    AcquireSRWLockExclusive(&g_lock);
+    Mix *m = mix_get(A0, 1); int s = (int)(uint32_t)A2, d = (int)(uint32_t)A3; float f = c->v[0].f[0];
+    if (m && s >= 0 && s < MCH && d >= 0 && d < MCH) { m->vol[s][d] = f; if (!m->dest) m->dest = A1; }
+    if (alog_on()) { static int n; if (n++ < 64) rt_log("audio", "SubMix %llx -> %llx: volume[%d][%d] = %.3f", (unsigned long long)A0, (unsigned long long)A1, s, d, f); }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static void sub_dest(Ctx *c) {                        /* (config, SubMix *, dest) */
+    AcquireSRWLockExclusive(&g_lock);
+    Mix *m = mix_get(A1, 1); if (m) m->dest = A2;
+    rt_log("audio", "SubMix %llx: destination %llx", (unsigned long long)A1, (unsigned long long)A2);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static void sink_add(Ctx *c) {                        /* (config, DeviceSink *, FinalMix *, const int8 *input, int count, const char *name) -> Result */
+    AcquireSRWLockExclusive(&g_lock);
+    g_sink.key = A1; g_sink.mix = A2; g_sink.n = (int)(uint32_t)A4; if (g_sink.n > MCH) g_sink.n = MCH; if (g_sink.n < 0) g_sink.n = 0;
+    char m[96]; int o = 0;
+    for (int i = 0; i < g_sink.n; i++) { g_sink.in[i] = (int8_t)G8(A3 + i); o += snprintf(m + o, sizeof m - o, " %d", g_sink.in[i]); }
+    rt_log("audio", "DeviceSink on FinalMix %llx: %d channels, inputs%s (%s)", (unsigned long long)A2, g_sink.n, m, A5 ? (const char *)(uintptr_t)A5 : "?");
+    ReleaseSRWLockExclusive(&g_lock);
+    RET(0);
+}
+static void sink_downmix(Ctx *c) { g_sink.downmix = (int)(A1 & 1); }
+
+/* ---------------------------------------------------------------- aux */
+static void aux_add(Ctx *c) {                         /* (config, Aux *, mix, void *send, void *ret, size_t) -> Result */
+    AcquireSRWLockExclusive(&g_lock);
+    Aux *a = aux_get(A1, 1);
+    if (a) {
+        a->used = 1; a->mix = A2; a->on = 0;
+        int cap = (int)(A5 / 4); if (cap < 4096) cap = 4096; if (cap > 1 << 20) cap = 1 << 20;
+        if (cap != a->cap) { free(a->send); free(a->ret); a->send = calloc((size_t)cap, 4); a->ret = calloc((size_t)cap, 4); a->cap = cap; }
+        a->sh = a->sn = a->rh = a->rn = 0;
+    }
+    rt_log("audio", "Aux %llx on mix %llx: ring %llu bytes", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A5);
+    ReleaseSRWLockExclusive(&g_lock);
+    RET(0);
+}
+static void aux_remove(Ctx *c) { AcquireSRWLockExclusive(&g_lock); Aux *a = aux_get(A1, 0); if (a) { a->used = 0; a->on = 0; } rt_log("audio", "Aux %llx removed", (unsigned long long)A1); ReleaseSRWLockExclusive(&g_lock); }
+static void aux_enable(Ctx *c) {
+    AcquireSRWLockExclusive(&g_lock);
+    Aux *a = aux_get(A0, 1); if (a) { a->on = (int)(A1 & 1); a->sh = a->sn = a->rh = a->rn = 0; a->primed = 0; }
+    rt_log("audio", "Aux %llx %s", (unsigned long long)A0, (A1 & 1) ? "enabled" : "disabled");
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static void aux_io(Ctx *c) {                          /* (Aux *, const int8 *in, const int8 *out, int count) */
+    AcquireSRWLockExclusive(&g_lock);
+    Aux *a = aux_get(A0, 1); int n = (int)(uint32_t)A3; if (n > MCH) n = MCH; if (n < 0) n = 0;
+    char m[160]; int o = 0;
+    if (a) { a->n = n; for (int i = 0; i < n; i++) { a->in[i] = (int8_t)G8(A1 + i); a->out[i] = (int8_t)G8(A2 + i); o += snprintf(m + o, sizeof m - o, " %d->%d", a->in[i], a->out[i]); } }
+    rt_log("audio", "Aux %llx: %d channels:%s", (unsigned long long)A0, n, m);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static void aux_read(Ctx *c) {                        /* ReadAuxSendBuffer(aux, int32 *out, int count) -> samples read */
+    AcquireSRWLockExclusive(&g_lock);
+    Aux *a = aux_get(A0, 0); int want = (int)(uint32_t)A2, got = 0;
+    int32_t *o = (int32_t *)(uintptr_t)A1;
+    if (a && a->send && o) { while (got < want && a->sn > 0) { o[got++] = a->send[a->sh]; a->sh = (a->sh + 1) % a->cap; a->sn--; } }
+    ReleaseSRWLockExclusive(&g_lock);
+    RET(got);
+}
+static void aux_write(Ctx *c) {                       /* WriteAuxReturnBuffer(aux, const int32 *, int count) -> samples written */
+    AcquireSRWLockExclusive(&g_lock);
+    Aux *a = aux_get(A0, 0); int n = (int)(uint32_t)A2, put = 0;
+    const int32_t *s = (const int32_t *)(uintptr_t)A1;
+    if (a && a->ret && s) { while (put < n && a->rn < a->cap) { a->ret[(a->rh + a->rn) % a->cap] = s[put++]; a->rn++; } }
+    ReleaseSRWLockExclusive(&g_lock);
+    RET(put);
+}
 static void aux_rate(Ctx *c) { RET(g_rate); }
 static void aux_count(Ctx *c) { RET(g_frame); }
+
+/* ---------------------------------------------------------------- sinks, devices, performance */
 static void circ_read(Ctx *c) { RET(0); }
 static void dev_channels(Ctx *c) { RET(2); }
 static void dev_name(Ctx *c) { memset(P(0), 0, 0x100); strcpy(P(0), "AudioTvOutput"); }
 static void dev_list(Ctx *c) { if ((int)A1 > 0) { memset(P(0), 0, 0x100); strcpy(P(0), "AudioTvOutput"); RET(1); } else RET(0); }
 static void dev_notify(Ctx *c) { os_event_init(A0, 1); }   /* never signalled: the device never changes */
+static void dev_volume(Ctx *c) { audio_out_set_game_volume(c->v[0].f[0]); }
 static void in_open(Ctx *c) { RET(R_AUDIO_NOT_FOUND); }
-static void perf_entries(Ctx *c) { if (A1) wr32(A1, 0); RET(0); }
+static void perf_entries(Ctx *c) { if (A1) *(int32_t *)(uintptr_t)A1 = 0; RET(0); }
 
 #define N(s) "_ZN2nn5audio" s
 static const ImportDef defs[] = {
@@ -267,15 +551,15 @@ static const ImportDef defs[] = {
     {N("34GetAudioRendererRenderingTimeLimitENS0_19AudioRendererHandleE"), time_limit},
     {N("34SetAudioRendererRenderingTimeLimitENS0_19AudioRendererHandleEi"), nop},
     {N("25SetPerformanceFrameBufferEPNS0_19AudioRendererConfigEPvm"), nop},
-    {N("15AcquireFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeEi"), ret1},
-    {N("13AcquireSubMixEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEii"), ret1},
-    {N("18SetSubMixMixVolumeEPNS0_10SubMixTypeEPNS0_12FinalMixTypeEfii"), nop}, {N("18SetSubMixMixVolumeEPNS0_10SubMixTypeES2_fii"), nop},
-    {N("20SetSubMixDestinationEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEPNS0_12FinalMixTypeE"), nop},
-    {N("20SetSubMixDestinationEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeES4_"), nop},
+    {N("15AcquireFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeEi"), final_acquire},
+    {N("13AcquireSubMixEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEii"), sub_acquire},
+    {N("18SetSubMixMixVolumeEPNS0_10SubMixTypeEPNS0_12FinalMixTypeEfii"), sub_mixvol}, {N("18SetSubMixMixVolumeEPNS0_10SubMixTypeES2_fii"), sub_mixvol},
+    {N("20SetSubMixDestinationEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEPNS0_12FinalMixTypeE"), sub_dest},
+    {N("20SetSubMixDestinationEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeES4_"), sub_dest},
     {N("15GetSubMixNodeIdEPKNS0_10SubMixTypeE"), node_id},
-    {N("13AddDeviceSinkEPNS0_19AudioRendererConfigEPNS0_14DeviceSinkTypeEPNS0_12FinalMixTypeEPKaiPKc"), ret0},
+    {N("13AddDeviceSinkEPNS0_19AudioRendererConfigEPNS0_14DeviceSinkTypeEPNS0_12FinalMixTypeEPKaiPKc"), sink_add},
     {N("19SetDownMixParameterEPNS0_14DeviceSinkTypeEPKNS1_16DownMixParameterE"), nop},
-    {N("26SetDownMixParameterEnabledEPNS0_14DeviceSinkTypeEb"), nop},
+    {N("26SetDownMixParameterEnabledEPNS0_14DeviceSinkTypeEb"), sink_downmix},
     {N("13GetSinkNodeIdEPKNS0_14DeviceSinkTypeE"), node_id}, {N("13GetSinkNodeIdEPKNS0_22CircularBufferSinkTypeE"), node_id},
     {N("21AddCircularBufferSinkEPNS0_19AudioRendererConfigEPNS0_22CircularBufferSinkTypeEPNS0_12FinalMixTypeEPKaiPvmNS0_12SampleFormatE"), ret0},
     {N("24RemoveCircularBufferSinkEPNS0_19AudioRendererConfigEPNS0_22CircularBufferSinkTypeEPNS0_12FinalMixTypeE"), nop},
@@ -289,27 +573,27 @@ static const ImportDef defs[] = {
     {N("16ReleaseVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeE"), v_release},
     {N("12IsVoiceValidEPKNS0_9VoiceTypeE"), v_valid}, {N("20IsVoiceDroppedFlagOnEPKNS0_9VoiceTypeE"), ret0},
     {N("17SetVoicePlayStateEPNS0_9VoiceTypeENS1_9PlayStateE"), v_set_state}, {N("17GetVoicePlayStateEPKNS0_9VoiceTypeE"), v_get_state},
-    {N("13SetVoicePitchEPNS0_9VoiceTypeEf"), v_pitch}, {N("14SetVoiceVolumeEPNS0_9VoiceTypeEf"), nop},
+    {N("13SetVoicePitchEPNS0_9VoiceTypeEf"), v_pitch}, {N("14SetVoiceVolumeEPNS0_9VoiceTypeEf"), v_volume},
     {N("16SetVoicePriorityEPNS0_9VoiceTypeEi"), nop}, {N("14GetVoiceNodeIdEPKNS0_9VoiceTypeE"), node_id},
-    {N("17SetVoiceMixVolumeEPNS0_9VoiceTypeEPNS0_10SubMixTypeEfii"), nop}, {N("17SetVoiceMixVolumeEPNS0_9VoiceTypeEPNS0_12FinalMixTypeEfii"), nop},
-    {N("19SetVoiceDestinationEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEPNS0_10SubMixTypeE"), nop},
-    {N("19SetVoiceDestinationEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEPNS0_12FinalMixTypeE"), nop},
-    {N("29SetVoiceBiquadFilterParameterEPNS0_9VoiceTypeEiRKNS0_21BiquadFilterParameterE"), nop},
+    {N("17SetVoiceMixVolumeEPNS0_9VoiceTypeEPNS0_10SubMixTypeEfii"), v_mixvol}, {N("17SetVoiceMixVolumeEPNS0_9VoiceTypeEPNS0_12FinalMixTypeEfii"), v_mixvol},
+    {N("19SetVoiceDestinationEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEPNS0_10SubMixTypeE"), v_dest},
+    {N("19SetVoiceDestinationEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEPNS0_12FinalMixTypeE"), v_dest},
+    {N("29SetVoiceBiquadFilterParameterEPNS0_9VoiceTypeEiRKNS0_21BiquadFilterParameterE"), v_biquad},
     {N("16AppendWaveBufferEPNS0_9VoiceTypeEPKNS0_10WaveBufferE"), v_append},
     {N("21GetReleasedWaveBufferEPNS0_9VoiceTypeE"), v_released},
     {N("25GetVoicePlayedSampleCountEPKNS0_9VoiceTypeE"), v_played},
-    {N("6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeEPvS7_m"), ret0},
-    {N("6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeEPvS7_m"), ret0},
-    {N("9RemoveAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeE"), nop},
-    {N("9RemoveAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeE"), nop},
-    {N("13SetAuxEnabledEPNS0_7AuxTypeEb"), nop}, {N("14IsAuxRemovableEPKNS0_7AuxTypeE"), ret1},
+    {N("6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeEPvS7_m"), aux_add},
+    {N("6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeEPvS7_m"), aux_add},
+    {N("9RemoveAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeE"), aux_remove},
+    {N("9RemoveAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeE"), aux_remove},
+    {N("13SetAuxEnabledEPNS0_7AuxTypeEb"), aux_enable}, {N("14IsAuxRemovableEPKNS0_7AuxTypeE"), ret1},
     {N("16GetAuxSampleRateEPKNS0_7AuxTypeE"), aux_rate}, {N("17GetAuxSampleCountEPKNS0_7AuxTypeE"), aux_count},
-    {N("17ReadAuxSendBufferEPNS0_7AuxTypeEPii"), aux_read}, {N("20WriteAuxReturnBufferEPNS0_7AuxTypeEPKii"), nop},
-    {N("17SetAuxInputOutputEPNS0_7AuxTypeEPKaS4_i"), nop},
+    {N("17ReadAuxSendBufferEPNS0_7AuxTypeEPii"), aux_read}, {N("20WriteAuxReturnBufferEPNS0_7AuxTypeEPKii"), aux_write},
+    {N("17SetAuxInputOutputEPNS0_7AuxTypeEPKaS4_i"), aux_io},
     {N("21GetActiveChannelCountEv"), dev_channels}, {N("24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE"), dev_name},
     {N("19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi"), dev_list},
     {N("36AcquireAudioDeviceSwitchNotificationEPNS_2os11SystemEventE"), dev_notify},
-    {N("26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf"), nop},
+    {N("26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf"), dev_volume},
     {N("15PerformanceInfoC1Ev"), nop}, {N("15PerformanceInfoD1Ev"), nop}, {N("15PerformanceInfo9SetBufferEPKvm"), ret1},
     {N("15PerformanceInfo15MoveToNextFrameEv"), ret0}, {N("15PerformanceInfo10GetEntriesEPi"), perf_entries},
     {N("15PerformanceInfo22GetTotalProcessingTimeEv"), ret0},

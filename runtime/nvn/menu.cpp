@@ -29,6 +29,7 @@ extern "C" {
 #include "input_glyph.h"
 #include "testing.h"
 #include "mods.h"
+#include "audio_out.h"
 }
 
 /* ------------------------------------------------------------------ state shared between threads */
@@ -705,6 +706,61 @@ static void page_input(void) {
     ImGui::EndChild();
 }
 
+/* ------------------------------------------------------------------ Audio page (2026-12-09, runtime/audio_out.c)
+ * Volume, mute in the background, the playback device (with a test tone and a level meter of what the game plays) and the
+ * input device (microphone, with a level test). Saved at once in config\audio.ini. */
+static void level_bar(const char *label, float v) {
+    float db = v > 0.00001f ? 20.0f * log10f(v) : -100.0f, f = (db + 60.0f) / 60.0f;      /* -60..0 dB */
+    if (f < 0) f = 0; if (f > 1) f = 1;
+    char t[48]; snprintf(t, sizeof t, v > 0.00001f ? "%.0f dB" : "silent", db);
+    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, f > 0.95f ? ImVec4(1, 0.3f, 0.2f, 1) : ImVec4(0.35f, 0.85f, 0.4f, 1));
+    ImGui::ProgressBar(f, ImVec2(ImGui::GetContentRegionAvail().x * 0.6f, 0), t);
+    ImGui::PopStyleColor(); ImGui::SameLine(); ImGui::TextUnformatted(label);
+}
+static void device_combo(const char *id, int input) {
+    static char names[2][32][128]; static int n[2] = {-1, -1}; static ULONGLONG at[2];
+    if (n[input] < 0 || GetTickCount64() - at[input] > 3000) { n[input] = audio_out_list(input, names[input], 32); at[input] = GetTickCount64(); }      /* devices plugged in or out */
+    const char *cur = audio_out_device(input);
+    char shown[160]; snprintf(shown, sizeof shown, "%s", cur[0] ? cur : "System default");
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.6f);
+    if (ImGui::BeginCombo(id, shown)) {
+        if (ImGui::Selectable("System default", !cur[0])) { audio_out_set_device(input, ""); status("%s: the system default device.", input ? "Input" : "Output"); }
+        for (int i = 0; i < n[input]; i++) {
+            ImGui::PushID(i);
+            if (ImGui::Selectable(names[input][i], !strcmp(cur, names[input][i]))) { audio_out_set_device(input, names[input][i]); status("%s: %s.", input ? "Input" : "Output", names[input][i]); }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+}
+static bool g_mic_test;
+static void page_audio(void) {
+    if (g_status[0] && GetTickCount64() - g_status_at < 6000) ImGui::TextColored(ACC2, "%s", g_status);
+    else ImGui::TextDisabled("Changes are saved at once (config\\audio.ini).");
+    if (!audio_out_available()) {
+        ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), "No sound: SDL3.dll's audio could not start (is SDL3.dll next to splat2pc.exe?).");
+        return;
+    }
+    ImGui::SeparatorText("Output");
+    int vol = audio_out_volume();
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.6f);
+    if (ImGui::SliderInt("Volume", &vol, 0, 100, vol ? "%d %%" : "muted")) audio_out_set_volume(vol);
+    bool bg = audio_out_mute_background() != 0;
+    if (ImGui::Checkbox("Mute while the game window is in the background", &bg)) audio_out_set_mute_background(bg);
+    device_combo("Output device", 0);
+    ImGui::SameLine(); if (ImGui::Button("Test sound")) audio_out_test_tone();
+    ImGui::TextDisabled("Test sound: a short beep on the chosen device, at the volume above.");
+    level_bar("left", audio_out_peak(0));
+    level_bar("right", audio_out_peak(1));
+    ImGui::TextDisabled("The bars show what the game is playing right now.");
+    ImGui::SeparatorText("Input (microphone)");
+    device_combo("Input device", 1);
+    ImGui::Checkbox("Test the microphone", &g_mic_test);
+    float lv = audio_out_input_level(g_mic_test ? 1 : 0);
+    if (g_mic_test) level_bar("microphone", lv);
+    ImGui::TextDisabled("Splatoon 2 offline does not use a microphone; the choice is kept for features that will.");
+}
+
 /* ------------------------------------------------------------------ Testing page: start scenes (runtime/testing.c) */
 static int g_scene_sel = -1;
 static void scene_list(const char *id, int from, int to, float h) {
@@ -842,6 +898,10 @@ static void draw_menu(int width, int height) {
         if (tab_ctl < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_ctl = e && !_stricmp(e, "Controls") ? 1 : 0; }
         if (ImGui::BeginTabItem("Controls", NULL, tab_ctl == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_ctl = 2; page_controls(); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Input")) { page_input(); ImGui::EndTabItem(); }
+        static int tab_au = -1;       /* SPLAT_MENU_TAB=Audio (test aid) */
+        if (tab_au < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_au = e && !_stricmp(e, "Audio") ? 1 : 0; }
+        if (ImGui::BeginTabItem("Audio", NULL, tab_au == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_au = 2; page_audio(); ImGui::EndTabItem(); }
+        else if (g_mic_test) { g_mic_test = false; audio_out_input_level(0); }      /* leaving the tab closes the microphone */
         static int tab_env = -1;      /* SPLAT_MENU_TAB=Testing (test aid): that tab selected when the menu first opens */
         if (tab_env < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_env = e && !_stricmp(e, "Testing") ? 1 : 0; }
         static int tab_ch = -1;       /* SPLAT_MENU_TAB=Cheats (test aid) */
