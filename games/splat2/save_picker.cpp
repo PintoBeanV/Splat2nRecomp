@@ -23,6 +23,7 @@
 extern "C" {
 #include "nx_formats.h"
 #include "input_glyph.h"
+#include "shader_builder.h"                              // the background shader builder's shared block (2026-12-08)
 }
 
 namespace {
@@ -535,6 +536,7 @@ void draw_card(int i) {
     S.rt->SetTransform(old);
 }
 
+void shd_footer_text(char *o, size_t n); bool shd_running();      // the shader panel (below)
 void draw_footer() {
     const char *lab[4] = {"Choose", "Play", "New save", "Quit"};
     if (S.naming) { lab[1] = "Create"; lab[3] = "Cancel"; }
@@ -549,7 +551,220 @@ void draw_footer() {
     }
     if (!S.naming) text(S.pad ? "X: start in..." : "Right-click / K: start in...", x, y - 2, 360, AL_L, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
     text("Splat2PC", W - 260, y - 2, 200, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
+    { char sf[96]; shd_footer_text(sf, sizeof sf); otext(sf, W - 620, 66, 560, AL_R, true, 18, shd_running() ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.8f)); }      // top right: the shader builder
     if (S.msg[0] && S.t < S.msg_until) text(S.msg, 0, LIST_BOT - 6, W, AL_C, true, 20, c4(YELLOW), true);
+}
+
+void say(const char *m);
+// ------------------------------------------------------------------ the shader panel (2026-12-08)
+/* H / pad View: compile shaders in the background while this screen is open (user 2026-12-07: "compile shaders in the
+ * launcher / save menu as a background process, choosing shader groups, stop / resume"). The builder is this exe again
+ * (host_main.c, SPLAT_SHADER_BUILDER=<mask>): hidden window, the Vulkan device, no game; it reports through a shared
+ * block (runtime/shader_builder.h). Starting a save stops it (it saves the cache first); next time it goes on from there.
+ * Settings and the at-rest numbers live in the cache folder (shader_panel.txt, shader_groups.txt from the builder). */
+struct Shd {
+    HANDLE map = NULL, proc = NULL; SbShared *sb = NULL; char shm[64] = "";
+    int groups = 3, autorun = 0, first = 1;              // groups: bit 0 drawn before, 1 game start, 2 Hero Mode, 3 Octo Expansion, 4 multiplayer & other modes
+    int fdone[SB_NGROUP] = {}, ftot[SB_NGROUP] = {};     // at rest (shader_groups.txt)
+    long long wleft[SB_NGROUP] = {-1, -1, -1, -1, -1}, wtot[SB_NGROUP] = {};      // weight left at the last save / whole (shader_totals.txt)
+    bool stopping = false, quit_after = false; double stop_at = -1; int last_exit = -1;
+    double restart_at = -1; int crashes = 0;             // automatic restarts (memory limit, crash)
+    int open = 0, sel = 0;
+};
+Shd G;
+const char *const SH_NAME[SB_NGROUP] = {"Drawn before", "Game start", "Hero Mode", "Octo Expansion", "Multiplayer & Other Gamemodes"};
+const char *const SH_DESC[SB_NGROUP] = {"what this PC has already shown: always made first", "menus, Inkopolis Plaza, the tutorial",
+                                        "Octo Canyon and its levels", "the Deepsea Metro and its tests",
+                                        "battle maps, lobbies, Salmon Run, everything else"};
+enum { SH_ROW_AUTO = SB_NGROUP, SH_ROW_FIRST, SH_ROW_GO, SH_ROW_STOP, SH_NROW };
+const char *cache_dir() { const char *e = getenv("SSBU_VK_CACHE"); return e && e[0] ? e : "cache/vk"; }
+void shd_read_groups() {
+    char p[300], ln[96]; snprintf(p, sizeof p, "%s/shader_groups.txt", cache_dir());
+    FILE *f = fopen(p, "rb");
+    while (f && fgets(ln, sizeof ln, f)) {
+        int g, d, t; long long w = -1;
+        int n = sscanf(ln, "%d %d %d %lld", &g, &d, &t, &w);
+        if (n >= 3 && g >= 0 && g < SB_NGROUP) { G.fdone[g] = d; G.ftot[g] = t; G.wleft[g] = n == 4 ? w : -1; }
+    }
+    if (f) fclose(f);
+    snprintf(p, sizeof p, "%s/shader_totals.txt", cache_dir());      // a group's whole weight (the builder keeps it)
+    f = fopen(p, "rb");
+    while (f && fgets(ln, sizeof ln, f)) { int g; long long t; if (sscanf(ln, "%d %lld", &g, &t) == 2 && g >= 0 && g < SB_NGROUP) G.wtot[g] = t; }
+    if (f) fclose(f);
+}
+void shd_save_settings() {
+    char p[300]; snprintf(p, sizeof p, "%s/shader_panel.txt", cache_dir());
+    FILE *f = fopen(p, "wb");
+    if (f) { fprintf(f, "groups %d\nauto %d\nfirst %d\n", G.groups, G.autorun, G.first); fclose(f); }
+}
+bool shd_running() { return G.proc != NULL; }
+bool shd_group_done(int g) { return (G.ftot[g] > 0 && G.fdone[g] >= G.ftot[g]) || (G.wtot[g] > 0 && G.wleft[g] == 0); }
+void shd_start() {
+    if (shd_running()) return;
+    if (!(G.groups & 31)) { say("Tick at least one shader group first"); return; }
+    if (!G.map) {
+        snprintf(G.shm, sizeof G.shm, "Local\\Splat2PC_Shaders_%lu", GetCurrentProcessId());
+        G.map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(SbShared), G.shm);
+        G.sb = G.map ? (SbShared *)MapViewOfFile(G.map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SbShared)) : NULL;
+        if (!G.sb) { say("Could not start the shader builder (shared memory)"); return; }
+    }
+    memset((void *)G.sb, 0, sizeof *G.sb); G.sb->cmd = SB_RUN; G.sb->eta_s = -1;
+    CreateDirectoryA("logs", NULL); CreateDirectoryA("logs\\shaders", NULL);
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    MoveFileExA("logs\\shaders\\stdout.txt", "logs\\shaders\\stdout_prev.txt", MOVEFILE_REPLACE_EXISTING);      // the run before stays readable
+    HANDLE out = CreateFileA("logs\\shaders\\stdout.txt", GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    char exe[MAX_PATH]; GetModuleFileNameA(NULL, exe, MAX_PATH);
+    char *cmd = _strdup(GetCommandLineA());              // the same arguments (--dll, --elf, ...) as this run
+    char m[16]; snprintf(m, sizeof m, "%d", G.groups & 31);
+    SetEnvironmentVariableA("SPLAT_SHADER_BUILDER", m); SetEnvironmentVariableA("SPLAT_BLD_SHM", G.shm);
+    STARTUPINFOA si = {}; si.cb = sizeof si;
+    if (out != INVALID_HANDLE_VALUE) { si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = out; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); }
+    PROCESS_INFORMATION pi = {};
+    BOOL ok = CreateProcessA(exe, cmd, NULL, NULL, out != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, NULL, NULL, &si, &pi);
+    SetEnvironmentVariableA("SPLAT_SHADER_BUILDER", NULL); SetEnvironmentVariableA("SPLAT_BLD_SHM", NULL);
+    free(cmd);
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+    if (!ok) { say("Could not start the shader builder"); return; }
+    CloseHandle(pi.hThread); G.proc = pi.hProcess; G.stopping = false; G.last_exit = -1;
+    printf("save picker: shader builder started (pid %lu, groups %d; log logs\\shaders\\stdout.txt)\n", pi.dwProcessId, G.groups & 31);
+}
+void shd_stop() { if (shd_running() && G.sb && !G.stopping) { G.sb->cmd = SB_STOP; G.stopping = true; G.stop_at = S.t; } }
+void shd_toggle_pause() { if (shd_running() && G.sb && !G.stopping) G.sb->cmd = G.sb->cmd == SB_PAUSE ? SB_RUN : SB_PAUSE; }
+void shd_poll() {
+    if (!G.proc && G.restart_at > 0 && S.t >= G.restart_at) { G.restart_at = -1; if (S.chosen_at < 0 && !G.quit_after) shd_start(); }      // overnight: back to work
+    if (!G.proc) return;
+    if (G.stopping && S.t - G.stop_at > 180) TerminateProcess(G.proc, 9);      // a save that hangs: 3 minutes, then it goes (the lists are written only after a save)
+    if (WaitForSingleObject(G.proc, 0) != WAIT_OBJECT_0) return;
+    DWORD code = 0; GetExitCodeProcess(G.proc, &code); CloseHandle(G.proc); G.proc = NULL;
+    G.last_exit = (int)code;
+    shd_read_groups();
+    /* 2026-12-08, unattended overnight runs: code 4 = it reached its memory limit and saved (restart at once); any other
+     * end that was not asked for = a crash (what it saved before is kept): restarted too, at most 5 crashes in a row */
+    if (!G.stopping && code == 4) { G.restart_at = S.t + 2; say("Shader builder: restarting (memory)"); }
+    else if (!G.stopping && code != 0 && code != 3 && ++G.crashes <= 5) { G.restart_at = S.t + 5; say("The shader builder stopped: starting it again"); printf("save picker: shader builder ended with code %lu: restart %d of 5\n", code, G.crashes); }
+    else if (!G.stopping) say(code == 0 ? "Shaders ready" : code == 3 ? "No shader store yet: start the game once" : "The shader builder keeps stopping (see logs\\shaders\\stdout.txt)");
+    if (code == 0) G.crashes = 0;
+    G.stopping = false;
+}
+void shd_init(bool may_run) {
+    char p[300], ln[96]; snprintf(p, sizeof p, "%s/shader_panel.txt", cache_dir());
+    FILE *f = fopen(p, "rb");
+    while (f && fgets(ln, sizeof ln, f)) { int v; if (sscanf(ln, "groups %d", &v) == 1) G.groups = v & 31; else if (sscanf(ln, "auto %d", &v) == 1) G.autorun = v; else if (sscanf(ln, "first %d", &v) == 1) G.first = v; }
+    if (f) fclose(f);
+    shd_read_groups();
+    bool left = false;
+    for (int g = 0; g < SB_NGROUP; g++) if ((G.groups >> g & 1) && !shd_group_done(g)) left = true;
+    if (G.autorun && left && may_run) shd_start();
+}
+float shd_frac(int g, bool *known) {                     // progress of a group: weight done of its whole (earlier runs too), else containers
+    *known = true;
+    if (G.sb && shd_running() && G.sb->wt_total[g] > 0) { double d = (double)G.sb->wt_done[g] / (double)G.sb->wt_total[g]; return d > 1 ? 1.0f : (float)d; }
+    if (!shd_running() && G.wtot[g] > 0 && G.wleft[g] >= 0) { double d = 1.0 - (double)G.wleft[g] / (double)G.wtot[g]; return d < 0 ? 0.0f : d > 1 ? 1.0f : (float)d; }
+    int t = G.sb && shd_running() ? G.sb->files_total[g] : G.ftot[g], d = G.sb && shd_running() ? G.sb->files_done[g] : G.fdone[g];
+    if (t <= 0) { *known = false; return 0; }
+    return (float)d / (float)t;
+}
+void fmt_time(int s, char *o, size_t n) { if (s < 0) snprintf(o, n, "estimating..."); else if (s < 90) snprintf(o, n, "under 2 min left"); else if (s < 5400) snprintf(o, n, "about %d min left", (s + 30) / 60); else snprintf(o, n, "about %.1f h left", s / 3600.0); }
+const char *shd_state_word() {
+    if (!shd_running()) return G.last_exit == 0 ? "ready" : "idle";
+    if (G.stopping) return "saving";
+    switch (G.sb ? G.sb->state : 0) { case SB_READING: case SB_PLANNING: case SB_STARTING: return "starting"; case SB_PAUSED: return "paused"; case SB_SAVING: return "saving"; default: return "working"; }
+}
+/* the footer's short status: "H: Shaders 34% (about 12 min left)" */
+void shd_footer_text(char *o, size_t n) {
+    if (!shd_running()) { snprintf(o, n, "%s: Shaders", S.pad ? "View" : "H"); return; }
+    LONG64 d = 0, t = 0; for (int g = 0; g < SB_NGROUP; g++) { d += G.sb->wt_done[g]; t += G.sb->wt_total[g]; }
+    char tl[40]; fmt_time(G.sb->eta_s, tl, sizeof tl);
+    if (t > 0) snprintf(o, n, "%s: Shaders %d%% %s(%s)", S.pad ? "View" : "H", (int)(100.0 * d / t), G.sb->state == SB_PAUSED ? "paused " : "", tl);
+    else snprintf(o, n, "%s: Shaders (%s)", S.pad ? "View" : "H", shd_state_word());
+}
+const float SP_X = 230, SP_Y = 36, SP_W = 820, SP_H = 640, SP_ROW0 = 118, SP_GROW = 54, SP_OROW = 40;      // text draws ~0.9 x its size below its y (the game fonts' leading)
+float shd_row_y(int r) { return r < SB_NGROUP ? SP_Y + SP_ROW0 + r * SP_GROW : r < SH_ROW_GO ? SP_Y + SP_ROW0 + SB_NGROUP * SP_GROW + 6 + (r - SB_NGROUP) * SP_OROW : SP_Y + SP_ROW0 + SB_NGROUP * SP_GROW + 6 + 2 * SP_OROW + 10; }
+float shd_row_h(int r) { return r < SB_NGROUP ? SP_GROW - 6 : r < SH_ROW_GO ? SP_OROW - 6 : 50; }
+void shd_row_x(int r, float *x0, float *x1) {
+    if (r == SH_ROW_GO) { *x0 = SP_X + 30; *x1 = SP_X + 280; }
+    else if (r == SH_ROW_STOP) { *x0 = SP_X + 300; *x1 = SP_X + 500; }
+    else { *x0 = SP_X + 20; *x1 = SP_X + SP_W - 20; }
+}
+bool shd_row_live(int r) { return r != SH_ROW_STOP || shd_running(); }
+int shd_row_at(float x, float y) {
+    for (int r = 0; r < SH_NROW; r++) { float x0, x1; shd_row_x(r, &x0, &x1); if (shd_row_live(r) && x >= x0 && x <= x1 && y >= shd_row_y(r) && y <= shd_row_y(r) + shd_row_h(r)) return r; }
+    return -1;
+}
+void shd_activate(int r) {
+    if (r < SB_NGROUP) {
+        if (shd_running()) { say("Stop the builder to change the groups"); return; }
+        G.groups ^= 1 << r; shd_save_settings(); return;
+    }
+    if (r == SH_ROW_AUTO) { G.autorun ^= 1; shd_save_settings(); if (G.autorun && !shd_running()) shd_start(); return; }      // ticked: starts now too (user 2026-12-08)
+    if (r == SH_ROW_FIRST) { G.first ^= 1; shd_save_settings(); return; }
+    if (r == SH_ROW_GO) { if (!shd_running()) shd_start(); else shd_toggle_pause(); return; }
+    if (r == SH_ROW_STOP) shd_stop();
+}
+void shd_move(int d) { do G.sel = (G.sel + d + SH_NROW) % SH_NROW; while (!shd_row_live(G.sel)); }
+void draw_shaders() {
+    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(SP_X, SP_Y, SP_X + SP_W, SP_Y + SP_H), 18, 18);
+    S.br->SetColor(c4(BG, 0.97f)); S.rt->FillRoundedRectangle(rr, S.br);
+    S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    otext("SHADERS", SP_X + 30, SP_Y - 8, 400, AL_L, true, 36, c4(YELLOW));
+    char st[64]; snprintf(st, sizeof st, "Builder: %s", shd_state_word());
+    text(st, SP_X + SP_W - 330, SP_Y + 4, 300, AL_R, true, 20, D2D1::ColorF(1, 1, 1, 0.85f));
+    text("Compiling shaders before you play removes stutter and black flashes. It runs while this screen is open;", SP_X + 30, SP_Y + 44, SP_W - 60, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    text("starting a save stops it, and it goes on from there next time (nothing made is lost).", SP_X + 30, SP_Y + 66, SP_W - 60, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    for (int r = 0; r < SH_NROW; r++) {
+        if (!shd_row_live(r)) continue;
+        float x0, x1, y = shd_row_y(r), h = shd_row_h(r); shd_row_x(r, &x0, &x1);
+        bool on = r == G.sel;
+        if (r >= SH_ROW_GO) {                            // the buttons
+            S.br->SetColor(on ? c4(PINK) : D2D1::ColorF(1, 1, 1, 0.12f));
+            S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y, x1, y + h), 12, 12), S.br);
+            const char *lab = r == SH_ROW_STOP ? (G.stopping ? "SAVING..." : "STOP") : !shd_running() ? "START" : G.sb && G.sb->cmd == SB_PAUSE ? "RESUME" : "PAUSE";
+            otext(lab, x0, y - 7, x1 - x0, AL_C, true, 26, D2D1::ColorF(1, 1, 1, 1));
+            continue;
+        }
+        if (on) { S.br->SetColor(c4(PINK, 0.55f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y, x1, y + h), 10, 10), S.br); }
+        bool ticked = r < SB_NGROUP ? (G.groups >> r & 1) != 0 : r == SH_ROW_AUTO ? G.autorun != 0 : G.first != 0;
+        float bs = 24, bx = x0 + 16, by = y + (h - bs) / 2;      // the check box
+        S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.9f)); S.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx, by, bx + bs, by + bs), 5, 5), S.br, 2.5f);
+        if (ticked) { S.br->SetColor(c4(YELLOW)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx + 5, by + 5, bx + bs - 5, by + bs - 5), 3, 3), S.br); }
+        if (r < SB_NGROUP) {
+            float dim = ticked ? 1.0f : 0.55f;
+            otext(SH_NAME[r], bx + 40, y - 11, 420, AL_L, true, 22, D2D1::ColorF(1, 1, 1, dim));
+            text(SH_DESC[r], bx + 40, y + 22, 330, AL_L, false, 15, D2D1::ColorF(1, 1, 1, 0.7f * dim));
+            bool known; float k = shd_frac(r, &known);
+            float px0 = SP_X + 470, px1 = SP_X + SP_W - 140, py = y + h / 2 - 8;      // the bar
+            S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px0, py, px1, py + 16), 8, 8), S.br);
+            if (known && k > 0) { S.br->SetColor(c4(k >= 1 ? YELLOW : INKS[1], dim)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px0, py, px0 + (px1 - px0) * k, py + 16), 8, 8), S.br); }
+            char pc[32];
+            bool done = shd_running() ? (G.sb->wt_total[r] > 0 && G.sb->wt_done[r] >= G.sb->wt_total[r]) || (G.sb->files_total[r] > 0 && G.sb->files_done[r] >= G.sb->files_total[r]) : shd_group_done(r);
+            if (done) snprintf(pc, sizeof pc, "done");
+            else if (!known) snprintf(pc, sizeof pc, "not yet");
+            else snprintf(pc, sizeof pc, "%d%%", (int)(k * 100));
+            text(pc, px1 + 12, y + h / 2 - 25, 120, AL_L, true, 20, D2D1::ColorF(1, 1, 1, dim));
+        } else {
+            const char *lab = r == SH_ROW_AUTO ? "Start automatically when this screen opens" : "Wait screen at the first game start (off: at its loading screens)";
+            text(lab, bx + 40, y + h / 2 - 23, SP_W - 120, AL_L, true, 19, D2D1::ColorF(1, 1, 1, 0.95f));
+        }
+    }
+    float ly = shd_row_y(SH_ROW_GO) + 54;                // the builder's own lines
+    if (shd_running() && G.sb) {
+        char a[200], tl[40]; fmt_time(G.sb->eta_s, tl, sizeof tl);
+        snprintf(a, sizeof a, "%s  |  %s  |  %lld parts made  |  %.1f GB", G.sb->line[0] ? G.sb->line : "Starting", tl, (long long)G.sb->stages, G.sb->mem_mb / 1024.0);
+        text(a, SP_X + 30, ly, SP_W - 60, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.85f));
+        for (int i = 0; i < G.sb->nbig && i < 3; i++) {
+            snprintf(a, sizeof a, "LARGE %d KB  %d %%  %d:%02d", G.sb->big_kb[i], G.sb->big_pct[i], G.sb->big_s[i] / 60, G.sb->big_s[i] % 60);      // the seconds keep moving when the estimate runs out
+            text(a, SP_X + 30 + i * 250, ly + 22, 240, AL_L, true, 15, c4(YELLOW, 0.9f));
+        }
+    } else text(G.last_exit == 0 ? "All chosen groups are ready." : "Not running. START compiles the ticked groups; you can pause, or start a save at any time.", SP_X + 30, ly, SP_W - 60, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.75f));
+    text(S.pad ? "A: tick / press    B or View: close" : "Enter: tick / press    Esc or H: close", SP_X, SP_Y + SP_H - 40, SP_W, AL_C, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
+}
+/* starting a save or closing the screen while the builder runs: it saves the cache and stops first */
+void draw_shd_saving() {
+    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.75f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
+    otext("SAVING SHADERS...", 0, H / 2 - 40, W, AL_C, true, 40, c4(YELLOW));
+    char a[96]; snprintf(a, sizeof a, "keeping what was made so far (%d s)", (int)(S.t - G.stop_at));
+    text(a, 0, H / 2 + 14, W, AL_C, false, 20, D2D1::ColorF(1, 1, 1, 0.85f));
 }
 
 void draw_menu();
@@ -565,12 +780,14 @@ void draw() {
     draw_bands();
     draw_footer();
     if (S.menu) draw_menu();
+    if (G.open) draw_shaders();
     if (S.chosen_at >= 0) {                              // ink wipe from the card, then the game starts
         float k = (float)((S.t - S.chosen_at) / 0.55);
         float r = k * k * 1600, cx = LIST_X + CARD_W / 2, cy = card_y(S.chosen) + card_h(S.chosen) / 2;
         S.br->SetColor(c4(g_slot[S.chosen].ink)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), S.br);
         if (k > 0.6f) { S.br->SetColor(D2D1::ColorF(0, 0, 0, (k - 0.6f) / 0.4f > 1 ? 1 : (k - 0.6f) / 0.4f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br); }
     }
+    if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) draw_shd_saving();
     S.rt->PopAxisAlignedClip();
     if (S.rt->EndDraw() == D2DERR_RECREATE_TARGET) { free_resources(); rel(S.hrt); S.rt = NULL; }
 }
@@ -659,6 +876,15 @@ void poll_pad(double now) {
     if (b & 0x0001) b |= 0x0004; if (b & 0x0002) b |= 0x0008;          /* d-pad up / down = previous / next */
     if (b != prev && b) S.pad = true;
     WORD down = b & ~prev;
+    if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) { prev = b; return; }
+    if (G.open) {                                        // the shader panel: up / down, A press, B or View close
+        if (down & 0x0004) shd_move(-1);
+        if (down & 0x0008) shd_move(1);
+        if (down & 0x1000) shd_activate(G.sel);
+        if (down & (0x2000 | 0x0020)) G.open = 0;
+        prev = b; return;
+    }
+    if ((down & 0x0020) && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; prev = b; return; }      // View (Back): the shader panel
     if (S.menu) {                                        // the start menu: up / down, A choose, B close
         if (down & 0x0004) S.menu_sel = (S.menu_sel + 2) % 3;
         if (down & 0x0008) S.menu_sel = (S.menu_sel + 1) % 3;
@@ -679,11 +905,22 @@ void poll_pad(double now) {
 
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
-    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_CLOSE: if (shd_running()) { shd_stop(); G.quit_after = true; return 0; } DestroyWindow(h); return 0;      /* the shader builder saves first */
     case WM_DESTROY: PostQuitMessage(0); return 0;
     case WM_SIZE: if (S.hrt) S.hrt->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l))); return 0;
     case WM_KEYDOWN:
         S.pad = false;
+        if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) return 0;
+        if (G.open) {                                    // the shader panel
+            if (w == VK_UP || w == 'W') shd_move(-1);
+            else if (w == VK_DOWN || w == 'S') shd_move(1);
+            else if (w == VK_LEFT || w == 'A') { if (G.sel == SH_ROW_STOP) G.sel = SH_ROW_GO; }
+            else if (w == VK_RIGHT || w == 'D') { if (G.sel == SH_ROW_GO && shd_row_live(SH_ROW_STOP)) G.sel = SH_ROW_STOP; }
+            else if (w == VK_RETURN || w == VK_SPACE) shd_activate(G.sel);
+            else if (w == VK_ESCAPE || w == 'H') G.open = 0;
+            return 0;
+        }
+        if (w == 'H' && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; return 0; }
         if (S.menu) {                                    // the start menu
             if (w == VK_UP || w == 'W') S.menu_sel = (S.menu_sel + 2) % 3;
             else if (w == VK_DOWN || w == 'S') S.menu_sel = (S.menu_sel + 1) % 3;
@@ -701,15 +938,20 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_CHAR: if (S.skip_char) S.skip_char = 0; else key_char((unsigned)w); return 0;      /* skip: the N that opened the name box */
     case WM_MOUSEMOVE: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
+        if (G.open) { int r = shd_row_at(x, y); if (r >= 0) G.sel = r; S.pad = false; return 0; }
         if (S.menu) { int r = menu_at(x, y); if (r >= 0) S.menu_sel = r; S.pad = false; return 0; }
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) S.sel = c; S.pad = false; return 0; }
     case WM_LBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
+        if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) return 0;
+        if (G.open) { int r = shd_row_at(x, y); if (r >= 0) shd_activate(r); else if (x < SP_X || x > SP_X + SP_W || y < SP_Y || y > SP_Y + SP_H) G.open = 0; return 0; }
+        if (y > 60 && y < 108 && x > W - 420 && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; return 0; }      // the status at the top right
         if (S.menu) { int r = menu_at(x, y); if (r >= 0) menu_choose(r); else S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
     case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
+        if (G.open) { G.open = 0; return 0; }
         if (S.menu) { S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) { S.sel = c; kettle_start(); } return 0; }
-    case WM_MOUSEWHEEL: if (S.menu) { S.menu_sel = (S.menu_sel + (GET_WHEEL_DELTA_WPARAM(w) > 0 ? 2 : 1)) % 3; return 0; } move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+    case WM_MOUSEWHEEL: if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) { S.menu_sel = (S.menu_sel + (GET_WHEEL_DELTA_WPARAM(w) > 0 ? 2 : 1)) % 3; return 0; } move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -767,6 +1009,15 @@ extern "C" const char *splat2_save_picker(void) {
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &S.fac))) return "";
     make_fonts();
     const char *shot_path = getenv("SPLAT_PICKER_SHOT");
+    shd_init(!(shot_path && shot_path[0]));
+    if (getenv("SPLAT_PICKER_PANEL")) G.open = 1;        // test aid: the shot with the shader panel open
+    if (getenv("SPLAT_PICKER_PANEL") && atoi(getenv("SPLAT_PICKER_PANEL")) == 2 && shot_path && shot_path[0]) {      // ... and made-up numbers of a running builder
+        static SbShared fake = {};
+        G.sb = &fake; G.proc = GetCurrentProcess(); G.sel = SH_ROW_GO;
+        fake.state = SB_WORKING; fake.eta_s = 754; fake.stages = 4210; fake.nbig = 2; fake.big_kb[0] = 27; fake.big_pct[0] = 45; fake.big_kb[1] = 19; fake.big_pct[1] = 80;
+        fake.wt_total[0] = 100; fake.wt_done[0] = 100; fake.wt_total[1] = 100; fake.wt_done[1] = 34;
+        snprintf(fake.line, sizeof fake.line, "Game start: Fld_Plaza00");
+    }
     if (shot_path && shot_path[0]) { shot(shot_path); return ""; }
 
     WNDCLASSA wc = {}; wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "Splat2PCSavePicker";
@@ -794,13 +1045,19 @@ extern "C" const char *splat2_save_picker(void) {
         { RECT cr; GetClientRect(S.hwnd, &cr); fit(cr.right, cr.bottom); }
         if (GetForegroundWindow() == S.hwnd) poll_pad(S.t);
         update(dt);
+        shd_poll();
         draw();                                          // Present waits for the display's refresh
-        if (S.chosen_at >= 0 && S.t - S.chosen_at > 0.6) { snprintf(result, sizeof result, "%s", g_slot[S.chosen].name); DestroyWindow(S.hwnd); }
+        if (S.chosen_at >= 0 && S.t - S.chosen_at > 0.6) {
+            if (shd_running()) shd_stop();               // the shader builder saves the cache and ends before the game starts
+            else if (!result[0]) { snprintf(result, sizeof result, "%s", g_slot[S.chosen].name); DestroyWindow(S.hwnd); }
+        }
+        if (G.quit_after && !shd_running() && S.hwnd && IsWindow(S.hwnd)) DestroyWindow(S.hwnd);
         if (IsIconic(S.hwnd)) Sleep(30);
     }
     free_resources(); rel(S.hrt); S.rt = NULL;
     for (int i = 0; i < g_nfmt; i++) rel(g_fmt[i].f);
     g_nfmt = 0;
     if (result[0]) printf("save picker: slot saves\\%s\n", result);
+    if (result[0] && !G.first) { _putenv("SPLAT_PREP_FIRST=0"); SetEnvironmentVariableA("SPLAT_PREP_FIRST", "0"); }      // the shader panel: no first-start wait screen
     return result[0] ? result : NULL;
 }

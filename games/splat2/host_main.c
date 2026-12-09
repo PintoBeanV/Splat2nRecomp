@@ -38,9 +38,28 @@ int main(int argc, char **argv) {
     cfg.romfs = "dump\\romfs";
     cfg.dlc_romfs = "dump\\dlc_romfs";           /* Octo Expansion */
     cfg.save_dir = "saves\\splat2";              /* git-ignored; created on first mount */
+    /* 2026-12-08, the BACKGROUND SHADER BUILDER: the save picker's shader panel starts this exe again with
+     * SPLAT_SHADER_BUILDER=<group mask> (runtime/shader_builder.h): a hidden window and the Vulkan device, no game; the
+     * preparation thread prepares the chosen groups (nvn_vk_m4.c bld_main) and ends the process itself. */
+    const char *bldm = getenv("SPLAT_SHADER_BUILDER");
+    int builder = bldm && atoi(bldm) > 0;
+    if (builder) {
+        static const char *const be[][2] = {{"SSBU_WINDOW_HIDDEN", "1"}, {"SPLAT_HIDE", "1"}, {"SSBU_SHOW", "0"}, {"SSBU_VK_WATCHDOG", "0"}, {"SSBU_VK_PREWARM", "0"}, {"SSBU_VK_PREP", "1"}, {"SPLAT_PREP_AREA", "1"}, {"SSBU_TITLE", "Splat2PC shader builder"}};
+        for (int i = 0; i < (int)(sizeof be / sizeof be[0]); i++) _putenv_s(be[i][0], be[i][1]);
+        cfg.log_dir = "logs\\shaders";
+        /* 2026-12-08: the game's cap of 4 workers (driver cache-lock fights cost frame rate, runs 135-137) left the builder
+         * at 2.7 of 16 threads busy. No game here: logical CPUs - 2 (4..12) workers, 4 giant stages at a time (6 = 14 GB,
+         * 2026-12-06; the builder's memory limit catches more). SPLAT_BLD_WORKERS / SPLAT_PREP_BIG_PAR override. */
+        {   const char *np = getenv("NUMBER_OF_PROCESSORS"), *bw = getenv("SPLAT_BLD_WORKERS");
+            int n = bw && atoi(bw) > 0 ? atoi(bw) : (np ? atoi(np) : 6) - 2;
+            if (!(bw && atoi(bw) > 0)) { if (n < 4) n = 4; if (n > 12) n = 12; }
+            char v[16]; snprintf(v, sizeof v, "%d", n); _putenv_s("SSBU_VK_WORKERS", v);
+            if (!getenv("SPLAT_PREP_BIG_PAR")) _putenv_s("SPLAT_PREP_BIG_PAR", "4");      /* 6 tried 2026-12-08: Octo giants ~3-4 GB each = 22 GB; 4 + the memory hold in bld_poll */
+        }
+    }
     {   /* M005: the save-slot screen (Play.bat sets SPLAT_PICKER=1) when no slot was named; closing it quits */
         const char *pk = getenv("SPLAT_PICKER"), *sv = getenv("SPLAT_SAVE");
-        if (pk && atoi(pk) && !(sv && sv[0])) {
+        if (pk && atoi(pk) && !(sv && sv[0]) && !builder) {
             const char *splat2_save_picker(void);
             const char *slot = splat2_save_picker();
             if (!slot || !slot[0]) return 0;
@@ -86,7 +105,7 @@ int main(int argc, char **argv) {
          * cache hit costs ~46 ms). Only the vertex x fragment pairs recorded by earlier runs are made at start (~8 ms each,
          * ~1500), the rest at their first draw (look-ahead). Character creation: ~15 -> 23-36 fps, no draw-time holds.
          * (SSBU_VK_HANDOVER=new, runs 143-144: slower, ~7450 programs looked new every run, crash at exit: not used.)
-         * SSBU_VK_PREWARM_WAIT_MS=15000: the first frame waits up to 15 s for those (~3 s on a warm cache) so the first
+         * SSBU_VK_PREWARM_WAIT_MS=3000 (was 15000 until 2026-12-08: pipes.bin grew to ~8900 = a 29 s wait): the first frame waits up to 3 s for those (~3 s on a warm cache) so the first
          * screens draw complete; a cold cache starts after 15 s and builds the rest in the background (draws skipped).
          * SSBU_VK_SCALE=0.6667: the scene at 1280x720 (Splatoon 2's own docked resolution) instead of 1080p. Run 147: character
          * creation ~32 -> ~55 fps; the AMD laptop GPU was the limit (55 ms GPU wait per frame at 1080p). SSBU_VK_SCALE=1 = 1080p.
@@ -96,7 +115,7 @@ int main(int argc, char **argv) {
          * SPLAT_PREP_AREA=1 (same day, after a full pass looked like 1-2 h on the laptop): the first start makes only common.txt
          * (layouts, effects, Shader/, System/), each model's container is made when the game loads it (once per PC).
          * SPLAT_PREP_AREA=0 = everything at the first start. Stages over SPLAT_PREP_BIG=12288 bytes are left to their draw. */
-        static const char *const def[][2] = {{"SSBU_VK_HANDOVER", "0"}, {"SSBU_VK_PREWARM_WAIT_MS", "15000"}, {"SSBU_VK_SCALE", "0.6667"}, {"SSBU_VK_PREP", "1"}, {"SPLAT_PREP_AREA", "1"}};
+        static const char *const def[][2] = {{"SSBU_VK_HANDOVER", "0"}, {"SSBU_VK_PREWARM_WAIT_MS", "3000"}, {"SSBU_VK_SCALE", "0.6667"}, {"SSBU_VK_PREP", "1"}, {"SPLAT_PREP_AREA", "1"}};      /* 2026-12-07: MODE PACKS (tools/52_mode_packs.py): first start = pack_start.txt; Hero Mode / Octo Expansion packs all at once behind the hold screen the first time one of their levels loads; other areas still at their loading (nvn_vk_m4.c pack_queue) */
         for (int i = 0; i < (int)(sizeof def / sizeof def[0]); i++) if (!getenv(def[i][0])) _putenv_s(def[i][0], def[i][1]);
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -119,6 +138,11 @@ int main(int argc, char **argv) {
     hle_fontll_register();
     hle_hid_register();
     display_init();
+    if (builder) {                               /* the preparation thread runs bld_main and calls ExitProcess at its end */
+        void __stdcall Sleep(unsigned long ms);   /* kernel32 (no windows.h in this file) */
+        printf("shader builder: groups %d; the preparation thread does the work\n", atoi(bldm));
+        for (;;) Sleep(1000);
+    }
     { void splat2_diag_models_init(void); splat2_diag_models_init(); }   /* SPLAT_MODELDUMP=1 (test only, diag_models.c) */
     { void splat2_scene_jump_init(void); splat2_scene_jump_init(); }
     { void splat2_campaign_init(void); splat2_campaign_init(); }        /* campaign kettle card (campaign.c) */

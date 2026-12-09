@@ -4842,6 +4842,115 @@ static void present_progress(float frac) { if (!g_ovl.bar_arg) return; g_ovl.fra
  * NOT covered (said in the log line at the end): pipelines of pairs never drawn on this PC are still linked at their first
  * loading screen or draw (a link is 0.011 ms on NVIDIA, up to 3.9 ms on Intel). */
 extern volatile LONG g_display_close;              /* display.c */
+/* Splat2PC 2026-12-06: the debug lines of the preparation screens (lines 4-9; SPLAT_PREP_DEBUG=0 hides them) */
+static void pdbg_lines(double el, LONG64 dn, LONG64 qd) {
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+        static const char *const sn[] = {"VS", "FS", "S2", "S3", "S4", "S5"};
+        LONG64 cs = g_pdbg_busy > 0 ? (tk() - g_pdbg_cur_t0) * 10 / fq.QuadPart : 0, lst = g_pdbg_last_stage, mst = g_pdbg_max_stage;
+        PROCESS_MEMORY_COUNTERS_EX pm; memset(&pm, 0, sizeof pm); pm.cb = sizeof pm;
+        K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof pm);
+        snprintf(g_ovl.text[4], sizeof g_ovl.text[4], "FILE %d / %d  %.36s", g_prep_read, g_prep_nfiles, g_pdbg_file);
+        snprintf(g_ovl.text[5], sizeof g_ovl.text[5], "STAGES %lld  FROM RECORDS %lld  LIBRARIES %lld  FAILED %lld", (long long)g_prep_stages, (long long)g_prep_fromrec, (long long)g_prep_libs, (long long)g_pdbg_fail);
+        snprintf(g_ovl.text[6], sizeof g_ovl.text[6], "WORKERS %d  BUSY %lld  JOBS %lld / %lld  SEEN %lld", g_pw_nthread, (long long)g_pdbg_busy, (long long)dn, (long long)qd, (long long)(g_prep_dup + g_prep_had));
+        snprintf(g_ovl.text[7], sizeof g_ovl.text[7], "NOW %016llX %lld.%lldS  LAST %016llX %s %.2fS", (unsigned long long)g_pdbg_cur_hb, (long long)(cs / 10), (long long)(cs % 10),
+                 (unsigned long long)g_pdbg_last_hb, lst >= 0 && lst < 6 ? sn[lst] : "-", (double)g_pdbg_last_us / 1e6);
+        snprintf(g_ovl.text[8], sizeof g_ovl.text[8], "SLOWEST %016llX %s %.1fS", (unsigned long long)g_pdbg_max_hb, mst >= 0 && mst < 6 ? sn[mst] : "-", (double)g_pdbg_max_us / 1e6);
+        snprintf(g_ovl.text[9], sizeof g_ovl.text[9], "ELAPSED %d:%02d  RATE %.1f /S  MEMORY %llu MB  BIG LEFT OUT %lld", (int)el / 60, (int)el % 60, el > 1 ? (double)g_prep_stages / el : 0.0, (unsigned long long)(pm.PrivateUsage >> 20), (long long)g_pdbg_bigskip);
+}
+/* Splat2PC 2026-12-07, THE AREA HOLD (user: "we need the shaders behind loading screens"; run 5: 79 containers queued at
+ * their files' opening, 38 done when the game drew them = black flashes while their stages compiled at the draw). While
+ * work of the area mode is left (g_area_pending: the containers of files the game opened, nvn_vk_m4.c area_queue), the
+ * render thread keeps the present and shows "PREPARING SHADERS" over the last picture, ten times a second, every worker at
+ * normal priority. Only that work is waited for (not the game's own programs: the old barrier held every loading frame
+ * and made them ~5 fps), so a known area never holds. At the end the pipeline cache is written if the periodic save asked
+ * (area mode never writes it during play). SPLAT_AREA_HOLD=0: no hold (the work runs in the background as before). */
+/* Splat2PC 2026-12-07 (later): the giant stages being made, on two lines: their time so far against the time expected for
+ * their size (nvn_vk_m4.c big_secs_per_wt: learned from the giants finished; an ESTIMATE, the driver reports nothing) */
+static void big_lines(int row) {
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    double k = big_secs_per_wt();
+    int shown = 0, more = 0;
+    char *o[2] = {g_ovl.text[row], g_ovl.text[row + 1]};
+    for (int i = 0; i < 8; i++) if (g_bigslot[i].on == 1) {
+        if (shown >= 2) { more++; continue; }
+        int el = (int)((tk() - g_bigslot[i].t0) / fq.QuadPart), ex = (int)((double)g_bigslot[i].w * k), kb = (int)(g_bigslot[i].len / 1024);
+        if (el > ex) snprintf(o[shown], 64, "LARGE SHADER %d KB  %d:%02d  (EXPECTED ABOUT %d:%02d)", kb, el / 60, el % 60, ex / 60, ex % 60);
+        else snprintf(o[shown], 64, "LARGE SHADER %d KB  %d %%  %d:%02d OF ABOUT %d:%02d", kb, ex > 0 ? el * 100 / ex : 0, el / 60, el % 60, ex / 60, ex % 60);
+        shown++;
+    }
+    for (int i = shown; i < 2; i++) o[i][0] = 0;
+    if (more && shown == 2) { size_t L = strlen(o[1]); snprintf(o[1] + L, 64 - L, "  +%d", more); }
+}
+/* the weighted progress since d0 (done weight at the screen's start) of `total` weight: fraction and smoothed time left */
+static void wt_progress(double d0, double total, double el, double *f, int *eta, double *eta_s) {
+    double d = wt_done_eff() - d0;
+    *f = total > 0 ? d / total : 0.0;
+    if (*f < 0) *f = 0;
+    if (*f > 0.999) *f = 0.999;
+    *eta = -1;
+    if (el > 5 && *f > 0.01) {
+        double e = el * (1.0 - *f) / *f;
+        *eta_s = *eta_s < 0 ? e : *eta_s * 0.95 + e * 0.05;      /* smoothed: the rate jumps when a giant ends */
+        if (*eta_s > e * 1.5 || *eta_s < e / 1.5) *eta_s = e;   /* but follows a real change */
+        *eta = (int)*eta_s;
+    }
+}
+static LONG64 g_area_hold_n, g_area_hold_tk;
+static void area_hold(LONG64 frame) {
+    static int mode = -1;
+    if (mode < 0) mode = getenv("SPLAT_AREA_HOLD") ? atoi(getenv("SPLAT_AREA_HOLD")) : 1;
+    /* 2026-12-07 (later): our own screen only at boot (frame < 60: no game picture to extend yet) or with SPLAT_AREA_HOLD=2;
+     * otherwise the game's own loading screen goes on and a draw that needs a missing stage waits (nvn_vk_m4.c area_draw_wait) */
+    /* 2026-12-08 (user: "it showed that custom shader loading screen and progress bar I thought we got rid of"): shaders are
+     * prepared in the launcher now (the save picker's shader panel). Default: never our screen; a draw that needs a missing
+     * stage still waits (area_draw_wait), so the game's own picture stays up. SPLAT_AREA_HOLD=2 = the old screen. */
+    if (mode == 1) return;
+    if (!mode || !area_on() || g_area_pending <= 0 || !g_ovl.bar_arg || g_ovl.screen) return;      /* 2026-12-07 (later): and whenever a mode pack is prepared */
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    LONG64 t0 = tk(), tlog = t0, base = g_area_queued_all - g_area_pending, stages0 = g_prep_stages;
+    double wd0 = wt_done_eff(), eta_s = -1;
+    int pack = g_pack_active;
+    int stopped = 0;
+    printf("nvn_vk_area: frame %lld: HOLD: %lld jobs of newly loaded containers left; the picture waits until they are made\n", (long long)frame, (long long)g_area_pending);
+    fflush(stdout);
+    g_ovl.screen = 1;
+    for (;;) {
+        LONG64 pend = g_area_pending;
+        if (pend <= 0) break;
+        if (g_display_close || g_m4_quit) { stopped = 1; break; }
+        g_prep_urgent = 1;
+        WakeAllConditionVariable(&g_jq_cv);
+        LONG64 tot = g_area_queued_all - base, dn = tot - pend;
+        double el = (double)(tk() - t0) / (double)fq.QuadPart, f;
+        int eta;
+        wt_progress(wd0, (double)g_wt_queued - wd0, el, &f, &eta, &eta_s);      /* by weight (stage size), not job count */
+        if (g_ann_left > 0) { f = 0; eta = -1; eta_s = -1; }      /* the containers are still being read: the total is not known yet */
+        int pct = (int)(f * 100.0);
+        if (g_ann_left > 0) snprintf(g_ovl.text[0], sizeof g_ovl.text[0], "READING SHADER DATA (%ld FILES LEFT)", (long)g_ann_left);
+        else snprintf(g_ovl.text[0], sizeof g_ovl.text[0], "PREPARING SHADERS %d %%", pct);
+        snprintf(g_ovl.text[1], sizeof g_ovl.text[1], "JOBS %lld / %lld", (long long)dn, (long long)tot);
+        if (eta >= 0) snprintf(g_ovl.text[2], sizeof g_ovl.text[2], "ABOUT %d:%02d LEFT", eta / 60, eta % 60); else snprintf(g_ovl.text[2], sizeof g_ovl.text[2], "TIME LEFT: MEASURING...");
+        if (pack) snprintf(g_ovl.text[3], sizeof g_ovl.text[3], "%s - FIRST TIME ONLY", g_pack_title); else snprintf(g_ovl.text[3], sizeof g_ovl.text[3], "NEW AREA - FIRST VISIT ONLY");
+        if (pdbg_on()) { pdbg_lines(el, dn, tot); big_lines(7); } else big_lines(4);
+        present_progress((float)f);
+        if (tk() - tlog > 10 * fq.QuadPart) { tlog = tk(); printf("nvn_vk_area: hold at frame %lld: %d %%, %lld of %lld jobs, %.0f s so far\n", (long long)frame, pct, (long long)dn, (long long)tot, el); fflush(stdout); }
+        Sleep(100);
+    }
+    g_prep_urgent = 0;
+    if (!stopped && InterlockedExchange(&g_area_save_want, 0)) {      /* the periodic save's turn, while the picture is held anyway */
+        snprintf(g_ovl.text[0], sizeof g_ovl.text[0], "SAVING SHADERS");
+        g_ovl.text[1][0] = g_ovl.text[2][0] = g_ovl.text[3][0] = 0;
+        present_progress(1.0f);
+        pcache_save_at(1, 0);
+    }
+    g_ovl.screen = 0;
+    for (int i = 0; i < 10; i++) g_ovl.text[i][0] = 0;
+    if (!stopped) InterlockedExchange(&g_pack_active, 0);
+    LONG64 dt = tk() - t0;
+    g_area_hold_n++; g_area_hold_tk += dt;
+    printf("nvn_vk_area: frame %lld: hold %s after %.1f s (%lld stages made in it)\n", (long long)frame, stopped ? "STOPPED (window closed)" : "ended", (double)dt / (double)fq.QuadPart, (long long)(g_prep_stages - stages0));
+    fflush(stdout);
+}
 static void prep_first_hold(LONG64 frame) {
     static int done, mode = -1;
     if (done) return;
@@ -4855,6 +4964,7 @@ static void prep_first_hold(LONG64 frame) {
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     LONG64 t0 = tk(), tlog = t0, tprog = t0, dn_last = -1;
     int stopped = 0, stuck = 0;
+    double eta_s = -1;
     done = 1;
     if (loadall) printf("nvn_vk_prep: LOADING SHADERS: the game is held at its first frame (%lld) until every container of the game's data is in memory (%lld of %lld stage jobs done, %d of %d files read so far); %d workers at normal priority\n", (long long)frame, (long long)g_pq_done, (long long)g_pq_queued, g_prep_read, g_prep_nfiles, g_pw_nthread);
     else printf("nvn_vk_prep: FIRST-RUN PREPARATION: no marker %s for this GPU, driver and version (first start here, a new driver, or new game data): the game is held at its first frame (%lld) until every shader is prepared; %d workers at normal priority\n", g_prep_marker, (long long)frame, g_pw_nthread);
@@ -4881,24 +4991,18 @@ static void prep_first_hold(LONG64 frame) {
         if (loadall) f = qd > 0 ? (double)dn / (double)(qd + left_files * 90) : 0.0;
         if (f > 0.999) f = 0.999;
         pct = (int)(f * 100.0); eta = f > 0.03 && el > 3 ? (int)(el * (1.0 - f) / f) : -1;
+        if (!loadall && g_wt_plan > 0 && st != 5) {      /* Splat2PC 2026-12-07: by weight (stage size) against the plan of the list */
+            double tot = (double)(g_wt_plan > g_wt_queued ? g_wt_plan : g_wt_queued);
+            wt_progress(0.0, tot, el, &f, &eta, &eta_s);
+            pct = (int)(f * 100.0);
+        }
         snprintf(g_ovl.text[0], sizeof g_ovl.text[0], loadall ? "LOADING SHADERS %d %%" : "PREPARING SHADERS %d %%", pct);
         if (st == 5 || !g_prep_nfiles) snprintf(g_ovl.text[1], sizeof g_ovl.text[1], "READING THE GAME DATA");
         else snprintf(g_ovl.text[1], sizeof g_ovl.text[1], "%lld / %lld", (long long)dn, (long long)(qd + left_files * 90));
         if (eta >= 0) snprintf(g_ovl.text[2], sizeof g_ovl.text[2], "ABOUT %d:%02d LEFT", eta / 60, eta % 60); else snprintf(g_ovl.text[2], sizeof g_ovl.text[2], "TIME LEFT: ...");
         snprintf(g_ovl.text[3], sizeof g_ovl.text[3], loadall ? "NO SHADER LOADING BEFORE A FIGHT" : "FIRST START ONLY");
-        if (pdbg_on()) {   /* Splat2PC 2026-12-06: the debug lines (SPLAT_PREP_DEBUG=0 hides them) */
-            static const char *const sn[] = {"VS", "FS", "S2", "S3", "S4", "S5"};
-            LONG64 cs = g_pdbg_busy > 0 ? (tk() - g_pdbg_cur_t0) * 10 / fq.QuadPart : 0, lst = g_pdbg_last_stage, mst = g_pdbg_max_stage;
-            PROCESS_MEMORY_COUNTERS_EX pm; memset(&pm, 0, sizeof pm); pm.cb = sizeof pm;
-            K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pm, sizeof pm);
-            snprintf(g_ovl.text[4], sizeof g_ovl.text[4], "FILE %d / %d  %.36s", g_prep_read, g_prep_nfiles, g_pdbg_file);
-            snprintf(g_ovl.text[5], sizeof g_ovl.text[5], "STAGES %lld  FROM RECORDS %lld  LIBRARIES %lld  FAILED %lld", (long long)g_prep_stages, (long long)g_prep_fromrec, (long long)g_prep_libs, (long long)g_pdbg_fail);
-            snprintf(g_ovl.text[6], sizeof g_ovl.text[6], "WORKERS %d  BUSY %lld  JOBS %lld / %lld  SEEN %lld", g_pw_nthread, (long long)g_pdbg_busy, (long long)dn, (long long)qd, (long long)(g_prep_dup + g_prep_had));
-            snprintf(g_ovl.text[7], sizeof g_ovl.text[7], "NOW %016llX %lld.%lldS  LAST %016llX %s %.2fS", (unsigned long long)g_pdbg_cur_hb, (long long)(cs / 10), (long long)(cs % 10),
-                     (unsigned long long)g_pdbg_last_hb, lst >= 0 && lst < 6 ? sn[lst] : "-", (double)g_pdbg_last_us / 1e6);
-            snprintf(g_ovl.text[8], sizeof g_ovl.text[8], "SLOWEST %016llX %s %.1fS", (unsigned long long)g_pdbg_max_hb, mst >= 0 && mst < 6 ? sn[mst] : "-", (double)g_pdbg_max_us / 1e6);
-            snprintf(g_ovl.text[9], sizeof g_ovl.text[9], "ELAPSED %d:%02d  RATE %.1f /S  MEMORY %llu MB  BIG LEFT OUT %lld", (int)el / 60, (int)el % 60, el > 1 ? (double)g_prep_stages / el : 0.0, (unsigned long long)(pm.PrivateUsage >> 20), (long long)g_pdbg_bigskip);
-        }
+        if (eta < 0) snprintf(g_ovl.text[2], sizeof g_ovl.text[2], "TIME LEFT: MEASURING...");
+        if (pdbg_on()) { pdbg_lines(el, dn, qd); big_lines(7); } else big_lines(4);
         present_progress((float)f);
         if (tk() - tlog > 10 * fq.QuadPart) { tlog = tk(); printf("nvn_vk_prep: %s screen: %d %%, %lld of about %lld stages, %.0f s so far, about %d s left\n", loadall ? "loading" : "first-run", pct, (long long)dn, (long long)(qd + left_files * 90), el, eta); fflush(stdout); }
         Sleep(100);
@@ -4973,12 +5077,21 @@ static void vk_present2(void *arg, int progress) {
     g_wd_where = 1;
     m4_barrier(frame, R.frame_draws);
     prep_first_hold(frame);                        /* session 14: the first-run preparation screen (returns at once on every later present) */
+    area_hold(frame);                              /* Splat2PC 2026-12-07: a newly loaded area's shaders, before its picture goes on */
     g_wd_where = 0;
     g_ovl.bar_arg = NULL;
     tp[0] = tk();
     /* the thin bar of a normal frame: the store being read, or the preparation running, and no fight near */
     g_ovl.thick = 0;
-    if ((g_prep_state == 5 || g_prep_state == 1) && !fight_recent()) {
+    static LONG64 area_base = -1;                  /* g_area_queued_all when this run of area work began */
+    static int area_bar = -1;                      /* 2026-12-08: off by default (shaders belong to the launcher now); SPLAT_AREA_BAR=1 shows it */
+    if (area_bar < 0) area_bar = getenv("SPLAT_AREA_BAR") && atoi(getenv("SPLAT_AREA_BAR"));
+    if (area_bar && area_on() && g_area_pending > 0) {         /* Splat2PC 2026-12-07: a newly loaded area's shaders: the thin bar over the game's own loading screen */
+        LONG64 pend = g_area_pending, all = g_area_queued_all;
+        if (area_base < 0 || all - area_base < pend) area_base = all - pend;
+        g_ovl.thick = 4;
+        g_ovl.frac = all - area_base > 0 ? (float)(all - area_base - pend) / (float)(all - area_base) : 0.0f;
+    } else if ((area_base = -1), (g_prep_state == 5 || g_prep_state == 1) && !fight_recent()) {
         g_ovl.thick = 4;
         g_ovl.frac = g_prep_state == 5 ? (float)g_store_pct / 100.0f : g_prep_nfiles ? (float)g_pq_done / (float)(g_pq_queued > 0 ? g_pq_queued + (LONG64)(g_prep_nfiles - g_prep_read) * 90 : 1) : 0;      /* about 90 variations a file */
     }

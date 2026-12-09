@@ -385,7 +385,7 @@ static void shader_timer(void) {
     char note[64] = "";
     nvn_vk_shader_progress(&d, &q);
     if (d >= q) { base_done = d; base_q = q; }        /* nothing pending: the next count starts from here */
-    else snprintf(note, sizeof note, "Compiling shaders %lld/%lld", d - base_done, q - base_q);
+    else snprintf(note, sizeof note, "Loading shaders %lld/%lld", d - base_done, q - base_q);      /* 2026-12-08: mostly links of cached ones, not compiles */
     if (strcmp(note, g_shader_note)) {
         AcquireSRWLockExclusive(&g_title_lock);
         snprintf(g_shader_note, sizeof g_shader_note, "%s", note);
@@ -568,7 +568,9 @@ static DWORD WINAPI window_thread(LPVOID arg) {
     const GfxOptions *go = gfx_options();
     int cw = go->width, ch = go->height;
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
-    if (go->window_mode) {
+    int hidden = getenv("SSBU_WINDOW_HIDDEN") && atoi(getenv("SSBU_WINDOW_HIDDEN"));      /* 2026-12-08: the background shader builder (a device, no picture) */
+    if (hidden) flags |= SDL_WINDOW_HIDDEN;
+    if (go->window_mode && !hidden) {
         const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
         if (dm) { cw = dm->w; ch = dm->h; }
         flags |= go->window_mode == 2 ? SDL_WINDOW_FULLSCREEN : SDL_WINDOW_BORDERLESS;
