@@ -414,7 +414,7 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
 
 /* ---------------------------------------------------------------- pipelines */
 typedef struct { uint32_t vs, fs, chanmask, sample_mask; int32_t cfmt[8], dfmt; uint8_t topo_class, ncolor, samples, poly, a2c, dclamp, logic, sshade, blend_on, pad[3]; uint8_t blend[8][8]; PKEY_VI } PKey;
-typedef struct Pipe { PKey k; VkPipeline p, p_fast; /* p_fast: the pipeline linked at once, after the optimised one took its place */ VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; VStage *vs, *fs; volatile LONG state; uint8_t recorded, predicted, used, libbed, lib_how; struct Pipe *next; } Pipe;      /* libbed: linked from libraries (layout and set layouts belong to the pair library); lib_how: 0 the pair library was there, 1 compiled by this build, 2 waited for */      /* state: 0 queued for a worker, 1 being made, 2 made */
+typedef struct Pipe { PKey k; VkPipeline p, p_fast; /* p_fast: the pipeline linked at once, after the optimised one took its place */ VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; VStage *vs, *fs; volatile LONG state; uint8_t recorded, predicted, used, libbed, lib_how, hot; struct Pipe *next; } Pipe;      /* libbed: linked from libraries (layout and set layouts belong to the pair library); lib_how: 0 the pair library was there, 1 compiled by this build, 2 waited for */      /* state: 0 queued for a worker, 1 being made, 2 made */
 static Pipe *g_pipes[1024];
 static void pkey_targets(PKey *k);
 static int pkey_targets_of(PKey *k, int ncol, const TargetRef *col, const TargetRef *depth);
@@ -934,6 +934,20 @@ static void piperec_append(const PKey *k, VStage *vs, VStage *fs, int compute) {
     FILE *fp = fopen(vkc_file(VK_PIPES_BIN), "ab");
     if (fp) { fwrite(&r, 1, sizeof r, fp); fclose(fp); }
 }
+/* 2026-12-09 (user: "keep logging dips through the play logs, and add those to startup"): ..\cache\vk\pipes_hot.bin, the
+ * pipelines a draw had to WAIT for (a worker was still making it) or made itself with a stage library it had to compile
+ * or wait for. Same records as pipes.bin. At start they are made FIRST and the first frame waits for them (capped by
+ * SPLAT_HOT_WAIT_MS, default 30000): a one-time wait at the loading instead of a dip in play. Render thread only. */
+static LONG64 g_hot_new;
+static void pipe_hot_note(Pipe *p) {
+    if (p->hot || !p->vs) return;
+    p->hot = 1; g_hot_new++;
+    PipeRec r;
+    memset(&r, 0, sizeof r);
+    r.magic = PIPEREC_MAGIC; r.vs_h = p->vs->h; r.fs_h = p->fs ? p->fs->h : 0; r.k = p->k; r.k.vs = r.k.fs = 0;
+    FILE *fp = fopen(vkc_file("pipes_hot.bin"), "ab");
+    if (fp) { fwrite(&r, 1, sizeof r, fp); fclose(fp); }
+}
 
 /* ---- prediction: pass signatures seen so far, and the stage pairs the game handed over */
 typedef struct { PKey k; int uses; } Sig;          /* k with vs = fs = 0, triangles, no sample shading */
@@ -1086,6 +1100,7 @@ static Pipe *pipe_get(const PKey *k, VStage *vs, VStage *fs) {
     LeaveCriticalSection(&g_sh_lock);
     if (waited) {
         LONG64 dt = tk() - t0; hold_note(H_PIPE_WAIT, dt); g_tm[5] += dt;
+        pipe_hot_note(p);
         /* session 11: the line session 10 lacked (its "0 holds in fight frames" could not see these) */
         if (holdlog_on()) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); printf("nvn_vk_hold: frame %lld (%s): PIPELINE waited for (a worker was making it), %.2f ms: vertex code %016llx (key %x %x %x %x, forced outputs %x), fragment code %016llx, topology class %d, %d colour (format %d), depth %d; made %s\n",
                                  (long long)nvn_front_frame_next(), g_in_fight ? "fight" : "no fight", (double)dt * 1000.0 / (double)fq.QuadPart, (unsigned long long)vs->hb, vs->key[0], vs->key[1], vs->key[2], vs->key[3], vs->fo, (unsigned long long)(fs ? fs->hb : 0),
@@ -1097,7 +1112,7 @@ static Pipe *pipe_get(const PKey *k, VStage *vs, VStage *fs) {
         double ms = pipe_build(p);
         LONG64 dt = tk() - t0;
         g_tm[5] += dt;
-        if (!(D.has_gpl && p->lib_how == 0)) { hold_note(H_PIPE_DRAW, dt); g_pipe_miss++; }      /* session 9: a link of ready libraries is not a hold (counted on its own: "linked at a draw") */
+        if (!(D.has_gpl && p->lib_how == 0)) { hold_note(H_PIPE_DRAW, dt); g_pipe_miss++; pipe_hot_note(p); }      /* session 9: a link of ready libraries is not a hold (counted on its own: "linked at a draw") */
         if (holdlog_on() && !(D.has_gpl && p->lib_how == 0)) printf("nvn_vk_hold: frame %lld (%s): PIPELINE made at the draw, %.2f ms: vertex code %016llx (variant key %x %x %x %x, forced outputs %x), fragment code %016llx, topology class %d, %d colour (format %d), depth %d, samples %d; it was %s\n",
                                  (long long)nvn_front_frame_next(), g_in_fight ? "fight" : "no fight", ms, (unsigned long long)vs->hb, vs->key[0], vs->key[1], vs->key[2], vs->key[3], vs->fo, (unsigned long long)(fs ? fs->hb : 0),
                                  k->topo_class, k->ncolor, k->cfmt[0], k->dfmt, k->samples, was_queued ? "queued for a worker that had not begun" : "not known to anyone (no record, no prediction)");
@@ -1766,6 +1781,10 @@ static void job_prep(Job *j) {
         }
     }
 }
+static int g_pw_nhot;                              /* 2026-12-09: the first g_pw_nhot entries of g_pw_rec are hot (pipes_hot.bin) */
+static volatile LONG g_pw_hot_left;
+static HANDLE g_pw_hot_gate;
+static void pw_hot_done(LONG i) { if (i < g_pw_nhot && InterlockedDecrement(&g_pw_hot_left) == 0 && g_pw_hot_gate) SetEvent(g_pw_hot_gate); }
 static DWORD WINAPI pw_main(void *arg) {           /* arg: the worker's number (its SSBU_VK_PREWARM_PROFILE record) */
     g_pw_profile = g_pw_profile_on ? &g_pw_profiles[(uintptr_t)arg & 15] : NULL;
     for (;;) {                                     /* 1. the keys of earlier runs */
@@ -1786,9 +1805,10 @@ static DWORD WINAPI pw_main(void *arg) {           /* arg: the worker's number (
             if (idx >= 0) pr0->used |= 1ull << idx;
         }
         pw_unlock(held);
-        if (!vs || (r->fs_h && !fs)) { InterlockedIncrement64(&g_pw_failed); continue; }      /* a stage record or SPIR-V file is gone: made when the game hands the program over, as on a first run */
-        if (r->compute) { vs->cp_recorded = 1; if (compute_pipe_ensure(vs) == 1) InterlockedIncrement64(&g_pw_pipes); continue; }
+        if (!vs || (r->fs_h && !fs)) { InterlockedIncrement64(&g_pw_failed); pw_hot_done(i); continue; }      /* a stage record or SPIR-V file is gone: made when the game hands the program over, as on a first run */
+        if (r->compute) { vs->cp_recorded = 1; if (compute_pipe_ensure(vs) == 1) InterlockedIncrement64(&g_pw_pipes); pw_hot_done(i); continue; }
         if (p) { pipe_build(p); InterlockedIncrement64(&g_pw_pipes); }
+        pw_hot_done(i);
     }
     g_pw_profile = NULL;                           /* phase 2 is not measured */
     InterlockedExchange64(&g_pw_t1, tk());
@@ -2006,6 +2026,38 @@ static void prewarm_start(void) {
         qsort(g_pw_rec, (size_t)g_pw_n, sizeof(PipeRec), piperec_cmp);
         for (int i = 0; i < g_pw_n; i++) if (g_pw_rec[i].magic == PIPEREC_MAGIC && nvk_vl_rec_ok(&g_pw_rec[i].k) && (!kept || memcmp(&g_pw_rec[kept - 1], &g_pw_rec[i], sizeof(PipeRec)))) g_pw_rec[kept++] = g_pw_rec[i];
         g_pw_n = kept;
+        {   /* 2026-12-09: the hot pipelines (pipes_hot.bin, pipe_hot_note) first; the file is rewritten without duplicates */
+            FILE *hf = fopen(vkc_file("pipes_hot.bin"), "rb");
+            PipeRec *hot = NULL; int nh = 0;
+            if (hf) {
+                fseek(hf, 0, SEEK_END); long hn = ftell(hf); fseek(hf, 0, SEEK_SET);
+                hot = malloc((size_t)hn + sizeof(PipeRec));
+                nh = hot ? (int)fread(hot, sizeof(PipeRec), (size_t)hn / sizeof(PipeRec), hf) : 0;
+                fclose(hf);
+            }
+            if (nh) {
+                qsort(hot, (size_t)nh, sizeof(PipeRec), piperec_cmp);
+                int u = 0;
+                for (int i = 0; i < nh; i++) if (hot[i].magic == PIPEREC_MAGIC && (!u || memcmp(&hot[u - 1], &hot[i], sizeof(PipeRec)))) hot[u++] = hot[i];
+                nh = u;
+                hf = fopen(vkc_file("pipes_hot.bin"), "wb");
+                if (hf) { fwrite(hot, sizeof(PipeRec), (size_t)nh, hf); fclose(hf); }
+                PipeRec *o = malloc(sizeof(PipeRec) * (size_t)(g_pw_n + 1));
+                int a = 0;
+                if (o) {
+                    for (int pass = 0; pass < 2; pass++)
+                        for (int i = 0; i < g_pw_n; i++) {
+                            int is_hot = bsearch(&g_pw_rec[i], hot, (size_t)nh, sizeof(PipeRec), piperec_cmp) != NULL;
+                            if (is_hot == (pass == 0)) { o[a++] = g_pw_rec[i]; if (pass == 0) g_pw_nhot++; }
+                        }
+                    memcpy(g_pw_rec, o, sizeof(PipeRec) * (size_t)g_pw_n);
+                    free(o);
+                }
+            }
+            free(hot);
+            g_pw_hot_left = g_pw_nhot;
+            printf("nvn_vk: hot pipelines (pipes_hot.bin: draws waited for them in earlier runs): %d of %d listed, made first; the first frame waits for them\n", g_pw_nhot, nh);
+        }
     } else printf(ahead ? "nvn_vk: no ../cache/vk/pipes.bin: a first run on this PC; stages and pipelines are made when the game hands its programs over\n" : "nvn_vk: SSBU_VK_PREWARM=0: the pipeline list of earlier runs is not read\n");
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -2018,6 +2070,7 @@ static void prewarm_start(void) {
     if (g_pw_nthread > 4) g_pw_nthread = 4;
     if (getenv("SSBU_VK_WORKERS") && atoi(getenv("SSBU_VK_WORKERS")) > 0 && atoi(getenv("SSBU_VK_WORKERS")) <= 16) g_pw_nthread = atoi(getenv("SSBU_VK_WORKERS"));
     g_pw_gate = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_pw_hot_gate = CreateEventA(NULL, TRUE, g_pw_nhot == 0, NULL);
     g_pw_left = g_pw_nthread;
     InitializeConditionVariable(&g_pw_load_cv);
     g_pw_profile_on = getenv("SSBU_VK_PREWARM_PROFILE") && atoi(getenv("SSBU_VK_PREWARM_PROFILE"));      /* PR #33: nvn_vk_prewarm.h */
@@ -2144,6 +2197,13 @@ static void prewarm_wait(void) {                   /* render thread, before its 
      * one drawn on this PC); linking them from the cache took 35 s on 4 threads and the first frame waited 29 s. Now the
      * game starts after the wait in any mode: without async shaders a draw whose pipeline a worker is making waits for
      * that one (state 1), one not started yet is made on the spot: nothing is skipped. */
+    if (g_pw_hot_gate && g_pw_nhot) {              /* 2026-12-09: the hot pipelines first (pipes_hot.bin): a one-time wait at the loading, not a dip in play */
+        DWORD hot_ms = getenv("SPLAT_HOT_WAIT_MS") ? (DWORD)atoi(getenv("SPLAT_HOT_WAIT_MS")) : 30000;
+        LONG64 th = tk();
+        DWORD w = WaitForSingleObject(g_pw_hot_gate, hot_ms);
+        printf("nvn_vk: hot pipelines: %d %s after %.0f ms\n", g_pw_nhot, w == WAIT_TIMEOUT ? "NOT all made (SPLAT_HOT_WAIT_MS reached; the rest go on in the background)" : "made", (double)(tk() - th) * 1000.0 / (double)fq.QuadPart);
+        fflush(stdout);
+    }
     if (WaitForSingleObject(g_pw_gate, wait_ms) == WAIT_TIMEOUT) {
         /* Splat2PC: AMD takes ~20 s per whole pipeline on a cold cache; do not hold the first frame for all of them. The
          * workers go on (their records stay allocated); a draw whose pipeline is not made yet is left out (skip_active) */
@@ -2168,6 +2228,7 @@ static void m4_report(void) {
                (long long)g_gpl_made, (double)g_gpl_made_tk * q, (long long)g_gpl_cross, g_nfo, g_nshvs, (long long)g_gpl_draw, (double)g_gpl_draw_tk * q, (double)g_gpl_draw_max * q, (long long)g_gpl_wait, (double)g_gpl_wait_tk * q,
                (long long)g_gpl_dlink, (long long)g_gpl_dlink_fight, (double)g_gpl_dlink_tk * q, (double)g_gpl_dlink_max * q, (long long)g_gpl_link, (double)g_gpl_link_tk * q, g_nolib);
     }
+    printf("nvn_vk_hot: %lld pipelines a draw waited for or made with a library this run were added to pipes_hot.bin (made first at the next start)\n", (long long)g_hot_new);
     if (D.has_gpl) {
         double q2 = 1000.0 / (double)fq.QuadPart;
         printf("nvn_vk_feedback: the driver's creation feedback: stage libraries: %lld pipeline-cache HITS, %lld COMPILED NOW (%.0f ms of driver time), %lld without feedback | links: %lld hits, %lld compiled now (%.0f ms), %lld without feedback | "

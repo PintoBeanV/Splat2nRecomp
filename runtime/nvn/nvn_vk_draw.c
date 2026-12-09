@@ -384,6 +384,7 @@ static void wb_record(void); static void wb_collect_slot(int si);      /* E026: 
 static Tex *g_wb_tgt[8]; static int g_wb_ntgt, g_wb_on = -1; static LONG64 g_wb_n, g_wb_bytes, g_wb_skip;
 static int g_wb_split; static LONG64 g_wb_splits;      /* E055 (SPLAT_SYNC_LAG bit 32): a pass with write-backs ended: submit before the next pass */
 int nvn_sync_lag_bits(void);
+static int wb_bl_on(void);      /* E059: small block-linear targets (SPLAT_RTWB_BL=1) */
 static int wb_on(void) { if (g_wb_on < 0) { const char *e = getenv("SPLAT_RTWB"); g_wb_on = !(e && !atoi(e)); } return g_wb_on; }
 static void pass_end(void) { if (R.in_pass) { oq_end(); vkCmdEndRendering(R.cmd); R.in_pass = 0; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); blk_flush(); wb_record(); } }
 static LONG64 g_tm[12];                          /* ticks: 0 wait for a submission, 1 copy-back, 2 dispatch, 3 batch replay, 4 present, 5 pipelines, 6 modules, 7 copy-back wait at batch start, 8 draw preparation */
@@ -1961,6 +1962,7 @@ static int pass_begin(void) {
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
         t->gpu_written = 1;
         if ((t->b.flags & 0x50) && wb_on() && g_wb_ntgt < 8) { if (target_level(&R.col[i]) == 0 && t->b.depth <= 1) g_wb_tgt[g_wb_ntgt++] = t; else g_wb_skip++; }      /* E026 */
+        else if (!(t->b.flags & 0x50) && wb_bl_on() && g_wb_ntgt < 8 && t->b.target == 1 && t->b.levels == 1 && t->b.depth <= 1 && t->storage && t->storage <= (64u << 10)) g_wb_tgt[g_wb_ntgt++] = t;   /* E059: small block-linear target (the game may read it on the CPU) */
         {   VkImageView bv = blk_target(&R.col[i], vt);      /* E022: a compressed texture written through an uncompressed view */
             if (bv) { ca[i].imageView = bv; ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; if (!w) { w = (int)blk_dim(vt->w, target_level(&R.col[i])); h = (int)blk_dim(vt->h, target_level(&R.col[i])); } continue; }
         }
@@ -3747,8 +3749,85 @@ static void vk_write_texels(void *arg) {
  * layout the CPU can read) is copied into a host buffer at the end of each pass that drew into it, and those bytes go to its guest memory (rows at
  * its stride) when the command buffer's fence has signalled: the game's fence wait (vk_sync_wait) or the slot's reuse,
  * like the counter reports. Block-linear targets are not touched. SPLAT_RTWB=0: off (the old behaviour). */
-#define WB_MAX 64
-typedef struct { Tex *t; VkBuffer buf; VMem mem; CopyLayout L; } WbEv;
+#define WB_MAX 1024                                 /* E059: was 64; the Octo Expansion train draws 65+ CPU-read 128x128 masks in one frame (the 65th was dropped -> its object read garbage) */
+typedef struct { Tex *t; VkBuffer buf; VMem mem; CopyLayout L; int bl; uint8_t *out; int w, h, fmt; } WbEv;   /* out, w, h, fmt: kept at record (E059: the game may finalize the texture before the fence; its pool memory stays) */
+/* E059 (2026-12-09): the Octo Expansion train reads a GPU-drawn 128x128 R8 BLOCK-LINEAR target on the CPU (FUN_7100112a60, marching
+ * squares over it): our stale guest memory gave a noise field -> 15000 outline pieces -> its record pool overflowed -> crash. Small
+ * block-linear colour targets (2D, one level, <= 64 KB) are now written back too, re-tiled into the NVN layout (tex_swizzle_level).
+ * SPLAT_RTWB_BL=0: off. */
+static int wb_bl_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SPLAT_RTWB_BL"); on = e && *e == '1'; } return on; }   /* off by default (not needed for E059) */
+static int wb_copy_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SPLAT_RTWB_COPY"); on = e && *e == '1'; } return on; }   /* copy destinations: off by default */
+static LONG64 g_wb_bl_n, g_wb_dead;
+/* E059 (2026-12-09): a CPU read of a render target whose GPU result is still on its way. The Octo Expansion train draws 128x128
+ * R8 LINEAR masks and reads them on the CPU (FUN_7100112a60) before our write-back has landed (it lands at a fence wait of the
+ * game or at the slot's reuse): stale memory -> noise -> its outline pool overflowed -> crash. While a write-back is pending, the
+ * target's whole pages are made inaccessible; a game thread touching them waits for the GPU (as nvnQueueFinish), the
+ * collection opens the pages and writes the result, and the access continues. The render thread itself only opens them.
+ * SPLAT_RTWB_GUARD=0: off. */
+static void vk_finish(void *arg);
+void nvn_render_run(void (*fn)(void *), void *arg);
+#define WBG_MAX 256
+static SRWLOCK g_wbg_lock = SRWLOCK_INIT;
+static struct { uintptr_t lo, hi; DWORD old; int si; } g_wbg[WBG_MAX];
+static int g_wbg_on = -1; static DWORD g_wbg_render_tid;
+static uintptr_t g_wbg_span_lo = ~(uintptr_t)0, g_wbg_span_hi;
+static volatile LONG64 g_wbg_waits, g_wbg_render_opens, g_wbg_guards, g_wbg_full;
+static void wbg_open_locked(int i) { DWORD o; VirtualProtect((void *)g_wbg[i].lo, g_wbg[i].hi - g_wbg[i].lo, g_wbg[i].old, &o); g_wbg[i].lo = g_wbg[i].hi = 0; }
+static LONG CALLBACK wbg_veh(EXCEPTION_POINTERS *x) {
+    if (x->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || x->ExceptionRecord->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t a = (uintptr_t)x->ExceptionRecord->ExceptionInformation[1];
+    if (a < g_wbg_span_lo || a >= g_wbg_span_hi) return EXCEPTION_CONTINUE_SEARCH;
+    int found = 0;
+    AcquireSRWLockExclusive(&g_wbg_lock);
+    for (int i = 0; i < WBG_MAX; i++) if (g_wbg[i].hi && a >= g_wbg[i].lo && a < g_wbg[i].hi) {
+        found = 1;
+        if (GetCurrentThreadId() == g_wbg_render_tid) { wbg_open_locked(i); g_wbg_render_opens++; }
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_wbg_lock);
+    if (found && GetCurrentThreadId() != g_wbg_render_tid) {
+        LONG64 n = InterlockedIncrement64(&g_wbg_waits);
+        if (n <= 4) { printf("nvn_vk_rtwb: a game thread touched a render target whose GPU result is pending (%llx): waiting for the GPU (wait %lld)\n", (unsigned long long)a, (long long)n); fflush(stdout); }
+        nvn_render_run(vk_finish, NULL);           /* every slot collected: the pages are open and hold the result */
+        AcquireSRWLockExclusive(&g_wbg_lock);       /* still closed (its slot was not collected): open it with what is there */
+        for (int i = 0; i < WBG_MAX; i++) if (g_wbg[i].hi && a >= g_wbg[i].lo && a < g_wbg[i].hi) { wbg_open_locked(i); break; }
+        ReleaseSRWLockExclusive(&g_wbg_lock);
+    }
+    if (found) return EXCEPTION_CONTINUE_EXECUTION;
+    MEMORY_BASIC_INFORMATION mi;                    /* opened by the collection between the fault and here */
+    if (VirtualQuery((void *)a, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) return EXCEPTION_CONTINUE_EXECUTION;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void wbg_guard(uint8_t *p, uint64_t n, int si) {     /* render thread, at wb_record */
+    if (g_wbg_on < 0) {
+        const char *e = getenv("SPLAT_RTWB_GUARD"); g_wbg_on = e && *e == '1';     /* off by default (never needed for E059) */
+        if (g_wbg_on) AddVectoredExceptionHandler(1, wbg_veh);
+        g_wbg_render_tid = GetCurrentThreadId();
+    }
+    if (!g_wbg_on || !p) return;
+    uintptr_t lo = ((uintptr_t)p + 4095) & ~(uintptr_t)4095, hi = ((uintptr_t)p + n) & ~(uintptr_t)4095;
+    if (hi <= lo) return;
+    AcquireSRWLockExclusive(&g_wbg_lock);
+    int free_i = -1, i;
+    for (i = 0; i < WBG_MAX; i++) { if (g_wbg[i].hi && g_wbg[i].lo == lo && g_wbg[i].hi == hi) break; if (!g_wbg[i].hi && free_i < 0) free_i = i; }
+    if (i < WBG_MAX) g_wbg[i].si = si;              /* already closed for an older result: the newest one opens it */
+    else if (free_i >= 0) {
+        DWORD old;
+        if (VirtualProtect((void *)lo, hi - lo, PAGE_NOACCESS, &old)) {
+            g_wbg[free_i].lo = lo; g_wbg[free_i].hi = hi; g_wbg[free_i].old = old; g_wbg[free_i].si = si; g_wbg_guards++;
+            if (lo < g_wbg_span_lo) g_wbg_span_lo = lo;
+            if (hi > g_wbg_span_hi) g_wbg_span_hi = hi;
+        }
+    } else g_wbg_full++;
+    ReleaseSRWLockExclusive(&g_wbg_lock);
+}
+static void wbg_release(int si, const uint8_t *p, uint64_t n) {   /* render thread, at collection: open the pages of this result */
+    if (g_wbg_on <= 0 || !p) return;
+    uintptr_t lo = ((uintptr_t)p + 4095) & ~(uintptr_t)4095, hi = ((uintptr_t)p + n) & ~(uintptr_t)4095;
+    AcquireSRWLockExclusive(&g_wbg_lock);
+    for (int i = 0; i < WBG_MAX; i++) if (g_wbg[i].hi && g_wbg[i].lo == lo && g_wbg[i].hi == hi) { if (g_wbg[i].si == si) wbg_open_locked(i); break; }
+    ReleaseSRWLockExclusive(&g_wbg_lock);
+}
 static struct { int n; WbEv ev[WB_MAX]; } g_wb[NSLOT];
 static void wb_record(void) {
     int n = g_wb_ntgt; g_wb_ntgt = 0;
@@ -3758,12 +3837,15 @@ static void wb_record(void) {
         if (!nvn_front_tex_alive(t) || !t->mem) continue;
         VTex *vt = vt_get(t);
         int si = R.cur;
+        if (g_wb[si].n >= WB_MAX) { static int nfull; if (nfull++ < 3) { printf("nvn_vk_rtwb: frame %lld: MORE THAN %d write-backs in one command buffer: %dx%d format 0x%x left stale (E059)\n", (long long)g_cur_frame, WB_MAX, t->b.width, t->b.height, t->b.format); fflush(stdout); } }
         if (vt->rs || vt->decode || vt->expand || vt->samples > 1 || vt->is3d || vt->bw != 1 || g_wb[si].n >= WB_MAX) { g_wb_skip++; continue; }
         WbEv *e = &g_wb[si].ev[g_wb[si].n];
         int r[6] = {0, 0, 0, (int)vt->w, (int)vt->h, 1};
-        copy_layout(vt, r, t->b.stride, 0, 1, &e->L);
+        e->bl = !(t->b.flags & 0x50);
+        copy_layout(vt, r, e->bl ? (int64_t)vt->w * (tex_format(t->b.format) ? tex_format(t->b.format)->bpb : 4) : t->b.stride, 0, 1, &e->L);     /* block-linear: tight rows, re-tiled at collection */
         if (!e->L.size || e->L.span > t->storage) { g_wb_skip++; continue; }
-        e->buf = vbuf_new(e->L.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &e->mem); e->t = t;
+        e->buf = vbuf_new(e->L.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &e->mem); e->t = t; e->out = t->mem; e->w = t->b.width; e->h = t->b.height; e->fmt = t->b.format;
+        if (!e->bl && e->L.span <= (256u << 10)) wbg_guard(e->out, e->L.span, si);      /* E059: CPU reads wait for this result */
         VkImageLayout was = vt->layout;
         vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy c; memset(&c, 0, sizeof c);
@@ -3784,14 +3866,27 @@ static void wb_collect_slot(int si) {             /* the fence of slot si has si
     for (int k = 0; k < g_wb[si].n; k++) {
         WbEv *e = &g_wb[si].ev[k];
         Tex *t = e->t; const CopyLayout *L = &e->L;
-        if (nvn_front_tex_alive(t) && t->mem) {
-            const uint8_t *src = (const uint8_t *)e->mem.map; uint8_t *out = t->mem;
-            if (L->direct) memcpy(out, src, (size_t)L->size);
+        int alive = nvn_front_tex_alive(t);
+        if (!alive && !e->bl && e->out && g_wb_dead++ < 4) { printf("nvn_vk_rtwb: frame %lld: linear target %dx%d format 0x%x was finalized before its fence: result written to its pool memory %p anyway\n", (long long)g_cur_frame, e->w, e->h, e->fmt, (void *)e->out); fflush(stdout); }   /* E059 */
+        if ((alive && t->mem) || (!e->bl && e->out)) {
+            const uint8_t *src = (const uint8_t *)e->mem.map; uint8_t *out = e->out ? e->out : t->mem;
+            if (!e->bl) wbg_release(si, out, L->span);
+            if (e->bl && alive) {                                 /* E059: tight rows -> the texture's GOB layout */
+                TexLayout TL;
+                if (tex_layout(&TL, t->b.target, t->b.format, t->b.width, t->b.height, t->b.depth, t->b.levels, t->b.flags & ~0x50, 0,
+                               t->b.has_layout && t->b.layout[0] <= 4 ? t->b.layout[0] : -1) == 0 && TL.lvl_offset[0] + TL.lvl_size[0] <= t->storage) {
+                    tex_swizzle_level(&TL, 0, src, out + TL.lvl_offset[0]);
+                    if (g_wb_bl_n++ < 4) { printf("nvn_vk_rtwb: frame %lld: block-linear target %dx%d format 0x%x re-tiled into its guest memory (%llu bytes)\n",
+                                                  (long long)g_cur_frame, t->b.width, t->b.height, t->b.format, (unsigned long long)TL.lvl_size[0]); fflush(stdout); }
+                }
+            }
+            else if (e->bl) { }
+            else if (L->direct) memcpy(out, src, (size_t)L->size);
             else for (uint64_t y = 0; y < L->nrows; y++) memcpy(out + y * L->pitch, src + y * L->rowb, (size_t)L->rowb);
             g_wb_n++; g_wb_bytes += (LONG64)L->size;
             static int nlog;
             if (nlog < 6) { nlog++; printf("nvn_vk_rtwb: frame %lld: linear target %dx%d format 0x%x stride %lld written back to its guest memory (%llu bytes; first word %08x)\n",
-                                       (long long)g_cur_frame, t->b.width, t->b.height, t->b.format, (long long)t->b.stride, (unsigned long long)L->size, *(const uint32_t *)src); fflush(stdout); }
+                                       (long long)g_cur_frame, e->w, e->h, e->fmt, (long long)(alive ? t->b.stride : 0), (unsigned long long)L->size, *(const uint32_t *)src); fflush(stdout); }
         }
         vkDestroyBuffer(V.device, e->buf, NULL); vmem_free(e->mem);
     }
@@ -3877,7 +3972,7 @@ static void vk_present_movie(void *arg) {
     }
     free(px);
 }
-static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *dv, const int *dr, int linear) {
+static void blit_tex_(Tex *s, const View *sv, const int *sr, Tex *d, const View *dv, const int *dr, int linear) {
     if (splat_passlog_on() && (splat_passlog_full() || (g_szf_w && ((d->b.width == g_szf_w && d->b.height == g_szf_h) || (s->b.width == g_szf_w && s->b.height == g_szf_h)))))      /* E037 */
         printf("splat_copy: draws so far %lld: texture %dx%d f0x%x mem %p region z %d -> texture %dx%d f0x%x mem %p layers %d region %d,%d,%d %dx%dx%d\n", (long long)R.frame_draws,
                s->b.width, s->b.height, s->b.format, (void *)s->mem, sr[2], d->b.width, d->b.height, d->b.format, (void *)d->mem, nvn_front_tex_layers(d), dr[0], dr[1], dr[2], dr[3], dr[4], dr[5]);
@@ -3937,7 +4032,21 @@ static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *
     CKPT_OP("blit (destination image, x1, y1)", vd->img, b.dstOffsets[1].x, b.dstOffsets[1].y, 0);
     vkCmdBlitImage(R.cmd, vs->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vd->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, linear && vs->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 }
-
+/* E059 (2026-12-09): a texture copy's destination is written back too, like a pass's target: the Octo Expansion train copies its
+ * GPU-drawn masks into textures it reads on the CPU (FUN_7100112a60); only render-pass targets were written back. Same rules:
+ * LINEAR textures, or small block-linear ones (2D, one level, <= 64 KB). */
+static LONG64 g_wb_copy;
+static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *dv, const int *dr, int linear) {
+    blit_tex_(s, sv, sr, d, dv, dr, linear);
+    if (!wb_copy_on() || !V.alive || !R.cmd || R.in_pass || !d || !nvn_front_tex_alive(d) || !d->mem || !wb_on() || g_wb_ntgt >= 8 || d->b.depth > 1) return;
+    if (dv && (dv->set & 0x81) == 0x81 && dv->lvl0) return;           /* level 0 only */
+    int lin = (d->b.flags & 0x50) != 0;
+    if (!lin && !(wb_bl_on() && d->b.target == 1 && d->b.levels == 1 && d->storage && d->storage <= (64u << 10))) return;
+    if (vt_get(d)->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return;
+    g_wb_tgt[g_wb_ntgt++] = d;
+    wb_record();
+    if (g_wb_copy++ < 4) { printf("nvn_vk_rtwb: frame %lld: copy destination %dx%d format 0x%x flags 0x%x queued for write-back to its guest memory\n", (long long)g_cur_frame, d->b.width, d->b.height, d->b.format, d->b.flags); fflush(stdout); }
+}
 /* ---------------------------------------------------------------- replay */
 /* Round 17, TEST ONLY (nvn_dt.h, SSBU_DRAWTAG=1 with SSBU_SHOT_FIGHT): the draws of the tagged game frame. "DT vk" = the
  * same line the OpenGL back end prints (command data, hashes of guest memory); "DTV" = what THIS back end bound: the hash
