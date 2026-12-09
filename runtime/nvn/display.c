@@ -709,7 +709,8 @@ void display_init(void) {
 
 /* Called after every presented frame (nvn_gl.c has already put it in the window): holds the caller to 60 Hz. */
 static volatile LONG g_interval = 1;         /* nvnWindowSetPresentInterval: display refreshes per presented frame (0 = do not wait) */
-void display_set_interval(int n) { InterlockedExchange(&g_interval, n < 0 ? 0 : n > 5 ? 5 : n); }
+int display_interval(void) { return (int)g_interval; }      /* the dip report: the game's own frame-rate target (2 = 30 fps, e.g. the Plaza) */
+void display_set_interval(int n) { n = n < 0 ? 0 : n > 5 ? 5 : n; LONG old = InterlockedExchange(&g_interval, n); static int said; if (old != n && said++ < 40) printf("display: the game's present interval %ld -> %d (%s)\n", (long)old, n, n == 2 ? "30 fps" : n == 1 ? "60 fps" : "other"); }
 void nvn_pf_pace(LONG64 ticks);            /* nvn_gl.c: timing scopes */
 /* SSBU_CLOCKSTAT=1: per 600 presented frames, the real time, the vsync signals sent, the refreshes the game counted
  * (its frame counter at 0x710593a440: 600 = one step per presented frame) and the refreshes this thread slept through. */

@@ -4237,7 +4237,8 @@ static void dip_frame(long long frame) {
     if (last && frame > 30) {
         g_dip_total_frames++;
         double dt = (double)(now - last) * k;
-        if (dt >= lim) {
+        int display_interval(void); int iv = display_interval(); if (iv < 1) iv = 1;      /* the game asks for 30 fps in the Plaza (interval 2): a 33 ms frame there is its target, not a dip */
+        if (dt >= lim + 1000.0 / 60.0 * (iv - 1)) {
             double p[DC_N];
             double batch = (double)(g_tm[3] - l_tm[3]) * k, build = (double)(hold - l_hold) * k, up = (double)g_up_fr_tk * k;
             p[DC_BUILD] = build; p[DC_UPLOAD] = up; p[DC_GPU] = (double)(g_tm[0] - l_tm[0]) * k;
@@ -4251,8 +4252,8 @@ static void dip_frame(long long frame) {
             char line[400];
             snprintf(line, sizeof line, "%8.1f s  frame %6lld  %-14s %6.1f ms  cause: %-22s | build %.1f upload %.1f cmd %.1f (most: %s %.1f) gpu %.1f copy %.1f present %.1f game %.1f%s",
                      (double)(now - g_dip_t0) * k / 1000.0, frame, g_dip_area, dt, k_dc_name[c], p[DC_BUILD], p[DC_UPLOAD], p[DC_CMD], top >= 0 && nm ? nm[top] : "-", (double)tb * k,
-                     p[DC_GPU], p[DC_COPY], p[DC_PRESENT], p[DC_GAME], g_in_fight ? "  [fight]" : "");
-            if (!g_dip_f) { g_dip_f = fopen("logs/play/dips.txt", "w"); if (g_dip_f) fprintf(g_dip_f, "Dip report: every frame over %.0f ms. Parts in ms; cause = the biggest part. Summary: dips_summary.txt (rewritten every 30 s).\n", lim); }
+                     p[DC_GPU], p[DC_COPY], p[DC_PRESENT], p[DC_GAME], g_in_fight ? "  [fight]" : iv > 1 ? "  [game aims at 30 fps]" : "");
+            if (!g_dip_f) { g_dip_f = fopen("logs/play/dips.txt", "w"); if (g_dip_f) fprintf(g_dip_f, "Dip report: every frame over %.0f ms (+16.7 ms where the game aims at 30 fps itself, like the Plaza). Parts in ms; cause = the biggest part. Summary: dips_summary.txt (rewritten every 30 s).\n", lim); }
             if (g_dip_f && g_dip_frames < 20000) { fprintf(g_dip_f, "%s\n", line); fflush(g_dip_f); }
             g_dip_frames++; g_dc_ms[c] += dt; g_dc_n[c]++;
             int w = -1; for (int i = 0; i < 15; i++) if (w < 0 || g_dip_worst[i].ms < g_dip_worst[w].ms) w = i;
