@@ -1155,6 +1155,7 @@ static void workers_boost(void) {
     g_boosts++;
 }
 static int g_pw_nthread, g_pw_n, g_pw_waited;
+static int g_pw_play = 1 << 30;                      /* 2026-12-10: workers that stay after the start-up list (the others end) */
 typedef struct { uint32_t magic, compute; uint64_t vs_h, fs_h; PKey k; } PipeRecIn;
 static PipeRec *g_pw_rec;
 static volatile LONG g_pw_next, g_pw_left;
@@ -1813,6 +1814,7 @@ static DWORD WINAPI pw_main(void *arg) {           /* arg: the worker's number (
     g_pw_profile = NULL;                           /* phase 2 is not measured */
     InterlockedExchange64(&g_pw_t1, tk());
     if (InterlockedDecrement(&g_pw_left) == 0) SetEvent(g_pw_gate);
+    if ((int)(uintptr_t)arg >= g_pw_play) return 0;  /* a start-up-only worker (see g_pw_play) */
     int prio = THREAD_PRIORITY_NORMAL;
     for (;;) {                                     /* 2. what the game hands over while it runs */
         while (g_bld_pause && !g_m4_quit) Sleep(100);      /* 2026-12-08: the shader builder paused (its menu): no new job; one being made finishes */
@@ -1958,10 +1960,10 @@ void nvn_vk_program_set(void *prog) {
     }
     /* session 7: in a fight the caller (the game's main thread) is not held at all: a draw that needs the program waits for it
      * on the render thread, a program not drawn in this frame costs nothing */
-    if (!fr && (g_jq_queued - g_jq_done > g_pw_nthread || g_bq_queued > g_bq_done)) {
+    if (!fr && (g_jq_queued - g_jq_done > (g_pw_nthread < g_pw_play ? g_pw_nthread : g_pw_play) || g_bq_queued > g_bq_done)) {
         LONG64 t0 = tk();
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-        while ((g_jq_queued - g_jq_done > g_pw_nthread || g_bq_queued > g_bq_done) && tk() - t0 < 30 * fq.QuadPart) WD_SLEEP(&g_sh_cv, &g_sh_lock, 100);
+        while ((g_jq_queued - g_jq_done > (g_pw_nthread < g_pw_play ? g_pw_nthread : g_pw_play) || g_bq_queued > g_bq_done) && tk() - t0 < 30 * fq.QuadPart) WD_SLEEP(&g_sh_cv, &g_sh_lock, 100);
         g_set_held++; g_set_held_tk += tk() - t0;
         nvn_setsh_part[7] += tk() - t0;
     }
@@ -2067,8 +2069,12 @@ static void prewarm_start(void) {
     /* Splat2PC (2026-11-27, runs 135-137): at most 4 by default. 14 workers on an 8-core AMD laptop fought over the driver's
      * pipeline-cache lock: ~5000 stage libraries (mostly cache HITS) cost 830 s of driver time in a 3-minute run and the game
      * ran at ~15 fps in character creation; with 4: 190 s and ~25 fps. SSBU_VK_WORKERS=<n> overrides. */
-    if (g_pw_nthread > 4) g_pw_nthread = 4;
-    if (getenv("SSBU_VK_WORKERS") && atoi(getenv("SSBU_VK_WORKERS")) > 0 && atoi(getenv("SSBU_VK_WORKERS")) <= 16) g_pw_nthread = atoi(getenv("SSBU_VK_WORKERS"));
+    /* 2026-12-10 (E058): the start-up list is now made while the game waits (nothing else runs), so up to 8 work on it
+     * (measured on the 16-thread laptop: the first frame waited 7.3 s with 8, 21.4 s with 4); after the list, workers
+     * past the first 4 end, so play keeps the 4 above. SSBU_VK_WORKERS=<n> sets both. */
+    g_pw_play = g_pw_nthread > 4 ? 4 : g_pw_nthread;
+    if (g_pw_nthread > 8) g_pw_nthread = 8;
+    if (getenv("SSBU_VK_WORKERS") && atoi(getenv("SSBU_VK_WORKERS")) > 0 && atoi(getenv("SSBU_VK_WORKERS")) <= 16) g_pw_play = g_pw_nthread = atoi(getenv("SSBU_VK_WORKERS"));
     g_pw_gate = CreateEventA(NULL, TRUE, FALSE, NULL);
     g_pw_hot_gate = CreateEventA(NULL, TRUE, g_pw_nhot == 0, NULL);
     g_pw_left = g_pw_nthread;
@@ -2192,7 +2198,10 @@ static void prewarm_wait(void) {                   /* render thread, before its 
     g_pw_waited = 1;
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     LONG64 t0 = tk();
-    DWORD wait_ms = getenv("SSBU_VK_PREWARM_WAIT_MS") ? (DWORD)atoi(getenv("SSBU_VK_PREWARM_WAIT_MS")) : 2000;      /* 2026-11-27: how long the first frame waits for the listed pipelines */
+    /* 2026-12-10 (user, E058: lighting went wrong when the game started with ~2/3 of these still loading): the first frame
+     * now waits for EVERY listed pipeline (~9800, ~5-6 s) behind the loading animation and its "Loading shaders x/y"
+     * counter, once, at the start only. SSBU_VK_PREWARM_WAIT_MS=<ms> sets a limit again (the old default was 2000). */
+    DWORD wait_ms = getenv("SSBU_VK_PREWARM_WAIT_MS") ? (DWORD)atoi(getenv("SSBU_VK_PREWARM_WAIT_MS")) : INFINITE;
     /* 2026-12-08 (user: the window said "compiling shaders" and the start paused): pipes.bin grew to ~8900 pipelines (every
      * one drawn on this PC); linking them from the cache took 35 s on 4 threads and the first frame waited 29 s. Now the
      * game starts after the wait in any mode: without async shaders a draw whose pipeline a worker is making waits for
@@ -2204,7 +2213,17 @@ static void prewarm_wait(void) {                   /* render thread, before its 
         printf("nvn_vk: hot pipelines: %d %s after %.0f ms\n", g_pw_nhot, w == WAIT_TIMEOUT ? "NOT all made (SPLAT_HOT_WAIT_MS reached; the rest go on in the background)" : "made", (double)(tk() - th) * 1000.0 / (double)fq.QuadPart);
         fflush(stdout);
     }
-    if (WaitForSingleObject(g_pw_gate, wait_ms) == WAIT_TIMEOUT) {
+    DWORD wr = WAIT_TIMEOUT;
+    {   /* in slices: a window closed during the wait ends it at once (display.c g_display_close) */
+        extern volatile LONG g_display_close;
+        LONG64 tw = tk();
+        for (;;) {
+            wr = WaitForSingleObject(g_pw_gate, 100);
+            if (wr != WAIT_TIMEOUT || g_display_close) break;
+            if (wait_ms != INFINITE && (double)(tk() - tw) * 1000.0 / (double)fq.QuadPart >= (double)wait_ms) break;
+        }
+    }
+    if (wr == WAIT_TIMEOUT) {
         /* Splat2PC: AMD takes ~20 s per whole pipeline on a cold cache; do not hold the first frame for all of them. The
          * workers go on (their records stay allocated); a draw whose pipeline is not made yet is left out (skip_active) */
         printf("nvn_vk: pipelines made ahead: not finished after the wait (%lld of %d; SSBU_VK_PREWARM_WAIT_MS): the game starts, the rest are made in the background\n", (long long)g_pw_pipes, g_pw_n);
@@ -3582,7 +3601,7 @@ static void prep_start(void) {
     if (getenv("SSBU_VK_SWEEP_LOG") && atoi(getenv("SSBU_VK_SWEEP_LOG"))) CloseHandle(CreateThread(NULL, 0, sweep_main, NULL, 0, NULL));
     int on = e ? atoi(e) != 0 : (D.has_gpl && gpl_sep());
     if (getenv("SSBU_VK_PREP_FIGHT")) g_prep_fight_cap = atoi(getenv("SSBU_VK_PREP_FIGHT"));
-    g_prep_cap = g_pw_nthread > 1 ? g_pw_nthread / 2 : 1;
+    { int live = g_pw_nthread < g_pw_play ? g_pw_nthread : g_pw_play; g_prep_cap = live > 1 ? live / 2 : 1; }      /* the workers that stay in play */
     if (getenv("SSBU_VK_PREP_WORKERS") && atoi(getenv("SSBU_VK_PREP_WORKERS")) > 0) g_prep_cap = atoi(getenv("SSBU_VK_PREP_WORKERS"));
     if (getenv("SSBU_VK_PREP_KEEP")) g_prep_keep = atoi(getenv("SSBU_VK_PREP_KEEP"));
     /* session 14: VK_KEYS_VERSION = the version of what feeds the driver's keys besides the shader text: the library layout

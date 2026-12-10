@@ -2,6 +2,7 @@
  * Splat2PC host entry point (game-specific settings only; everything else is in runtime/).
  * Usage: splat2pc.exe [--dll splat2_game.dll] [--elf dump\elf\main.elf] [--logs logs\run] [--phase 1|2] [--strict] [--lang en-US]
  * Paths default to the repo layout, relative to the current directory (run from the repo root). */
+#include "gfx_options.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -116,8 +117,25 @@ int main(int argc, char **argv) {
          * SPLAT_PREP_AREA=1 (same day, after a full pass looked like 1-2 h on the laptop): the first start makes only common.txt
          * (layouts, effects, Shader/, System/), each model's container is made when the game loads it (once per PC).
          * SPLAT_PREP_AREA=0 = everything at the first start. Stages over SPLAT_PREP_BIG=12288 bytes are left to their draw. */
-        static const char *const def[][2] = {{"SSBU_VK_HANDOVER", "0"}, {"SSBU_VK_PREWARM_WAIT_MS", "3000"}, {"SSBU_VK_SCALE", "0.6667"}, {"SSBU_VK_PREP", "1"}, {"SPLAT_PREP_AREA", "1"}};      /* 2026-12-07: MODE PACKS (tools/52_mode_packs.py): first start = pack_start.txt; Hero Mode / Octo Expansion packs all at once behind the hold screen the first time one of their levels loads; other areas still at their loading (nvn_vk_m4.c pack_queue) */
+        static const char *const def[][2] = {{"SSBU_VK_HANDOVER", "0"}, {"SSBU_VK_PREP", "1"}, {"SPLAT_PREP_AREA", "1"}};      /* 2026-12-07: MODE PACKS (tools/52_mode_packs.py): first start = pack_start.txt; Hero Mode / Octo Expansion packs all at once behind the hold screen the first time one of their levels loads; other areas still at their loading (nvn_vk_m4.c pack_queue) */
         for (int i = 0; i < (int)(sizeof def / sizeof def[0]); i++) if (!getenv(def[i][0])) _putenv_s(def[i][0], def[i][1]);
+        /* 2026-12-10: SSBU_VK_PREWARM_WAIT_MS is no longer set here: the first frame waits for every listed pipeline
+         * (E058, nvn_vk_m4.c prewarm_wait). SSBU_VK_SCALE is no longer forced either: graphics.ini resolution_scale (the
+         * launcher's Options / the Esc menu's Video tab) decides. Once per install the old 1280x720 default is written
+         * there, so nothing changes until the player picks another size. */
+        {
+            const GfxOptions *go = gfx_options();
+            char mk[300]; snprintf(mk, sizeof mk, "%s", go->path);
+            char *sl = strrchr(mk, '\\'); if (sl) sl[1] = 0; else mk[0] = 0;
+            strncat(mk, "splat2_video_defaults_v1.txt", sizeof mk - strlen(mk) - 1);
+            FILE *f = fopen(mk, "rb");
+            if (f) fclose(f);
+            else if (gfx_ini_set("resolution_scale", "0.6667") && (f = fopen(mk, "wb")) != NULL) {
+                fputs("Splat2PC: resolution_scale = 0.6667 (1280x720, the Switch's docked size) was written to graphics.ini once. Change it in Options > Video.\n", f);
+                fclose(f);
+                gfx_options_reload();
+            }
+        }
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     rt_stdout_async();

@@ -789,10 +789,23 @@ static void page_video(void) {
     }
     ImGui::SameLine(); ImGui::TextDisabled("(next start; window mode only)");
     ImGui::SeparatorText("Picture");
-    static const char *const rk[] = {"0.50", "0.75", "1.00", "1.25", "1.50", "2.00"}, *const rn[] = {"960 x 540", "1440 x 810", "1920 x 1080 (game)", "2400 x 1350", "2880 x 1620", "3840 x 2160"};
-    char rs[32]; snprintf(rs, sizeof rs, "%.2f", g_v_val[VK_SCALE][0] ? atof(g_v_val[VK_SCALE]) : 1.0);
-    snprintf(g_v_val[VK_SCALE], sizeof g_v_val[VK_SCALE], "%s", rs);
-    v_combo("Render resolution", VK_SCALE, rk, rn, 6, "The size the game is drawn at; lower for a weak GPU.");
+    {   /* render resolution: by value (the file may hold 0.6667 or 1.0 written either way) */
+        static const float rv[] = {0.5f, 0.6667f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+        static const char *const rn[] = {"960 x 540", "1280 x 720 (Switch)", "1440 x 810", "1920 x 1080 (full HD)", "2400 x 1350", "2880 x 1620", "3840 x 2160"};
+        float cv = g_v_val[VK_SCALE][0] ? (float)atof(g_v_val[VK_SCALE]) : 1.0f; int ri = -1;
+        for (int i = 0; i < 7; i++) if (fabsf(rv[i] - cv) < 0.01f) ri = i;
+        char other[32]; snprintf(other, sizeof other, "scale %.2f", cv);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16);
+        if (ImGui::BeginCombo("Render resolution", ri >= 0 ? rn[ri] : other)) {
+            for (int i = 0; i < 7; i++) if (ImGui::Selectable(rn[i], i == ri)) {
+                snprintf(g_v_val[VK_SCALE], sizeof g_v_val[VK_SCALE], "%.4g", rv[i]); gfx_ini_set("resolution_scale", g_v_val[VK_SCALE]);
+                status("Video: render resolution %s saved", rn[i]);
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The size the game is drawn at; lower for a weak GPU.");
+        ImGui::SameLine(); ImGui::TextDisabled("(next start)");
+    }
     static const char *const vk[] = {"auto", "display", "clock", "off"}, *const vn[] = {"Auto", "Display", "Own 60 Hz clock", "Off (tearing)"};
     v_combo("VSync", VK_VSYNC, vk, vn, 4, "Auto: matches the monitor. Off: lowest delay, can tear.");
     static const char *const ak[] = {"game", "2", "4", "8", "16"}, *const an[] = {"As the game", "2x", "4x", "8x", "16x"};

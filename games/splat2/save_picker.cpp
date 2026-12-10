@@ -1070,8 +1070,8 @@ struct OptState {
 } O;
 const int SIZES[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
 const int NSIZE = 5;
-const float SCALES[] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
-const int NSCALE = 6;
+const float SCALES[] = {0.5f, 0.6667f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};      // 0.6667 = 1280 x 720, the Switch docked size (the default here)
+const int NSCALE = 7;
 const char *const WIN_K[] = {"windowed", "borderless", "fullscreen"}, *const WIN_N[] = {"Window", "Borderless window", "Full screen"};
 const char *const VS_K[] = {"auto", "display", "clock", "off"}, *const VS_N[] = {"Auto", "Display", "Own 60 Hz clock", "Off (tearing)"};
 const int ANISO_V[] = {0, 2, 4, 8, 16};
@@ -1101,7 +1101,7 @@ void opt_load() {
     ini_get("height", v, sizeof v); O.ch = atoi(v) >= 180 ? atoi(v) : 720;
     O.size = -1; for (int i = 0; i < NSIZE; i++) if (SIZES[i][0] == O.cw && SIZES[i][1] == O.ch) O.size = i;
     ini_get("resolution_scale", v, sizeof v); float sc = v[0] ? (float)atof(v) : 1.0f;
-    O.scale = 2; for (int i = 0; i < NSCALE; i++) if (fabsf(SCALES[i] - sc) < 0.01f) O.scale = i;
+    O.scale = 3; for (int i = 0; i < NSCALE; i++) if (fabsf(SCALES[i] - sc) < 0.01f) O.scale = i;
     ini_get("vsync", v, sizeof v); O.vsync = pick(v, VS_K, 4, 0);
     ini_get("anisotropic_filtering", v, sizeof v); O.aniso = 0; for (int i = 1; i < 5; i++) if (atoi(v) == ANISO_V[i]) O.aniso = i;
     ini_get("latency", v, sizeof v); O.lat = pick(v, LAT_K, 3, 0);
@@ -1132,8 +1132,8 @@ void opt_row(int i, ORow *r) {
         r->help = "Window, a borderless window over the monitor, or full screen. F11 switches between window and borderless while playing."; break;
     case 1: r->label = "Window size"; if (O.size >= 0) snprintf(r->value, 96, "%d x %d", SIZES[O.size][0], SIZES[O.size][1]); else snprintf(r->value, 96, "%d x %d (own)", O.cw, O.ch);
         r->dim = O.win != 0; r->help = O.win ? "Only for Display = Window (borderless and full screen use the monitor's size)." : "The size of the game window. The picture keeps its 16:9 shape."; break;
-    case 2: { float s = SCALES[O.scale]; r->label = "Render resolution"; snprintf(r->value, 96, "%d x %d%s", (int)(1920 * s + 0.5f), (int)(1080 * s + 0.5f), s == 1.0f ? " (game)" : "");
-        r->dim = O.low != 0; r->help = O.low ? "Set by the low-end PC preset (it uses 960 x 540)." : "The size the game is drawn at. 1920 x 1080 is the game's own; lower for a weak GPU, higher (strong GPUs only) for a sharper picture."; break; }
+    case 2: { float s = SCALES[O.scale]; r->label = "Render resolution"; snprintf(r->value, 96, "%d x %d%s", (int)(1920 * s + 0.5f), (int)(1080 * s + 0.5f), fabsf(s - 0.6667f) < 0.01f ? " (Switch)" : s == 1.0f ? " (full HD)" : "");
+        r->dim = O.low != 0; r->help = O.low ? "Set by the low-end PC preset (it uses 960 x 540)." : "The size the game is drawn at. 1280 x 720 = the Switch (docked); 1920 x 1080 and up are sharper but need a stronger GPU."; break; }
     case 3: r->label = "VSync"; snprintf(r->value, 96, "%s", VS_N[O.vsync]); r->dim = O.low != 0;
         r->help = O.low ? "Set by the low-end PC preset (own 60 Hz clock)." : "Auto: matches your monitor (60 / 120 / 240 Hz exact, else the own clock). Off: lowest delay, the picture can tear."; break;
     case 4: r->label = "Texture filtering"; if (O.aniso) snprintf(r->value, 96, "%dx", ANISO_V[O.aniso]); else snprintf(r->value, 96, "As the game");
@@ -1192,7 +1192,7 @@ void opt_change(int i, int d) {                          // d = -1 / +1 (a step)
         case 1: if (O.win) return; if (O.size < 0) O.size = d < 0 ? NSIZE - 1 : 0; else cyc(O.size, NSIZE);
             O.cw = SIZES[O.size][0]; O.ch = SIZES[O.size][1]; snprintf(b, sizeof b, "%d", O.cw); gfx_set("width", b); snprintf(b, sizeof b, "%d", O.ch); gfx_set("height", b); break;
         case 2: if (O.low) return; O.scale += d ? d : 1; if (O.scale < 0) O.scale = 0; if (O.scale >= NSCALE) O.scale = d ? NSCALE - 1 : 0;
-            snprintf(b, sizeof b, "%.2f", SCALES[O.scale]); gfx_set("resolution_scale", b); break;
+            snprintf(b, sizeof b, "%.4g", SCALES[O.scale]); gfx_set("resolution_scale", b); break;
         case 3: if (O.low) return; cyc(O.vsync, 4); gfx_set("vsync", VS_K[O.vsync]); break;
         case 4: if (O.low) return; cyc(O.aniso, 5); if (O.aniso) snprintf(b, sizeof b, "%d", ANISO_V[O.aniso]); else snprintf(b, sizeof b, "game"); gfx_set("anisotropic_filtering", b); break;
         case 5: cyc(O.lat, 3); gfx_set("latency", LAT_K[O.lat]); break;
