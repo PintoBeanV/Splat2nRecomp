@@ -286,6 +286,9 @@ static void ours_show(int show) {
 static ULONGLONG g_card_at;                              /* when our card was last filled */
 static void card_forget(unsigned ms_in) {                /* the scene changed: nothing of the old card is touched again */
     if (g_card && g_card_at + ms_in + 50 >= GetTickCount64()) return;      /* filled in the new scene already: keep it */
+    if (g_cardlog && g_group_lo) { printf("campaign: scene change: kettle card %llx: panes given back (%s)\n", (unsigned long long)g_card, g_ours_hidden ? "were hidden" : "were not hidden"); fflush(stdout); }
+    ours_show(1);      /* the hub reuses its card objects across a World -> World change (seen: the kettle's card shows
+                        * Fld_Magnum00 in world 2): give the panes back first (ours_show checks they are still those panes) */
     if (g_card && g_cardlog) { printf("campaign: scene change: kettle card %llx forgotten\n", (unsigned long long)g_card); fflush(stdout); }
     g_card = 0; g_group_lo = g_group_hi = 0; g_ours_hidden = 0; g_npane = -1;
 }
