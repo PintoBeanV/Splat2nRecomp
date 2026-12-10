@@ -655,7 +655,12 @@ static struct { uint64_t addr, size, off, stamp; LONG64 wrap; } g_wc[WC_N];
 static void cb_ring_wrap(void);
 static uint64_t ring_raw(const void *p, uint64_t n) {
     R.ring_pos = (R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
-    if (n > R.ring_size / 4) vkd_fail("a range of %llu bytes does not fit the stream ring (%llu MB)", (unsigned long long)n, (unsigned long long)(R.ring_size >> 20));
+    if (n > R.ring_size) vkd_fail("a range of %llu bytes does not fit the stream ring (%llu MB)", (unsigned long long)n, (unsigned long long)(R.ring_size >> 20));
+    if (n > R.ring_size / 4) {      /* 2026-12-09 (E062, Octo station A04: 128 MB): over a quarter of the ring was refused; it fits after a wrap (which waits for the GPU), rare enough */
+        static int nl; if (nl++ < 6) { char w[200]; void nvn_vk_wd_addr(uint64_t pc, char *out, size_t n); nvn_vk_wd_addr((uint64_t)(uintptr_t)__builtin_return_address(0), w, sizeof w);
+            printf("nvn_vk_big: frame %lld: %llu MB through the stream ring (from %s)\n", (long long)g_cur_frame, (unsigned long long)(n >> 20), w); fflush(stdout); }
+        if (R.ring_pos + n > R.ring_size) { cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; R.ring_wraps++; }
+    }
     if (R.ring_pos + n > R.ring_size) { cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; R.ring_wraps++; }     /* everything that reads the ring has finished */
     uint64_t off = R.ring_pos;
     if (p) { memcpy((uint8_t *)R.ring_mem.map + off, p, (size_t)n); g_rk_bytes[g_rk] += (LONG64)n; g_rk_n[g_rk]++; if ((LONG64)n > g_rk_max[g_rk]) g_rk_max[g_rk] = (LONG64)n; }
