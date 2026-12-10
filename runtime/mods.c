@@ -108,6 +108,7 @@ static void calc_hidden(void) {        /* files of each mod that a higher, enabl
 
 /* build g_list from mods.ini + the folders on disk; new folders go to the end, switched on */
 static void scan(int startup) {
+    if (startup) g_seen_n = 0;
     for (int i = 0; i < g_n; i++) { for (int k = 0; k < g_files[i].n; k++) free(g_files[i].f[k]); free(g_files[i].f); }
     memset(g_files, 0, sizeof g_files);
     g_n = 0;
@@ -165,23 +166,40 @@ static void scan(int startup) {
 }
 
 static void build_packs(void);
+/* Two steps (2026-12-10, the launcher's Mods panel): the LIST is read when a menu first asks (init); the ACTIVE set is
+ * fixed at the game's first file lookup (init_act). A menu that runs before the game (the launcher) edits the saved
+ * list and its changes apply to this run; a menu inside the game (F1) edits it for the next start. */
+static int g_mods_off;
+static volatile LONG g_activated;
+static INIT_ONCE g_once_act = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK init_once(PINIT_ONCE o, PVOID a, PVOID *c) {
     (void)o; (void)a; (void)c;
     const char *env = getenv("SPLAT_MODS_DIR");            /* another mods folder (tests) */
     GetFullPathNameA(env && *env ? env : "mods", MAX_PATH, g_root, NULL);
-    if (getenv("SPLAT_MODS") && !atoi(getenv("SPLAT_MODS"))) { rt_log("mods", "SPLAT_MODS=0: mods off for this run"); return TRUE; }
+    if (getenv("SPLAT_MODS") && !atoi(getenv("SPLAT_MODS"))) { g_mods_off = 1; rt_log("mods", "SPLAT_MODS=0: mods off for this run"); return TRUE; }
     if (!dir_exists(g_root)) CreateDirectoryA(g_root, NULL);     /* so the menu's "Open the mods folder" has a target */
     scan(1);
-    for (int i = 0; i < g_n; i++)
+    return TRUE;
+}
+static void init(void) { InitOnceExecuteOnce(&g_once, init_once, NULL, NULL); }
+static BOOL CALLBACK init_act_once(PINIT_ONCE o, PVOID a, PVOID *c) {
+    (void)o; (void)a; (void)c;
+    init();
+    if (g_mods_off) { g_activated = 1; return TRUE; }
+    for (int i = 0; i < g_n; i++) {
+        g_list[i].active = g_list[i].enabled;                  /* the saved list as it is now (a launcher may have changed it) */
         if (g_list[i].active) {
             snprintf(g_act[g_act_n], MAX_PATH, "%s\\%s", g_root, g_list[i].folder);
             snprintf(g_act_name[g_act_n], 64, "%s", g_list[i].folder);
             g_act_n++;
         }
+    }
+    g_seen_n = 0; for (int i = 0; i < g_n && g_seen_n < MAX_MODS; i++) snprintf(g_seen[g_seen_n++], 64, "%s", g_list[i].folder);
     build_packs();
+    g_activated = 1;
     return TRUE;
 }
-static void init(void) { InitOnceExecuteOnce(&g_once, init_once, NULL, NULL); }
+static void init_act(void) { InitOnceExecuteOnce(&g_once_act, init_act_once, NULL, NULL); }
 
 /* ---------------------------------------------------------------- packs (2026-11-30)
  * Many games load whole folders from one archive read at start (Splatoon 2: all 275 maps are in Pack/Map.pack; a loose
@@ -333,7 +351,7 @@ static void build_packs(void) {
 }
 
 int mods_resolve(const char *sub, const char *rest, char *out, int out_n) {
-    init();
+    init_act();
     for (int i = 0; i < g_act_n; i++) {
         char p[MAX_PATH];
         if (snprintf(p, sizeof p, "%s\\%s\\%s", g_act[i], sub, rest) >= (int)sizeof p) continue;
@@ -346,7 +364,7 @@ int mods_resolve(const char *sub, const char *rest, char *out, int out_n) {
     return 0;
 }
 void mods_each_dir(const char *sub, const char *rest, void (*fn)(const char *, void *), void *ctx) {
-    init();
+    init_act();
     for (int i = 0; i < g_act_n; i++) {
         char p[MAX_PATH];
         if (snprintf(p, sizeof p, "%s\\%s\\%s", g_act[i], sub, rest) >= (int)sizeof p) continue;
@@ -356,7 +374,7 @@ void mods_each_dir(const char *sub, const char *rest, void (*fn)(const char *, v
     }
 }
 void mods_log_summary(void) {
-    init();
+    init_act();
     static LONG once; if (InterlockedExchange(&once, 1)) return;
     if (!g_act_n) { rt_log("mods", "no mods active (%s)", g_root); return; }
     for (int i = 0; i < g_n; i++)
@@ -386,6 +404,7 @@ void mods_move(int i, int delta) {
 }
 int mods_pending(void) {        /* does the saved list (enabled, in order) differ from the active one? */
     init();
+    if (!g_activated) return 0;     /* before the game's first lookup the saved list IS what this run will use */
     int a = 0;
     for (int i = 0; i < g_n; i++) {
         if (!g_list[i].enabled) continue;
@@ -394,5 +413,6 @@ int mods_pending(void) {        /* does the saved list (enabled, in order) diffe
     }
     return a != g_act_n;
 }
-void mods_rescan(void) { init(); if (dir_exists(g_root)) scan(0); }
+void mods_rescan(void) { init(); if (!g_mods_off && dir_exists(g_root)) scan(g_activated ? 0 : 1); }
+int mods_applies_now(void) { init(); return !g_activated; }
 const char *mods_root(void) { init(); return g_root; }

@@ -12,6 +12,7 @@
 // and returns without a choice.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <d2d1.h>
 #include <dwrite_3.h>
 #include <wincodec.h>
@@ -26,6 +27,7 @@ extern "C" {
 extern "C" {
 #include "gfx_options.h"                                  // Options: graphics.ini
 #include "audio_out.h"                                    // Options: config\audio.ini
+#include "mods.h"                                         // Mods panel: the same list as the in-game F1 Mods tab
 }
 #include "shader_builder.h"                              // the background shader builder's shared block (2026-12-08)
 }
@@ -710,6 +712,7 @@ void draw_card(int i) {
 
 void shd_footer_text(char *o, size_t n); bool shd_running();      // the shader panel (below)
 void draw_footer() {
+    if (S.panel) return;                                 // Options / Mods have their own prompts
     const char *lab[4] = {"Choose", "Play", "New save", "Back"};
     if (S.naming) { lab[1] = "Create"; lab[3] = "Cancel"; }
     if (S.screen == 0) { lab[1] = "Select"; lab[3] = "Quit"; }
@@ -1321,9 +1324,215 @@ void draw_options() {
     px = prompt("keyboard_arrows_horizontal", "xbox_dpad_horizontal", "Change", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
     prompt("keyboard_escape", "xbox_button_color_b", "Back", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
 }
-/* Mods: what it will hold (first look; built when the modded content is) */
+
+/* ------------------------------------------------------------------ MODS panel (2026-12-10)
+ * Three tabs: MODS (runtime/mods.h: on/off and order in mods\mods.ini, the same list as the F1 Mods tab; before the game
+ * starts the changes apply to this run), CAMPAIGNS (every campaigns\<Name>\campaign.ini of every mod, with the latest
+ * save's clears from <save>\trackers\<Mod>_Trackers.ini), LEVEL EDITOR (opens build\editor\LevelEditor.exe; the mods
+ * that hold editor work). */
+struct MCamp { char mod[64], modname[96], id[64], name[96], desc[200], author[64], hub[64]; int nlv, cleared; bool in_order, mod_on; };
+struct ModsState {
+    int tab = 0, sel = 0, top = 0; bool loaded = false;
+    MCamp camp[48]; int ncamp = 0;
+    int mod_camps[128] = {};                             // campaigns per mod (index of mods_get)
+    struct { char folder[64], name[96]; int levels; } proj[32]; int nproj = 0;
+    char msg[160] = ""; ULONGLONG msg_at = 0;
+} M;
+const char *const MT_NAME[3] = {"MODS", "CAMPAIGNS", "LEVEL EDITOR"};
+const int M_ROWS_VIS = 9;
+void m_msg(const char *t) { snprintf(M.msg, sizeof M.msg, "%s", t); M.msg_at = GetTickCount64(); }
+void m_trim(char *t) { size_t L = strlen(t); while (L && (t[L - 1] == '\r' || t[L - 1] == '\n' || t[L - 1] == ' ' || t[L - 1] == '\t')) t[--L] = 0; size_t k = 0; while (t[k] == ' ' || t[k] == '\t') k++; if (k) memmove(t, t + k, L - k + 1); }
+void m_load() {
+    M.ncamp = 0; M.nproj = 0; memset(M.mod_camps, 0, sizeof M.mod_camps);
+    int ls = latest_slot();
+    for (int i = 0; i < mods_count() && i < 128; i++) {
+        const ModInfo *m = mods_get(i); if (!m) continue;
+        char pat[MAX_PATH]; snprintf(pat, sizeof pat, "%s\\%s\\campaigns\\*", mods_root(), m->folder);
+        WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || M.ncamp >= 48) continue;
+                char ip[MAX_PATH]; snprintf(ip, sizeof ip, "%s\\%s\\campaigns\\%s\\campaign.ini", mods_root(), m->folder, fd.cFileName);
+                FILE *f = fopen(ip, "rb"); if (!f) continue;
+                MCamp &c = M.camp[M.ncamp]; memset(&c, 0, sizeof c);
+                snprintf(c.mod, sizeof c.mod, "%s", m->folder); snprintf(c.modname, sizeof c.modname, "%s", m->name);
+                snprintf(c.id, sizeof c.id, "%s", fd.cFileName); snprintf(c.name, sizeof c.name, "%s", fd.cFileName); c.mod_on = m->enabled;
+                char maps[32][64]; int nm = 0; bool in_lv = false; char ln[512];
+                while (fgets(ln, sizeof ln, f)) {
+                    m_trim(ln); if (!ln[0] || ln[0] == ';' || ln[0] == '#') continue;
+                    if (!_stricmp(ln, "[level]")) { in_lv = true; if (nm < 32) maps[nm][0] = 0; nm++; continue; }
+                    char *eq = strchr(ln, '='); if (!eq) continue; *eq = 0; char *k = ln, *v = eq + 1; m_trim(k); m_trim(v);
+                    if (in_lv) { if (!_stricmp(k, "map") && nm >= 1 && nm <= 32) snprintf(maps[nm - 1], 64, "%s", v); continue; }
+                    if (!_stricmp(k, "name")) snprintf(c.name, sizeof c.name, "%s", v);
+                    else if (!_stricmp(k, "description")) snprintf(c.desc, sizeof c.desc, "%s", v);
+                    else if (!_stricmp(k, "author")) snprintf(c.author, sizeof c.author, "%s", v);
+                    else if (!_stricmp(k, "hub")) snprintf(c.hub, sizeof c.hub, "%s", v);
+                    else if (!_stricmp(k, "order")) c.in_order = !_stricmp(v, "in_order");
+                }
+                fclose(f);
+                char tp[MAX_PATH] = "", rel[MAX_PATH];
+                if (ls >= 0) { snprintf(rel, sizeof rel, "saves\\%s\\trackers\\%s_Trackers.ini", g_slot[ls].name, m->folder); GetFullPathNameA(rel, MAX_PATH, tp, NULL); }
+                for (int k = 0; k < nm && k < 32; k++) {
+                    if (!maps[k][0]) continue;
+                    c.nlv++;
+                    char key[96]; snprintf(key, sizeof key, "%s.cleared", maps[k]);
+                    if (tp[0] && GetPrivateProfileIntA(c.id, key, 0, tp)) c.cleared++;
+                }
+                M.mod_camps[i]++; M.ncamp++;
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        char ep[MAX_PATH], lo[MAX_PATH]; snprintf(ep, sizeof ep, "%s\\%s\\editor", mods_root(), m->folder); snprintf(lo, sizeof lo, "%s\\%s\\level_options.ini", mods_root(), m->folder);
+        DWORD ea = GetFileAttributesA(ep);
+        if (((ea != INVALID_FILE_ATTRIBUTES && (ea & FILE_ATTRIBUTE_DIRECTORY)) || GetFileAttributesA(lo) != INVALID_FILE_ATTRIBUTES) && M.nproj < 32) {
+            snprintf(M.proj[M.nproj].folder, 64, "%s", m->folder); snprintf(M.proj[M.nproj].name, 96, "%s", m->name);
+            int lv = 0; FILE *f = fopen(lo, "rb"); char ln[256];
+            if (f) { while (fgets(ln, sizeof ln, f)) if (ln[0] == '[') lv++; fclose(f); }
+            M.proj[M.nproj++].levels = lv;
+        }
+    }
+    M.loaded = true;
+}
+int m_rows() { return M.tab == 0 ? mods_count() + 2 : M.tab == 1 ? (M.ncamp ? M.ncamp : 1) : 1 + M.nproj; }
+void m_scroll() { if (M.sel < M.top) M.top = M.sel; if (M.sel >= M.top + M_ROWS_VIS) M.top = M.sel - M_ROWS_VIS + 1; if (M.top < 0) M.top = 0; }
+void m_tab(int t) { M.tab = (t % 3 + 3) % 3; M.sel = 0; M.top = 0; }
+void m_move(int d) { int n = m_rows(); M.sel = ((M.sel + d) % n + n) % n; m_scroll(); }
+bool editor_exe(char *out, size_t n) { char rel[] = "build\\editor\\LevelEditor.exe"; if (!GetFullPathNameA(rel, (DWORD)n, out, NULL)) return false; return GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES; }
+void m_activate(int d) {                                 // d: 0 = press (A / Enter / click), -1 / +1 = left / right
+    if (M.tab == 0) {
+        int n = mods_count();
+        if (M.sel < n) { const ModInfo *m = mods_get(M.sel); if (!m) return; bool on = d == 0 ? !m->enabled : d > 0; if (on != (bool)m->enabled) { mods_set_enabled(M.sel, on); M.loaded = false; char t[160]; snprintf(t, sizeof t, "%s: %s", m->name, on ? "on" : "off"); m_msg(t); } }
+        else if (d == 0 && M.sel == n) ShellExecuteA(NULL, "open", mods_root(), NULL, NULL, SW_SHOWNORMAL);
+        else if (d == 0 && M.sel == n + 1) { mods_rescan(); M.loaded = false; char t[96]; snprintf(t, sizeof t, "Mods folder read again: %d mod%s", mods_count(), mods_count() == 1 ? "" : "s"); m_msg(t); }
+    } else if (M.tab == 2 && d == 0 && M.sel == 0) {
+        char exe[MAX_PATH], dir[MAX_PATH];
+        if (!editor_exe(exe, sizeof exe)) { m_msg("The Level Editor is not built yet (tools\\editor\\build.ps1)"); return; }
+        GetCurrentDirectoryA(MAX_PATH, dir);
+        if ((INT_PTR)ShellExecuteA(NULL, "open", exe, NULL, dir, SW_SHOWNORMAL) > 32) m_msg("Level Editor opened in its own window"); else m_msg("The Level Editor could not be started");
+    }
+}
+void m_reorder(int d) {                                  // Page Up / Down, LT / RT: higher or lower priority
+    if (M.tab != 0 || M.sel >= mods_count()) return;
+    int j = M.sel + d; if (j < 0 || j >= mods_count()) return;
+    mods_move(M.sel, d); M.sel = j; m_scroll(); M.loaded = false;
+}
+int m_row_at(float x, float y) { if (x < PN_X + 20 || x > PN_X + PN_W - 20 || y < OR_Y0) return -1; int r = (int)floorf((y - OR_Y0) / OR_H); if (r >= M_ROWS_VIS) return -1; r += M.top; return r < m_rows() ? r : -1; }
+void m_click(float x, float y) {
+    int tb = opt_tab_at(x, y); if (tb >= 0) { m_tab(tb); return; }
+    int r = m_row_at(x, y); if (r < 0) { if (x < PN_X || x > PN_X + PN_W || y < PN_Y || y > PN_Y + PN_H) S.panel = 0; return; }
+    M.sel = r;
+    if (M.tab == 0 && r < mods_count() && x > PN_X + 40 && x < PN_X + 120) { m_activate(0); return; }      // the switch
+    if (M.tab == 0 && r < mods_count()) return;          // a click on the name only selects
+    m_activate(0);
+}
+void pill(float x0, float cy, float w, bool on, const char *t, Col ac) {
+    D2D1_ROUNDED_RECT r = D2D1::RoundedRect(D2D1::RectF(x0, cy - 13, x0 + w, cy + 13), 13, 13);
+    S.br->SetColor(on ? c4(ac) : D2D1::ColorF(1, 1, 1, 0.12f)); S.rt->FillRoundedRectangle(r, S.br);
+    ctext(t, x0 + w / 2, cy, true, 14, D2D1::ColorF(1, 1, 1, on ? 1.0f : 0.55f));
+}
+void draw_mods() {
+    if (!M.loaded) m_load();
+    if (M.sel >= m_rows()) { M.sel = m_rows() - 1; } if (M.sel < 0) M.sel = 0;
+    m_scroll();
+    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(PN_X, PN_Y, PN_X + PN_W, PN_Y + PN_H), 18, 18);
+    S.br->SetColor(c4(BG, 1)); S.rt->FillRoundedRectangle(rr, S.br);
+    Col ac = INKS[4];
+    S.br->SetColor(c4(ac)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    otext("MODS", PN_X + 30, PN_Y + 4, 300, AL_L, true, 34, c4(ac));
+    for (int t = 0; t < 3; t++) {
+        float x0 = OT_X0 + t * 210;
+        D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, OT_Y, x0 + OT_W, OT_Y + OT_H), 20, 20);
+        S.br->SetColor(M.tab == t ? c4(ac) : c4(ac, 0.18f)); S.rt->FillRoundedRectangle(tr, S.br);
+        ctext(MT_NAME[t], x0 + OT_W / 2, OT_Y + OT_H / 2, true, 20, D2D1::ColorF(1, 1, 1, M.tab == t ? 1.0f : 0.6f), true);
+    }
+    prompt("keyboard_q", "xbox_lb", NULL, OT_X0 - 42, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    prompt("keyboard_e", "xbox_rb", NULL, OT_X0 + 3 * 210 - 2, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    const char *sub = M.tab == 0 ? (mods_applies_now() ? "Changes apply to the game you start from here. Top of the list wins." : "Changes apply on the next start. Top of the list wins.")
+                    : M.tab == 1 ? "Played through the Campaign Kettle in Octo Canyon. Clears are for your latest save."
+                    : "Make levels and campaigns; your work is saved as a mod in the mods folder.";
+    text(sub, PN_X + 34, PN_Y + 56, 640, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
+    char help[700] = "";
+    int n = m_rows();
+    for (int vi = 0; vi < M_ROWS_VIS && M.top + vi < n; vi++) {
+        int i = M.top + vi;
+        float y = OR_Y0 + vi * OR_H, cy = y + OR_H / 2; bool on = i == M.sel;
+        D2D1_ROUNDED_RECT br = D2D1::RoundedRect(D2D1::RectF(PN_X + 24, y + 2, PN_X + PN_W - 24, y + OR_H - 2), 12, 12);
+        S.br->SetColor(on ? c4(ac, 0.28f) : D2D1::ColorF(1, 1, 1, i % 2 ? 0.03f : 0.06f)); S.rt->FillRoundedRectangle(br, S.br);
+        if (on) { S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(br, S.br, 2.5f); }
+        char right[160] = "";
+        if (M.tab == 0) {
+            int nm = mods_count();
+            if (i < nm) {
+                const ModInfo *m = mods_get(i);
+                pill(PN_X + 44, cy, 64, m->enabled, m->enabled ? "ON" : "OFF", ac);
+                float a = m->enabled ? 1.0f : 0.5f;
+                ctext(m->name, PN_X + 124, cy, true, 19, D2D1::ColorF(1, 1, 1, a), false, true);
+                char by[120] = ""; if (m->version[0] || m->author[0]) snprintf(by, sizeof by, "%s%s%s%s", m->version[0] ? "v" : "", m->version, m->version[0] && m->author[0] ? "  by " : m->author[0] ? "by " : "", m->author);
+                if (by[0]) ctext(by, PN_X + 134 + tw(m->name, true, 19), cy + 1, false, 14, D2D1::ColorF(1, 1, 1, 0.5f * a), false, true);
+                int nc = i < 128 ? M.mod_camps[i] : 0;
+                snprintf(right, sizeof right, "%d file%s%s%s", m->files, m->files == 1 ? "" : "s", nc ? (nc == 1 ? " \xC2\xB7 1 campaign" : " \xC2\xB7 ") : "", nc > 1 ? "" : "");
+                if (nc > 1) { char t[32]; snprintf(t, sizeof t, "%d campaigns", nc); strncat(right, t, sizeof right - strlen(right) - 1); }
+                if (m->hidden) strncat(right, "  \xE2\x9A\xA0", sizeof right - strlen(right) - 1);
+                ctext(right, PN_X + PN_W - 48 - tw(right, false, 15), cy, false, 15, D2D1::ColorF(1, 1, 1, 0.7f * a), false, true);
+                if (on) {
+                    snprintf(help, sizeof help, "%s%sFolder: mods\\%s.", m->desc[0] ? m->desc : "No description (mod.ini description=).", m->desc[0] ? "  " : "  ", m->folder);
+                    if (m->hidden) { char t[300]; snprintf(t, sizeof t, "  %d of its files are hidden by \"%s\", which is higher in the list (e.g. %s).", m->hidden, m->hidden_by, m->hidden_example); strncat(help, t, sizeof help - strlen(help) - 1); }
+                    if (m->added) strncat(help, "  New since the game started.", sizeof help - strlen(help) - 1);
+                }
+            } else {
+                const char *lab = i == nm ? "Open the mods folder" : "Look for new mods";
+                D2D1_ROUNDED_RECT bb = D2D1::RoundedRect(D2D1::RectF(PN_X + PN_W / 2 - 200, y + 5, PN_X + PN_W / 2 + 200, y + OR_H - 5), 14, 14);
+                S.br->SetColor(on ? c4(PINK) : D2D1::ColorF(0.17f, 0.13f, 0.23f, 1)); S.rt->FillRoundedRectangle(bb, S.br);
+                ctext(lab, PN_X + PN_W / 2, cy, true, 18, D2D1::ColorF(1, 1, 1, 1));
+                if (on) snprintf(help, sizeof help, i == nm ? "Opens %s in Explorer. A mod is a folder there: romfs\\ (files that replace the game's), campaigns\\, mod.ini (name, author, version, description)." : "Reads the mods folder again, for mods you added or removed while this screen is open.", mods_root());
+            }
+        } else if (M.tab == 1) {
+            if (!M.ncamp) { ctext("No campaigns yet: make one in the Level Editor, or add a mod that has a campaigns folder.", PN_X + 48, cy, false, 17, D2D1::ColorF(1, 1, 1, 0.7f), false, true); if (on) snprintf(help, sizeof help, "A campaign is mods\\<Mod>\\campaigns\\<Name>\\campaign.ini: its levels, in play order."); continue; }
+            const MCamp &c = M.camp[i]; float a = c.mod_on ? 1.0f : 0.45f;
+            ctext(c.name, PN_X + 48, cy, true, 19, D2D1::ColorF(1, 1, 1, a), false, true);
+            char from[140]; snprintf(from, sizeof from, "from %s%s", c.modname, c.mod_on ? "" : " (mod off)");
+            ctext(from, PN_X + 58 + tw(c.name, true, 19), cy + 1, false, 14, D2D1::ColorF(1, 1, 1, 0.5f * a), false, true);
+            if (c.hub[0]) snprintf(right, sizeof right, "hub campaign: coming later");
+            else snprintf(right, sizeof right, "%d level%s%s  \xC2\xB7  %d / %d cleared", c.nlv, c.nlv == 1 ? "" : "s", c.in_order ? ", in order" : "", c.cleared, c.nlv);
+            ctext(right, PN_X + PN_W - 48 - tw(right, false, 15), cy, false, 15, D2D1::ColorF(1, 1, 1, 0.75f * a), false, true);
+            if (on) { size_t dl = strlen(c.desc); bool stop = dl && strchr(".!?", c.desc[dl - 1]);
+                      snprintf(help, sizeof help, "%s%s%s%s%s  Folder: mods\\%s\\campaigns\\%s.%s", c.desc[0] ? c.desc : "No description.", c.desc[0] && !stop ? "." : "", c.author[0] ? "  By " : "", c.author, c.author[0] ? "." : "", c.mod, c.id,
+                              c.in_order ? "  Levels open one after another." : "  Levels can be played in any order."); }
+        } else {
+            if (i == 0) {
+                char exe[MAX_PATH]; bool have = editor_exe(exe, sizeof exe);
+                D2D1_ROUNDED_RECT bb = D2D1::RoundedRect(D2D1::RectF(PN_X + PN_W / 2 - 220, y + 5, PN_X + PN_W / 2 + 220, y + OR_H - 5), 14, 14);
+                S.br->SetColor(on ? c4(PINK) : D2D1::ColorF(0.17f, 0.13f, 0.23f, 1)); S.rt->FillRoundedRectangle(bb, S.br);
+                ctext(have ? "Open the Level Editor" : "Level Editor not built", PN_X + PN_W / 2, cy, true, 18, D2D1::ColorF(1, 1, 1, have ? 1.0f : 0.5f));
+                if (on) snprintf(help, sizeof help, "%s", have ? "Opens the Level Editor in its own window: edit the game's levels as copies, place objects, test-run them, and group them into campaigns. The launcher stays open." : "The editor is built with tools\\editor\\build.ps1 (build\\editor\\LevelEditor.exe).");
+            } else {
+                int k = i - 1;
+                ctext(M.proj[k].name, PN_X + 48, cy, true, 19, D2D1::ColorF(1, 1, 1, 1), false, true);
+                snprintf(right, sizeof right, "%d level%s with options", M.proj[k].levels, M.proj[k].levels == 1 ? "" : "s");
+                ctext(right, PN_X + PN_W - 48 - tw(right, false, 15), cy, false, 15, D2D1::ColorF(1, 1, 1, 0.7f), false, true);
+                if (on) snprintf(help, sizeof help, "Editor work in mods\\%s (its levels, names, colours and pictures). Open it from the Level Editor.", M.proj[k].folder);
+            }
+        }
+    }
+    if (n > M_ROWS_VIS) {                                // scroll bar
+        float y0 = OR_Y0 + 4, y1 = OR_Y0 + M_ROWS_VIS * OR_H - 4, h = (y1 - y0) * M_ROWS_VIS / n, t = y0 + (y1 - y0 - h) * M.top / (n - M_ROWS_VIS);
+        S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.25f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(PN_X + PN_W - 18, t, PN_X + PN_W - 12, t + h), 3, 3), S.br);
+    }
+    float hy = PN_Y + PN_H - 126;
+    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.06f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(PN_X + 24, hy, PN_X + PN_W - 24, hy + 80), 12, 12), S.br);
+    bool flash = M.msg[0] && GetTickCount64() - M.msg_at < 3000;
+    wtext(flash ? M.msg : help, PN_X + 44, hy + 8, PN_W - 88, flash, 16, flash ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.85f));
+    float px = PN_X + PN_W / 2 - (M.tab == 0 ? 330 : 200), py = PN_Y + PN_H - 26;
+    px = prompt("keyboard_arrows_vertical", "xbox_dpad_vertical", "Choose", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    if (M.tab == 0) { px = prompt("keyboard_enter", "xbox_button_color_a", "On / off", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+                      px = prompt("keyboard_page_up,keyboard_page_down", "xbox_lt,xbox_rt", "Move", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f)); }
+    else if (M.tab == 2) px = prompt("keyboard_enter", "xbox_button_color_a", "Open", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    prompt("keyboard_escape", "xbox_button_color_b", "Back", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+}
 void draw_panel() {
     if (S.panel == 1) { draw_options(); return; }
+    if (S.panel == 2) { draw_mods(); return; }
     S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(PN_X, PN_Y, PN_X + PN_W, PN_Y + PN_H), 18, 18);
     S.br->SetColor(c4(BG, 0.97f)); S.rt->FillRoundedRectangle(rr, S.br);
@@ -1824,7 +2033,20 @@ void poll_pad(double now) {
         if (down & 0x2000) S.panel = 0;
         prev = b; return;
     }
-    if (S.panel) { if (down & (0x2000 | 0x1000)) S.panel = 0; prev = b; return; }      // Mods: B or A closes
+    if (S.panel == 2) {                                  // Mods: up / down rows, A on/off or open, left / right on/off, LT / RT move, LB / RB tabs, B back
+        int dir = (st.buttons & 1) || st.ly > 16000 ? 1 : (st.buttons & 2) || st.ly < -16000 ? 2 : 0;
+        static int pdir; static double rep_at;
+        if (dir && (dir != pdir || now >= rep_at)) { rep_at = now + (dir != pdir ? 0.4 : 0.07); m_move(dir == 1 ? -1 : 1); }
+        pdir = dir;
+        if (down & 0x0004) m_activate(-1); else if (down & 0x0008) m_activate(1);
+        if (down & 0x1000) m_activate(0);
+        static bool lt, rt; bool lt2 = st.lt > 120, rt2 = st.rt > 120;
+        if (lt2 && !lt) m_reorder(-1); if (rt2 && !rt) m_reorder(1); lt = lt2; rt = rt2;
+        if (down & 0x0100) m_tab(M.tab - 1); else if (down & 0x0200) m_tab(M.tab + 1);
+        if (down & 0x2000) S.panel = 0;
+        prev = b; return;
+    }
+    if (S.panel) { if (down & (0x2000 | 0x1000)) S.panel = 0; prev = b; return; }
     if (S.screen == 0 && S.chosen_at < 0) {              // the main menu: up / down, A choose, B quit
         if (down & 0x0004) mm_move(-1);
         if (down & 0x0008) mm_move(1);
@@ -1882,6 +2104,19 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (w == VK_ESCAPE) S.panel = 0;
             return 0;
         }
+        if (S.panel == 2) {                              // Mods
+            if (w == VK_UP || w == 'W') m_move(-1);
+            else if (w == VK_DOWN || w == 'S') m_move(1);
+            else if (w == VK_LEFT || w == 'A') m_activate(-1);
+            else if (w == VK_RIGHT || w == 'D') m_activate(1);
+            else if (w == VK_RETURN || w == VK_SPACE) m_activate(0);
+            else if (w == VK_PRIOR) m_reorder(-1);
+            else if (w == VK_NEXT) m_reorder(1);
+            else if (w == 'Q') m_tab(M.tab - 1);
+            else if (w == 'E' || w == VK_TAB) m_tab(M.tab + 1);
+            else if (w == VK_ESCAPE) S.panel = 0;
+            return 0;
+        }
         if (S.panel) { if (w == VK_ESCAPE || w == VK_RETURN || w == VK_SPACE) S.panel = 0; return 0; }
         if (S.screen == 0) {                             // the main menu
             if (S.chosen_at >= 0) return 0;
@@ -1916,6 +2151,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) G.sel = r; S.pad = false; return 0; }
         if (S.panel == 1) { int r = opt_row_at(x, y); if (r >= 0) O.sel = r; S.pad = false; return 0; }
+        if (S.panel == 2) { int r = m_row_at(x, y); if (r >= 0) M.sel = r; S.pad = false; return 0; }
         if (S.panel) return 0;
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) S.main_sel = r; S.pad = false; return 0; }
         if (S.menu) { int r = v_at(x, y); if (r >= 0) { S.menu_sel = r; if (!S.vtab && r < 5) S.hsec = r; } S.pad = false; return 0; }
@@ -1924,6 +2160,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) return 0;
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) shd_activate(r); else if (x < SP_X || x > SP_X + SP_W || y < SP_Y || y > SP_Y + SP_H) G.open = 0; return 0; }
         if (S.panel == 1) { opt_click(x, y); return 0; }
+        if (S.panel == 2) { m_click(x, y); return 0; }
         if (S.panel) { S.panel = 0; return 0; }
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) mm_choose(r); return 0; }
         { float a, b2, c, d; if (S.screen == 1 && !S.menu && S.chosen_at < 0 && details_rect(S.sel, &a, &b2, &c, &d) && x >= a && x < c && y >= b2 && y < d) { kettle_start(); return 0; } }      // the card's Details button
@@ -1935,7 +2172,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (S.screen == 0) return 0;
         if (S.menu) { S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) { S.sel = c; kettle_start(); } return 0; }
-    case WM_MOUSEWHEEL: if (S.panel == 1) { opt_change(O.sel, GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1); return 0; } if (S.panel) return 0; if (S.screen == 0 && !G.open) { mm_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) return 0; move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+    case WM_MOUSEWHEEL: if (S.panel == 2) { m_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.panel == 1) { opt_change(O.sel, GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1); return 0; } if (S.panel) return 0; if (S.screen == 0 && !G.open) { mm_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) return 0; move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -1964,6 +2201,7 @@ int shot(const char *path) {                             // test aid: render off
         e = getenv("SPLAT_PICKER_SCREEN"); S.screen = e ? atoi(e) : 0;      // 0 main menu, 1 save cards
         e = getenv("SPLAT_PICKER_MAIN"); S.main_sel = e ? atoi(e) % MM_N : 0; if (!mm_live(S.main_sel)) mm_move(1);
         e = getenv("SPLAT_PICKER_OPT"); S.panel = e ? atoi(e) : 0;      // 1 Options, 2 Mods
+        e = getenv("SPLAT_PICKER_OPT_TAB"); if (e && S.panel == 2) { m_tab(atoi(e)); e = getenv("SPLAT_PICKER_OPT_ROW"); if (e) M.sel = atoi(e); }      // Mods
         e = getenv("SPLAT_PICKER_OPT_TAB"); if (e && S.panel == 1) { opt_tab(atoi(e)); e = getenv("SPLAT_PICKER_OPT_ROW"); if (e) O.sel = atoi(e); }      // Options tab 0..2, row
         e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? atoi(e) % (g_nslot ? g_nslot : 1) : 0;
         e = getenv("SPLAT_PICKER_NAME"); if (e && g_slot[S.sel].is_new) { S.naming = 1; snprintf(S.newname, sizeof S.newname, "%s", e); }

@@ -36,6 +36,7 @@ void mods_set_enabled(int i, int on);           /* saves mods.ini */
 void mods_move(int i, int delta);               /* -1 up (higher priority), +1 down; saves mods.ini */
 int mods_pending(void);                         /* 1 when the saved list differs from what this run uses */
 void mods_rescan(void);                         /* pick up folders added or removed since the start */
+int mods_applies_now(void);                     /* 1 before the game's first file lookup (a launcher): changes apply to this run */
 const char *mods_root(void);                    /* full path of the mods folder */
 void mods_log_summary(void);                    /* one line per active mod (called at the first mount) */
 
