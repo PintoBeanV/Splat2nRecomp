@@ -369,10 +369,13 @@ void make_resources() {
     }
     if (input_glyph_ready()) for (int i = 0; i < 4; i++) { S.icons[i] = make_icon(GLYPH_KBM, ICON_KBM[i], &S.icon_w[i]); S.icons[4 + i] = make_icon(GLYPH_XBOX, ICON_PAD[i], &S.icon_w[4 + i]); }
 }
+struct PIcon { int set; char name[40]; ID2D1Bitmap *b; };
+PIcon g_picon[32]; int g_npicon;
 void free_resources() {
     rel(S.br); rel(S.band_y); rel(S.band_p); rel(S.squid); rel(S.cover);
     for (auto &b : S.splash) rel(b);
     for (auto &b : S.icons) rel(b);
+    for (int i = 0; i < g_npicon; i++) rel(g_picon[i].b); g_npicon = 0;
     for (auto &b : S.glyph) rel(b);
     for (int i = 0; i < 9; i++) { rel(S.weapon[i]); rel(S.weapon_off[i]); rel(S.weapon_dim[i]); }
     rel(S.cake); rel(S.thang); rel(S.tram); rel(S.oct_logo);
@@ -488,8 +491,45 @@ void otext(const char *s, float x, float y, float w, int al, bool bold, float si
     for (int k = 0; k < 8; k++) text(s, x + o * cosf(k * 0.785f), y + o * sinf(k * 0.785f) + 1, w, al, bold, size, D2D1::ColorF(0.05f, 0.02f, 0.08f, 0.85f * col.a));
     text(s, x, y, w, al, bold, size, col);
 }
+/* text centred on (cx, cy) by its ink (DirectWrite overhangs), not its line box: the game fonts sit low in theirs */
+void ctext(const char *u8, float cx, float cy, bool bold, float size, D2D1_COLOR_F col, bool outline = false, bool left = false) {      // left: cx = the ink's left edge
+    WCHAR s[160]; MultiByteToWideChar(CP_UTF8, 0, u8, -1, s, 160);
+    IDWriteTextFormat *f = fmt(bold, size); IDWriteTextLayout *l = NULL;
+    if (!f) return;
+    f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    const float LW = 2000, LH = size * 2;
+    if (FAILED(S.dw->CreateTextLayout(s, (UINT32)wcslen(s), f, LW, LH, &l))) return;
+    DWRITE_OVERHANG_METRICS ov = {}; l->GetOverhangMetrics(&ov);
+    float x0 = -ov.left, x1 = LW + ov.right, y0 = -ov.top, y1 = LH + ov.bottom;
+    float ox = left ? cx - x0 : cx - (x0 + x1) / 2, oy = cy - (y0 + y1) / 2;
+    if (outline) {
+        float o = size > 26 ? 2.5f : 1.8f; S.br->SetColor(D2D1::ColorF(0.05f, 0.02f, 0.08f, 0.85f * col.a));
+        for (int k = 0; k < 8; k++) S.rt->DrawTextLayout(D2D1::Point2F(ox + o * cosf(k * 0.785f), oy + o * sinf(k * 0.785f) + 1), l, S.br);
+    }
+    S.br->SetColor(col); S.rt->DrawTextLayout(D2D1::Point2F(ox, oy), l, S.br);
+    rel(l);
+}
 float tw(const char *s, bool bold, float size) { WCHAR w[96]; MultiByteToWideChar(CP_UTF8, 0, s, -1, w, 96); return text_w(w, bold, size); }
 /* one tracker: icon + value; returns the x after it */
+/* Kenney input prompts (M003) by name, made on first use (g_picon above) */
+ID2D1Bitmap *make_icon(int set, const char *name, int *w);
+ID2D1Bitmap *picon(int set, const char *name) {
+    for (int i = 0; i < g_npicon; i++) if (g_picon[i].set == set && !strcmp(g_picon[i].name, name)) return g_picon[i].b;
+    if (g_npicon >= 32 || !input_glyph_ready()) return NULL;
+    PIcon &p = g_picon[g_npicon++]; p.set = set; snprintf(p.name, sizeof p.name, "%s", name); p.b = make_icon(set, name, NULL);
+    return p.b;
+}
+/* one hint: the icons for the input in use (comma-separated Kenney names), then the label; returns the x after it */
+float prompt(const char *kbm, const char *pad, const char *label, float x, float cy, float h, float size, D2D1_COLOR_F col) {
+    char names[96]; snprintf(names, sizeof names, "%s", S.pad ? pad : kbm);
+    for (char *t = strtok(names, ","); t; t = strtok(NULL, ",")) {
+        ID2D1Bitmap *b = picon(S.pad ? GLYPH_XBOX : GLYPH_KBM, t); if (!b) continue;
+        D2D1_SIZE_F z = b->GetSize(); float w = h * z.width / z.height;
+        S.rt->DrawBitmap(b, D2D1::RectF(x, cy - h / 2, x + w, cy + h / 2), col.a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR); x += w + 2;
+    }
+    if (label && label[0]) { ctext(label, x + 4, cy, true, size, col, true, true); x += 4 + tw(label, true, size); }
+    return x + 22;
+}
 float tracker(ID2D1Bitmap *ic, const char *v, const char *total, float x, float cy, float a) {
     const float isz = 38;
     if (ic) { D2D1_SIZE_F z = ic->GetSize(); float w = isz * z.width / z.height; S.rt->DrawBitmap(ic, D2D1::RectF(x, cy - isz / 2, x + w, cy + isz / 2), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR); x += w + 6; }
@@ -538,7 +578,7 @@ Comp comp_hero(const Slot &s) {
     Comp c = {}; c.n = 4;
     int lv = 0, wc = 0; for (int k = 0; k < 32; k++) { if (s.lv_state[k] == 3) lv++; for (int w = 0; w < 9; w++) if (s.lv_best[k][w] >= 0) wc++; }
     c.lab[0] = "Levels + bosses"; c.done[0] = lv; c.tot[0] = 32; c.known[0] = s.prog;
-    c.lab[1] = "Cleared with every weapon"; c.done[1] = wc; c.tot[1] = 32 * 9; c.known[1] = s.prog;
+    c.lab[1] = "Weapon clears"; c.done[1] = wc; c.tot[1] = 32 * 9; c.known[1] = s.prog;
     c.lab[2] = "Sunken scrolls"; c.done[2] = atoi(s.stat[ST_SCROLLS]); c.tot[2] = 32; c.known[2] = s.stat[ST_SCROLLS][0] != 0;
     c.lab[3] = "Sardinium"; c.done[3] = atoi(s.stat[ST_SARDINIUM]); c.tot[3] = 41; c.known[3] = s.stat[ST_SARDINIUM][0] != 0;
     c.beaten_known = s.prog; c.beaten = s.prog && s.lv_state[31] == 3;
@@ -583,6 +623,14 @@ void ribbon(float cx, float cy, float r, Col col, bool star, bool dim) {
     rel(k); rel(g);
 }
 
+/* the selected card's "Details" button (opens the visualizer), on the divider between its two mode rows; screen coords */
+bool details_rect(int i, float *x0, float *y0, float *x1, float *y1) {
+    if (i != S.sel || g_slot[i].is_new || S.sel_anim[i] < 0.5f || S.naming) return false;
+    float x = LIST_X, y = card_y(i), h = card_h(i), sc = 1 + 0.03f * S.sel_anim[i], cx = x + CARD_W / 2, cy = y + h / 2;
+    float body_r = x + CARD_W - 70, a = body_r - 170, b = y + 133, c = body_r - 18, d = y + 161;
+    *x0 = cx + (a - cx) * sc; *y0 = cy + (b - cy) * sc; *x1 = cx + (c - cx) * sc; *y1 = cy + (d - cy) * sc;
+    return true;
+}
 void draw_card(int i) {
     Slot &s = g_slot[i];
     float x = LIST_X, y = card_y(i), h = card_h(i), sel = S.sel_anim[i];
@@ -624,7 +672,7 @@ void draw_card(int i) {
         const float ws = 48, wx0 = body_r - 12 - 9 * (ws + 2);
         for (int k = 0; k < 9; k++) {
             const char *wf = s.stat[ST_WEAPONS];
-            bool on = wf[0] ? (k < (int)strlen(wf) && wf[k] == '1') : (k == 0 && s.has_save);
+            bool on = s.prog ? s.wlv[k] >= 0 : wf[0] ? (k < (int)strlen(wf) && wf[k] == '1') : (k == 0 && s.has_save);      // unlocked = has a weapon level
             ID2D1Bitmap *b = on ? S.weapon[k] : S.weapon_off[k];
             if (b) S.rt->DrawBitmap(b, D2D1::RectF(wx0 + k * (ws + 2), y + 12, wx0 + k * (ws + 2) + ws, y + 12 + ws), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
@@ -641,7 +689,13 @@ void draw_card(int i) {
         if (sel > 0.02f) {                               // opened: the other mode too
             float a = sel * sel;
             S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.22f * a));
-            S.rt->DrawLine(D2D1::Point2F(tx, y + 140), D2D1::Point2F(body_r - 20, y + 140), S.br, 2);
+            S.rt->DrawLine(D2D1::Point2F(tx, y + 147), D2D1::Point2F(body_r - 182, y + 147), S.br, 2);
+            {   /* Details: the visualizer (records, metro map, 100 %, start in...) */
+                D2D1_ROUNDED_RECT dr = D2D1::RoundedRect(D2D1::RectF(body_r - 170, y + 133, body_r - 18, y + 161), 14, 14);
+                S.br->SetColor(D2D1::ColorF(0.05f, 0.03f, 0.08f, 0.55f * a)); S.rt->FillRoundedRectangle(dr, S.br);
+                S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.6f * a)); S.rt->DrawRoundedRectangle(dr, S.br, 2);
+                prompt("mouse_right", "xbox_button_color_x", "Details", body_r - 158, y + 147, 24, 18, D2D1::ColorF(1, 1, 1, a));
+            }
             S.rt->PushAxisAlignedClip(D2D1::RectF(x, y, body_r + 40, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
             mode_row(s, !metro_last, tx, y + 184, a);
             S.rt->PopAxisAlignedClip();
@@ -664,9 +718,8 @@ void draw_footer() {
         text(lab[i], x, y - 10, 300, AL_L, true, 24, D2D1::ColorF(1, 1, 1, 1), true);
         x += text_w(wl, true, 24) + 44;
     }
-    if (!S.naming && S.screen == 1) text(S.pad ? "X: details / start in..." : "Right-click / K: details / start in...", x, y - 2, 360, AL_L, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
+    if (!S.naming && S.screen == 1) prompt("mouse_right,keyboard_k", "xbox_button_color_x", "Details", x - 20, y + 16, 40, 24, D2D1::ColorF(1, 1, 1, 1));      // icons drawn like the others: y - 4 .. y + 36
     if (S.screen == 1) text("Splat2PC", W - 260, y - 2, 200, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
-    if (S.screen == 1) { char sf[96]; shd_footer_text(sf, sizeof sf); otext(sf, W - 620, 66, 560, AL_R, true, 18, shd_running() ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.8f)); }      // top right: the shader builder
     if (S.msg[0] && S.t < S.msg_until) text(S.msg, 0, LIST_BOT - 6, W, AL_C, true, 20, c4(YELLOW), true);
 }
 
@@ -1111,11 +1164,12 @@ void load_titles() {
 }
 const LvTitle *lv_title(int id) { load_titles(); for (int i = 0; i < g_nlt; i++) if (g_lt[i].id == id) return &g_lt[i]; return NULL; }
 /* the metro map (tools/58) */
-struct OSt { bool ok; float x, y, s; int line; char code[8], name[48], quote[96], goal[128], w[3][40]; };
+struct OSt { bool ok; float x, y, s; int line, nb[4]; char code[16], name[48], quote[96], goal[128], w[3][40]; };
 struct OLine { char letter[4]; Col col; int ids[24], n; };
 OSt g_ost[85]; OLine g_oln[12]; int g_noln = -1;
 void load_octmap() {
     if (g_noln >= 0) return; g_noln = 0;
+    for (auto &t : g_ost) { t.ok = false; t.nb[0] = t.nb[1] = t.nb[2] = t.nb[3] = -1; }
     FILE *f = fopen("cache\\ui\\octmap.txt", "rb"); if (!f) return;
     char ln[1024];
     while (fgets(ln, sizeof ln, f)) {
@@ -1126,6 +1180,9 @@ void load_octmap() {
             snprintf(L.letter, sizeof L.letter, "%s", lt); L.col = {r / 255.0f, g / 255.0f, b / 255.0f};
             for (char *t = strtok(ids, ","); t && n < 24; t = strtok(NULL, ",")) L.ids[n++] = atoi(t);
             L.n = n; g_noln++;
+        } else if (!strncmp(ln, "lk ", 3)) {             // map neighbours (up, down, left, right)
+            int u, a, b, c, d;
+            if (sscanf(ln, "lk %d %d %d %d %d", &u, &a, &b, &c, &d) == 5 && u >= 0 && u < 85) { g_ost[u].nb[0] = a; g_ost[u].nb[1] = b; g_ost[u].nb[2] = c; g_ost[u].nb[3] = d; }
         } else if (!strncmp(ln, "st ", 3)) {
             int u, o = 0; float x, y, sc;
             if (sscanf(ln, "st %d %f %f %f %n", &u, &x, &y, &sc, &o) < 4 || u < 0 || u >= 85 || !o) continue;
@@ -1140,6 +1197,14 @@ void load_octmap() {
     fclose(f);
     for (int l = 0; l < g_noln; l++) for (int k = 0; k < g_oln[l].n; k++) { int u = g_oln[l].ids[k]; if (u >= 0 && u < 84 && g_ost[u].line < 0) g_ost[u].line = l; }
 }
+/* a station can be played once it or a map neighbour is cleared (the save's +8 value is not that: checked on the
+ * Claude save, user 2026-12-10: A04 + A05 cleared -> A03 and A06 open); Central Station always */
+bool oc_open(const Slot &s, int u) {
+    if (u == 84 || s.oc_clear[u] > 0) return true;
+    for (int k = 0; k < 4; k++) { int n = g_ost[u].nb[k]; if (n >= 0 && n < 85 && n != 84 && s.oc_clear[n] > 0) return true; }
+    return false;
+}
+Col line_col(char letter) { for (int l = 0; l < g_noln; l++) if (g_oln[l].letter[0] == letter) return g_oln[l].col; return {0.6f, 0.6f, 0.6f}; }
 /* map area: layout units (y up) -> screen */
 const float OM_CX = 478, OM_CY = 336, OM_S = 0.72f;
 float om_x(float lx) { return OM_CX + lx * OM_S; }
@@ -1179,7 +1244,7 @@ void v_tab(int t) {                                      // switch tab; the sele
     if (t == 0) S.menu_sel = S.hsec;
     else {
         load_octmap(); S.menu_sel = 84;
-        for (int r = 0; r < 84; r++) if (g_ost[r].ok && s.oc_state[r] == 3 && !s.oc_clear[r]) { S.menu_sel = r; break; }
+        for (int r = 0; r < 84; r++) if (g_ost[r].ok && oc_open(s, r) && !s.oc_clear[r]) { S.menu_sel = r; break; }
         if (!v_valid(S.menu_sel)) S.menu_sel = V_BTN0;
     }
 }
@@ -1254,7 +1319,7 @@ void draw_hero_tab(const Slot &s) {
         S.br->SetColor(on ? c4(PINK) : reached ? D2D1::ColorF(0.06f, 0.05f, 0.08f, 1) : D2D1::ColorF(1, 1, 1, 0.1f)); S.rt->FillRoundedRectangle(rr, S.br);
         if (focus) { S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(rr, S.br, 3); }
         char nm[24]; snprintf(nm, sizeof nm, reached ? "Sector %d" : "?", sc + 1);
-        otext(nm, x0, y0 - 2, x1 - x0, AL_C, true, 22, D2D1::ColorF(1, 1, 1, reached ? 1.0f : 0.45f));
+        ctext(nm, (x0 + x1) / 2, (y0 + y1) / 2, true, 22, D2D1::ColorF(1, 1, 1, reached ? 1.0f : 0.45f), true);
         bool all = reached && s.lv_state[27 + sc] == 3; for (int k = 0; k < SEC_N[sc]; k++) if (s.lv_state[SEC_FIRST[sc] - 1 + k] != 3) all = false;
         if (all) check_mark(x1 - 24, y0 + 23, 11, c4(YELLOW));
     }
@@ -1273,13 +1338,13 @@ void draw_hero_tab(const Slot &s) {
     otext("Best time", C_BEST - 10, TY0 + 6, 160, AL_C, true, 20, D2D1::ColorF(1, 1, 1, 1));
     for (int w = 0; w < 9; w++) {                        // column heads: the hero weapon and its level
         float cx = C_W0 + w * C_WS + C_WS / 2; bool un = s.wlv[w] >= 0;
-        icon_box(un ? S.weapon[w] : S.weapon_dim[w], cx, TY0 + 56, 30);
+        icon_box(un ? S.weapon[w] : S.weapon_dim[w], cx, TY0 + 66, 30);
         char lv[12]; snprintf(lv, sizeof lv, un ? "Lv%d" : "-", s.wlv[w] + 1);
-        text(lv, cx - 20, TY0 + 64, 40, AL_C, true, 12, D2D1::ColorF(1, 1, 1, un ? 0.85f : 0.35f));
+        ctext(lv, cx, TY0 + 90, true, 12, D2D1::ColorF(1, 1, 1, un ? 0.85f : 0.35f));
     }
     S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.25f));
     int sc = S.hsec, nrow = SEC_N[sc] + 2;
-    const float RY0 = TY0 + 100, RH = (TY1 - 34 - RY0) / nrow < 50 ? (TY1 - 34 - RY0) / nrow : 50;
+    const float RY0 = TY0 + 106, RH = (TY1 - 34 - RY0) / nrow < 50 ? (TY1 - 34 - RY0) / nrow : 50;
     for (int r = 0; r < nrow; r++) {
         float y = RY0 + r * RH, cy = y + RH / 2;
         S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.18f));
@@ -1294,7 +1359,7 @@ void draw_hero_tab(const Slot &s) {
         }
         bool boss = r == nrow - 1; int k = boss ? 27 + sc : SEC_FIRST[sc] - 1 + (r - 1), id = lv_id(k), st = s.lv_state[k];
         char num[8]; if (boss) snprintf(num, sizeof num, "B"); else snprintf(num, sizeof num, "%02d", id);
-        text(num, C_NUM - 19, cy - 20, 38, AL_C, true, 20, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
+        ctext(num, C_NUM, cy, true, 20, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
         const LvTitle *t = lv_title(id);
         char ti[96]; if (st <= 0) snprintf(ti, sizeof ti, "???"); else if (t) snprintf(ti, sizeof ti, "%s", t->title); else snprintf(ti, sizeof ti, boss ? "Boss %d" : "Level %d", boss ? sc + 1 : id);
         text(ti, C_TITLE, cy - 19, 210, AL_L, true, 15, D2D1::ColorF(1, 1, 1, st > 0 ? 0.95f : 0.4f));
@@ -1345,12 +1410,13 @@ void draw_octo_tab(const Slot &s) {
         if (!g_ost[u].ok) continue;
         const OSt &t = g_ost[u]; float x = om_x(t.x), y = om_y(t.y), r = (u == 84 ? 15.0f : 10.5f) * t.s;
         Col lc = t.line >= 0 ? g_oln[t.line].col : Col{0.9f, 0.9f, 0.9f};
-        bool clr = s.oc_clear[u] > 0, open = s.oc_state[u] > 0, next = s.oc_state[u] == 3 && !clr && u != 84;
-        if (S.menu_sel == u) { S.br->SetColor(c4(YELLOW)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r + 6, r + 6), S.br, 3); }
-        if (next) { S.br->SetColor(c4(YELLOW, 0.4f + 0.6f * pulse)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r + 3, r + 3), S.br, 2.5f); }
-        if (u == 84) {
-            S.br->SetColor(D2D1::ColorF(1, 1, 1, 1)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - r, y - r, x + r, y + r), 6, 6), S.br);
-            otext("CS", x - r, y - r - 1, 2 * r, AL_C, true, 15, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
+        bool clr = s.oc_clear[u] > 0, open = oc_open(s, u);
+        if (S.menu_sel == u) { S.br->SetColor(c4(YELLOW, 0.7f + 0.3f * pulse)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r + 6, r + 6), S.br, 3); }
+        if (u == 84) {                                   // Central Station: a white sign with CS
+            D2D1_ROUNDED_RECT cr = D2D1::RoundedRect(D2D1::RectF(x - r - 4, y - r + 2, x + r + 4, y + r - 2), 7, 7);
+            S.br->SetColor(D2D1::ColorF(1, 1, 1, 1)); S.rt->FillRoundedRectangle(cr, S.br);
+            S.br->SetColor(c4(PURPLE)); S.rt->DrawRoundedRectangle(cr, S.br, 3);
+            ctext("CS", x, y, true, 16, c4(PURPLE));
             continue;
         }
         S.br->SetColor(clr ? c4(lc) : open ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(0.22f, 0.24f, 0.28f, 1)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r, r), S.br);
@@ -1366,21 +1432,24 @@ void draw_octo_tab(const Slot &s) {
         if (chk) check_mark(lx + 8, ly, 7, D2D1::ColorF(1, 1, 1, 1));
         text(lab, lx + 22, ly - 12, 140, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.75f)); lx += 30 + tw(lab, false, 13) + 18;
     };
-    leg(c4(INKS[2]), true, "cleared"); leg(D2D1::ColorF(1, 1, 1, 1), false, "open"); leg(D2D1::ColorF(0.22f, 0.24f, 0.28f, 1), false, "locked");
-    S.br->SetColor(c4(YELLOW)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(lx + 8, ly), 8, 8), S.br, 2.5f); text("next to play", lx + 22, ly - 12, 140, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.75f)); lx += 30 + tw("next to play", false, 13) + 18;
+    leg(c4(INKS[2]), true, "cleared"); leg(D2D1::ColorF(1, 1, 1, 1), false, "can play"); leg(D2D1::ColorF(0.22f, 0.24f, 0.28f, 1), false, "locked");
     icon_box(S.cake, lx + 8, ly, 22); text("mem cake", lx + 22, ly - 12, 140, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.75f));
     /* right column: the chosen station, then the 100 % tracker */
     const float RX = 918, RW = VX + VW - 22 - 918;
     int u = S.menu_sel < 85 && g_noln > 0 && g_ost[S.menu_sel].ok ? S.menu_sel : -1;
     if (u >= 0) {
         const OSt &t = g_ost[u]; Col lc = t.line >= 0 ? g_oln[t.line].col : Col{1, 1, 1};
-        S.br->SetColor(c4(lc)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(RX, 88, RX + 70, 122), 10, 10), S.br);
-        otext(t.code, RX, 84, 70, AL_C, true, 22, D2D1::ColorF(1, 1, 1, 1));
-        float nh = wtext(t.name, RX + 80, 86, RW - 80, true, 19, D2D1::ColorF(1, 1, 1, 1));
-        float y = 86 + (nh > 40 ? nh : 40) + 8;
+        (void)lc; float px = RX;
+        char cs[16]; snprintf(cs, sizeof cs, "%s", t.code);
+        for (char *c = strtok(cs, "/"); c; c = strtok(NULL, "/")) {      // a transfer station: one pill per line
+            S.br->SetColor(c4(u == 84 ? PURPLE : line_col(c[0]))); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px, 86, px + 66, 120), 10, 10), S.br);
+            ctext(c, px + 33, 103, true, 22, D2D1::ColorF(1, 1, 1, 1), true); px += 72;
+        }
+        float nh = wtext(t.name, RX, 128, RW, true, 19, D2D1::ColorF(1, 1, 1, 1));
+        float y = 128 + nh + 6;
         if (t.quote[0]) y += wtext(t.quote, RX, y, RW, false, 14, D2D1::ColorF(1, 1, 1, 0.65f)) + 4;
         if (t.goal[0]) y += wtext(t.goal, RX, y, RW, false, 15, D2D1::ColorF(1, 1, 1, 0.9f)) + 10;
-        const char *st = s.oc_clear[u] > 0 ? "Cleared" : s.oc_state[u] == 3 ? "Open: next to play" : s.oc_state[u] > 0 ? "Open" : "Locked";
+        const char *st = s.oc_clear[u] > 0 ? "Cleared" : oc_open(s, u) ? "Can play" : "Locked";
         otext(st, RX, y, RW, AL_L, true, 18, s.oc_clear[u] > 0 ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.85f)); y += 28;
         if (u != 84) { text(s.oc_cake[u] > 0 ? "Mem cake: got it" : "Mem cake: not yet", RX, y, RW, AL_L, false, 15, D2D1::ColorF(1, 1, 1, 0.8f)); if (s.oc_cake[u] > 0) icon_box(S.cake, RX + RW - 20, y + 10, 24); y += 26; }
         int nw = 0; for (int k = 0; k < 3; k++) if (t.w[k][0] && strcmp(t.w[k], "none")) nw++;
@@ -1408,10 +1477,11 @@ void draw_menu() {
         D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, TAB_Y, x0 + TAB_W, TAB_Y + TAB_H), 20, 20);
         S.br->SetColor(S.vtab == t ? c4(tc[t]) : c4(tc[t], 0.2f)); S.rt->FillRoundedRectangle(tr, S.br);
         Comp c = t ? comp_octo(s) : comp_hero(s);
-        if (c.beaten) ribbon(x0 + 22, TAB_Y + 18, 12, tc[t], comp_full(c), false);
-        otext(tn[t], x0 + 30, TAB_Y - 3, TAB_W - 40, AL_C, true, 22, D2D1::ColorF(1, 1, 1, S.vtab == t ? 1.0f : 0.6f));
+        if (c.beaten) ribbon(x0 + 24, TAB_Y + 18, 12, tc[t], comp_full(c), false);
+        ctext(tn[t], x0 + TAB_W / 2, TAB_Y + TAB_H / 2, true, 22, D2D1::ColorF(1, 1, 1, S.vtab == t ? 1.0f : 0.6f), true);
     }
-    text(S.pad ? "LB / RB" : "Q / E", TAB0_X - 90, TAB_Y + 9, 80, AL_R, false, 14, D2D1::ColorF(1, 1, 1, 0.5f));
+    prompt("keyboard_q", "xbox_lb", NULL, TAB0_X - 46, TAB_Y + TAB_H / 2, 38, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    prompt("keyboard_e", "xbox_rb", NULL, TAB0_X + 2 * TAB_W + 14 + 8, TAB_Y + TAB_H / 2, 38, 14, D2D1::ColorF(1, 1, 1, 0.9f));
     if (!s.prog) otext("No game data in this save yet (progress.bin): play it once.", 80, 300, 800, AL_L, true, 22, c4(YELLOW));
     else if (S.vtab == 0) draw_hero_tab(s); else draw_octo_tab(s);
     /* the start buttons */
@@ -1422,10 +1492,12 @@ void draw_menu() {
         D2D1_ROUNDED_RECT br = D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), 25, 25);
         S.br->SetColor(on ? (ok ? c4(PINK) : D2D1::ColorF(0.35f, 0.33f, 0.38f, 1)) : D2D1::ColorF(0.17f, 0.13f, 0.23f, 1)); S.rt->FillRoundedRectangle(br, S.br);
         if (on) { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.75f)); S.rt->DrawRoundedRectangle(br, S.br, 3); }
-        otext(MENU_LAB[i], x0, y0 - 6, x1 - x0, AL_C, true, 26, D2D1::ColorF(1, 1, 1, ok ? 1.0f : 0.35f));
+        ctext(MENU_LAB[i], (x0 + x1) / 2, (y0 + y1) / 2, true, 26, D2D1::ColorF(1, 1, 1, ok ? 1.0f : 0.35f), true);
     }
     const char *why = S.menu_sel >= V_BTN0 ? start_block(s, S.menu_sel - V_BTN0) : NULL;
-    text(why ? why : S.pad ? "A: start    B: close" : "Enter / click: start    Esc / right-click: close", 0, BT_Y + BT_H + 4, W, AL_C, false, 16, why ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.6f));
+    if (why) text(why, 0, BT_Y + BT_H + 4, W, AL_C, false, 16, c4(YELLOW));
+    else { float hx = W / 2 - 170; hx = prompt("keyboard_enter,mouse_left", "xbox_button_color_a", "Start", hx, BT_Y + BT_H + 18, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+           prompt("keyboard_escape,mouse_right", "xbox_button_color_b", "Close", hx, BT_Y + BT_H + 18, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f)); }
 }
 void back() {
     if (S.chosen_at >= 0) return;
@@ -1471,7 +1543,6 @@ void poll_pad(double now) {
         if (down & 0x0020) mm_choose(MM_SHD);
         prev = b; return;
     }
-    if ((down & 0x0020) && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; prev = b; return; }      // View (Back): the shader panel
     if (S.menu) {                                        // the visualizer: d-pad / stick move, A start, B close
         static int pdir;
         int dir = (st.buttons & 1) || st.ly > 16000 ? 1 : (st.buttons & 2) || st.ly < -16000 ? 2 : (st.buttons & 4) || st.lx < -16000 ? 3 : (st.buttons & 8) || st.lx > 16000 ? 4 : 0;
@@ -1520,7 +1591,6 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (w == 'H') mm_choose(MM_SHD);
             return 0;
         }
-        if (w == 'H' && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; return 0; }
         if (S.menu) {                                    // the start menu
             if (w == VK_UP || w == 'W') v_move(0, -1);
             else if (w == VK_DOWN || w == 'S') v_move(0, 1);
@@ -1553,7 +1623,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) shd_activate(r); else if (x < SP_X || x > SP_X + SP_W || y < SP_Y || y > SP_Y + SP_H) G.open = 0; return 0; }
         if (S.panel) { S.panel = 0; return 0; }
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) mm_choose(r); return 0; }
-        if (y > 60 && y < 108 && x > W - 420 && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; return 0; }      // the status at the top right
+        { float a, b2, c, d; if (S.screen == 1 && !S.menu && S.chosen_at < 0 && details_rect(S.sel, &a, &b2, &c, &d) && x >= a && x < c && y >= b2 && y < d) { kettle_start(); return 0; } }      // the card's Details button
         if (S.menu) { int r = v_at(x, y), tb = tab_at(x, y); if (tb >= 0) v_tab(tb); else if (r >= V_BTN0) menu_choose(r - V_BTN0); else if (r >= 0) { S.menu_sel = r; if (!S.vtab) S.hsec = r; } else if (x < VX || x > VX + VW || y < VY || y > VY + VH) S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
     case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
