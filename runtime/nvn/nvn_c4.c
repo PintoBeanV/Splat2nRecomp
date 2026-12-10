@@ -93,7 +93,7 @@ int nvn_c4_draw_texture_gl(unsigned tex, unsigned smp, const NvnC4DrawTexture *w
     if (!p_DrawTextureNV || !p_GetTextureParameteriv || !p_GetTextureLevelParameteriv) {
         printf("nvn: stopping: nvnCommandBufferDrawTexture needs GL_NV_draw_texture and OpenGL 4.5, which this driver lacks\n");
         fflush(stdout);
-        ExitProcess(6);
+        { void report_and_exit(int code); report_and_exit(6); }
     }
     p_GetTextureParameteriv(tex, 0x1006 /* TEXTURE_TARGET */, &target);
     if (target != GL_TEXTURE_2D && target != 0x84F5 /* TEXTURE_RECTANGLE */) return 0;

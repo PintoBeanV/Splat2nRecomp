@@ -70,7 +70,9 @@ static PFN_vkGetDeviceFaultInfoEXT vkGetDeviceFaultInfoEXT;
 static PFN_vkCmdSetCheckpointNV vkCmdSetCheckpointNV;
 static PFN_vkGetQueueCheckpointDataNV vkGetQueueCheckpointDataNV;
 static void vkd_fail(const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt); printf("nvn_vk: FATAL: "); vprintf(fmt, ap); printf("\n"); va_end(ap); fflush(stdout); ExitProcess(6);
+    va_list ap; va_start(ap, fmt); char fm[600]; vsnprintf(fm, sizeof fm, fmt, ap); va_end(ap); printf("nvn_vk: FATAL: %s\n", fm); fflush(stdout);
+    { void rt_warn(const char *chan, const char *fmt, ...); rt_warn("gfx", "FATAL: %s", fm); }      /* 2026-12-09: in summary.log too; report_and_exit drains the stdout pipe (ExitProcess lost the line: an Octo mission "vanished" with exit code 6 and no message) */
+    { void report_and_exit(int code); report_and_exit(6); }
 }
 #define DBG_ASSERT(c, ...) do { if (D.debug && !(c)) vkd_fail(__VA_ARGS__); } while (0)
 /* Session 11: the pipeline-library mode. SSBU_VK_GPL wins (0 = whole pipelines, the path before session 9; 1 = a library per
