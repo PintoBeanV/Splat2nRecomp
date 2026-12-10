@@ -200,7 +200,28 @@ static void player_calc_hook(Ctx *c) {
     if (g_ink_refills++ == 0) { printf("splat_cheat: infinite ink active (player %llx, tank %llx)\n", (unsigned long long)pl, (unsigned long long)ink); fflush(stdout); }
 }
 
+/* 2026-12-09 TEST (SPLAT_ATKTAP_LOG=1): the audio output tap's callback (f_7101884bb4 via vtable +0x48, from the ring loop
+ * f_71018847cc): calls per second and the step (x4 = samples per call, x2 = channels). Why aal::LowPrioWorkerThread uses a core. */
+static void (*g_tap_orig)(Ctx *c);
+static void tap_hook(Ctx *c) {
+    static LONG64 n, t0, sum; static LARGE_INTEGER fq; LARGE_INTEGER now; QueryPerformanceCounter(&now); if (!fq.QuadPart) { QueryPerformanceFrequency(&fq); t0 = now.QuadPart; }
+    n++; sum += (LONG64)(uint32_t)c->x[4];
+    if (now.QuadPart - t0 > 2 * fq.QuadPart) { printf("splat_atktap: %lld calls in 2 s, samples per call avg %.1f (last x2 %llu x4 %llu x5 %llu x6 %llu)\n", n, n ? (double)sum / n : 0.0, (unsigned long long)c->x[2], (unsigned long long)(uint32_t)c->x[4], (unsigned long long)c->x[5], (unsigned long long)c->x[6]); fflush(stdout); n = sum = 0; t0 = now.QuadPart; }
+    {   static int once; if (once++ == 5) {      /* the ring loop's object: a callee-saved register of f_71018847cc; fields +0xa0 slots, +0xa8 write, +0xb0 read, +0xb8 step */
+            for (int r = 19; r <= 28; r++) { uint64_t p = c->x[r]; MEMORY_BASIC_INFORMATION mi;
+                if (p < 0x10000 || !VirtualQuery((void *)(uintptr_t)(p + 0xa0), &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
+                printf("splat_atktap: x%d=%llx  +0x88 %d  +0xa0 %u  +0xa8 %u  +0xb0 %u  +0xb8 %u  +0xc4 %u\n", r, (unsigned long long)p, *(int *)(uintptr_t)(p + 0x88), *(uint32_t *)(uintptr_t)(p + 0xa0), *(uint32_t *)(uintptr_t)(p + 0xa8), *(uint32_t *)(uintptr_t)(p + 0xb0), *(uint32_t *)(uintptr_t)(p + 0xb8), *(uint32_t *)(uintptr_t)(p + 0xc4)); }
+            printf("splat_atktap: x0 %llx x1 %llx x2 %llx x3 %llu x4 %llu\n", (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3], (unsigned long long)c->x[4]); fflush(stdout); } }
+    g_tap_orig(c);
+}
+static void (*g_tapw_orig)(Ctx *c);
+static void tapw_hook(Ctx *c) {      /* TEST: the stereo tap writer f_7101883db8 (args in w0..w5) */
+    static int n; if (n++ < 12) { printf("splat_atktap: writer x0 %llx w1? %llx w2 %u x3 %llx x4 %llu w5 %u\n", (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned)c->x[2], (unsigned long long)c->x[3], (unsigned long long)c->x[4], (unsigned)c->x[5]); fflush(stdout); }
+    g_tapw_orig(c);
+}
 void splat2_cheats_init(void) {
+    if (getenv("SPLAT_ATKTAP_LOG") && atoi(getenv("SPLAT_ATKTAP_LOG"))) { g_tapw_orig = rt_hook_indirect(0x7101883db8ull, tapw_hook); printf("splat_atktap: writer hook %s\n", g_tapw_orig ? "on" : "NOT found"); }
+    if (getenv("SPLAT_ATKTAP_LOG") && atoi(getenv("SPLAT_ATKTAP_LOG"))) { g_tap_orig = rt_hook_indirect(0x7101884bb4ull, tap_hook); printf("splat_atktap: hook %s\n", g_tap_orig ? "on" : "NOT found"); }
     const char *e = getenv("SPLAT_INFINK");
     g_inf_ink = e && atoi(e) != 0;
     e = getenv("SPLAT_INFEGGS");

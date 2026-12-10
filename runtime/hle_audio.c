@@ -96,7 +96,8 @@ static Mix *mix_get(uint64_t key, int create) {
     if (!create || g_nmix >= 16) return NULL;
     Mix *m = &g_mix[g_nmix++]; memset(m, 0, sizeof *m); m->key = key; return m;
 }
-typedef struct { uint64_t key, mix; int used, on, n, primed; int8_t in[MCH], out[MCH]; int32_t *send, *ret; int cap, sh, sn, rh, rn; } Aux;      /* primed: the return ring held 2 frames once (the game's effect answers a frame or two late) */
+typedef struct { uint64_t key, mix; int used, on, n, primed; int8_t in[MCH], out[MCH]; int32_t *send, *ret; int cap, sh, sn, rh, rn;     int size;                                         /* the ring size the game gave, in samples */
+} Aux;      /* primed: the return ring held 2 frames once (the game's effect answers a frame or two late) */
 static Aux g_aux[8]; static int g_naux;
 static Aux *aux_get(uint64_t key, int create) {
     for (int i = 0; i < g_naux; i++) if (g_aux[i].key == key) return &g_aux[i];
@@ -564,6 +565,7 @@ static void aux_add(Ctx *c) {                         /* (config, Aux *, mix, vo
     Aux *a = aux_get(A1, 1);
     if (a) {
         a->used = 1; a->mix = A2; a->on = 0;
+        a->size = (int)(A5 / 4);                      /* the game's ring size in samples (GetAuxSampleCount) */
         int cap = (int)(A5 / 4); if (cap < 4096) cap = 4096; if (cap > 1 << 20) cap = 1 << 20;
         if (cap != a->cap) { free(a->send); free(a->ret); a->send = calloc((size_t)cap, 4); a->ret = calloc((size_t)cap, 4); a->cap = cap; }
         a->sh = a->sn = a->rh = a->rn = 0;
@@ -596,6 +598,7 @@ static void aux_read(Ctx *c) {                        /* ReadAuxSendBuffer(aux, 
     if (alog_on()) {      /* 2026-12-09 (CPU check): the game's aux reads per second */
         static LONG64 calls, zero, wsum, gsum, t0; static LARGE_INTEGER fq; LARGE_INTEGER now; QueryPerformanceCounter(&now); if (!fq.QuadPart) { QueryPerformanceFrequency(&fq); t0 = now.QuadPart; }
         calls++; zero += got == 0; wsum += want; gsum += got;
+        { static int nl; if (nl++ < 3) rt_log("audio", "aux read from %llx (caller lr): want %d got %d", (unsigned long long)c->x[30], want, got); }
         if (now.QuadPart - t0 > 5 * fq.QuadPart) { rt_log("audio", "aux reads in 5 s: %lld calls (%lld got nothing), asked %lld samples, got %lld; thread %lu", calls, zero, wsum, gsum, GetCurrentThreadId()); calls = zero = wsum = gsum = 0; t0 = now.QuadPart; }
     }
     RET(got);
@@ -609,7 +612,19 @@ static void aux_write(Ctx *c) {                       /* WriteAuxReturnBuffer(au
     RET(put);
 }
 static void aux_rate(Ctx *c) { RET(g_rate); }
-static void aux_count(Ctx *c) { RET(g_frame); }
+/* GetAuxSampleCount(aux): what its ring buffer holds, in WHOLE frames of all its channels (buffer / (channels x frame)
+ * frames x channels x frame). The game reads with that count (ReadAuxSendBuffer returns what is there) and divides it by its
+ * own "frames in the buffer" x channels to get its processing chunk (Splatoon 2: 32 KB ring, 6 channels -> 5 frames, 7200
+ * samples -> chunks of 240). 2026-12-09: it returned 240 (then 1440): the game's output tap (nn::atk) got 24 / 48-sample
+ * chunks, its ring writer and reader disagreed on the ring size, and the reader (f_71018847cc) looped around the ring
+ * forever: one core busy all the time (aal::LowPrioWorkerThread), effects fed in wrong pieces. 0 before its channels are
+ * set (SetAuxInputOutput comes after the enable). */
+static void aux_count(Ctx *c) {
+    AcquireSRWLockShared(&g_lock); Aux *a = aux_get(A0, 0); int ch = a && a->n > 0 ? a->n : 0, cap = a ? a->size : 0; ReleaseSRWLockShared(&g_lock);
+    int per = ch * g_frame, frames = per > 0 ? cap / per : 0; if (per > 0 && frames < 1) frames = 1;
+    if (alog_on()) { static int nl; if (nl++ < 3) rt_log("audio", "GetAuxSampleCount(%llx): %d channels, buffer %d samples -> %d frames, %d", (unsigned long long)A0, ch, cap, frames, frames * per); }
+    RET(frames * per);
+}
 
 /* ---------------------------------------------------------------- sinks, devices, performance */
 static void circ_read(Ctx *c) { RET(0); }

@@ -209,6 +209,14 @@ size_t tex_bl_offset(int x, int y, int z, int wbytes, int hrows, int bh_log2, in
 /* Copies a row of wbytes between linear memory and a GOB row; 16-byte runs are contiguous in a GOB. */
 static void bl_row(uint8_t *lin, uint8_t *bl, int wbytes, int y, size_t block, int to_linear) {
     int x = 0;
+    {   /* 2026-12-09 (upload dips: a 32 MB texture took 125-240 ms): whole 64-byte GOB rows as four fixed 16-byte copies
+         * (one vector move each) instead of a memcpy call per 16 bytes. The runs sit at +0, +32, +256, +288 of the row. */
+        size_t r = (size_t)(((y & 6) << 5) | ((y & 1) << 4));
+        if (to_linear) for (; x + 64 <= wbytes; x += 64) { const uint8_t *g = bl + (size_t)(x >> 6) * block + r; uint8_t *o = lin + x;
+            memcpy(o, g, 16); memcpy(o + 16, g + 32, 16); memcpy(o + 32, g + 256, 16); memcpy(o + 48, g + 288, 16); }
+        else for (; x + 64 <= wbytes; x += 64) { uint8_t *g = bl + (size_t)(x >> 6) * block + r; const uint8_t *o = lin + x;
+            memcpy(g, o, 16); memcpy(g + 32, o + 16, 16); memcpy(g + 256, o + 32, 16); memcpy(g + 288, o + 48, 16); }
+    }
     while (x < wbytes) {
         int n = 16 - (x & 15);
         if (n > wbytes - x) n = wbytes - x;

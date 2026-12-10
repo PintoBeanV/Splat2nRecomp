@@ -552,7 +552,7 @@ static void cp_start(void) {
  * the leaf function, and the nearest game function on the stack. dip_frame asks for a frame's samples (nvn_dip_prof) when
  * the "game" part of a dip is big. SPLAT_DIPPROF=0: off. Guest names: SPLAT_FUNC_NAMES (';' list of tsv files: address,
  * name in the first two columns; later files win), default analysis/ghidra_main_functions.tsv;analysis/names_main.tsv. */
-typedef struct { LONG64 t; uint64_t leaf, guest; uint32_t cyc; uint16_t thr; uint8_t kind; } DpSmp;      /* cyc: the thread's CPU cycles since its previous sample / 1024 */      /* kind 0 game code, 1 our code, 2 waiting */
+typedef struct { LONG64 t; uint64_t leaf, guest, guest2; uint32_t cyc; uint16_t thr; uint8_t kind; } DpSmp;      /* cyc: the thread's CPU cycles since its previous sample / 1024 */      /* kind 0 game code, 1 our code, 2 waiting */
 #define DP_RING (1 << 18)
 static DpSmp *g_dps; static volatile LONG64 g_dps_n;
 static struct { DWORD tid; HANDLE h; ULONG64 cyc; } g_dp_thr[CP_THR]; static int g_dp_nthr;
@@ -633,7 +633,7 @@ static DWORD WINAPI dp_main(void *arg) {
             uint64_t g0 = k < n ? cp_guest(pcs[k]) : 0;
             if (!os) s.kind = g0 ? 0 : 1;
             s.leaf = g0 ? g0 | 1ULL << 63 : k < n ? pcs[k] : 0;
-            for (int q = k + (g0 ? 1 : 0); q < n; q++) { uint64_t g = cp_guest(pcs[q]); if (g) { s.guest = g; break; } }      /* the game function it is working for (the caller) */
+            for (int q = k + (g0 ? 1 : 0); q < n; q++) { uint64_t g = cp_guest(pcs[q]); if (g && g != g0) { if (!s.guest) s.guest = g; else if (g != s.guest) { s.guest2 = g; break; } } }      /* the game functions it is working for (two callers) */
             LONG64 i = g_dps_n; g_dps[i & (DP_RING - 1)] = s; g_dps_n = i + 1;
         }
         Sleep(1);
@@ -660,7 +660,7 @@ static void dp_label(uint64_t key, char *out, size_t n) {      /* a sample key a
     if (key >> 63) { uint64_t a = key & ~(1ULL << 63); const char *nm = dp_guest_name(a); if (nm) snprintf(out, n, "%.70s (f_%llx)", nm, (unsigned long long)a); else snprintf(out, n, "f_%llx", (unsigned long long)a); return; }
     cp_name(key, out, n);
 }
-typedef struct { uint64_t leaf, guest; int kind, n; } DpRow;
+typedef struct { uint64_t leaf, guest, guest2; int kind, n; } DpRow;
 static int dp_row_cmp(const void *a, const void *b) { return ((const DpRow *)b)->n - ((const DpRow *)a)->n; }
 /* The samples between two QPC times, as text for a dip line: the three threads that RAN the most (share of the frame's
  * ~1 ms ticks, with their top two functions: game functions by name, "<- caller" = the game function it works for), then
@@ -688,16 +688,16 @@ int nvn_dip_prof(LONG64 t0, LONG64 t1, char *out, int cap) {
             const DpSmp *s = &g_dps[i & (DP_RING - 1)];
             if (s->t < t0) break; if (s->t > t1 || s->thr != bt || s->kind == 2) continue;
             tot++;
-            int r; for (r = 0; r < nt && !(tr[r].leaf == s->leaf && tr[r].guest == s->guest); r++) {}
-            if (r == nt && nt < 512) { tr[nt].leaf = s->leaf; tr[nt].guest = s->guest; tr[nt].kind = s->kind; tr[nt].n = 0; nt++; }
+            int r; for (r = 0; r < nt && !(tr[r].leaf == s->leaf && tr[r].guest == s->guest && tr[r].guest2 == s->guest2); r++) {}
+            if (r == nt && nt < 512) { tr[nt].leaf = s->leaf; tr[nt].guest = s->guest; tr[nt].guest2 = s->guest2; tr[nt].kind = s->kind; tr[nt].n = 0; nt++; }
             if (r < nt) tr[r].n++;
         }
         qsort(tr, (size_t)nt, sizeof *tr, dp_row_cmp);
         char tb[64]; const char *tn = wd_tname(g_dp_thr[bt].tid, tb, sizeof tb);
         o += snprintf(out + o, (size_t)(cap - o), " [%.28s %.0f%%:", tn, 100.0 * cpu[bt] / span);
         for (int r = 0; r < nt && r < 2 && o < cap - 260; r++) {
-            char a[110], b[110]; dp_label(tr[r].leaf, a, sizeof a); dp_label(tr[r].guest ? tr[r].guest | 1ULL << 63 : 0, b, sizeof b);
-            o += snprintf(out + o, (size_t)(cap - o), " %d%% %s%s%s;", 100 * tr[r].n / (tot ? tot : 1), a, tr[r].guest ? " <- " : "", tr[r].guest ? b : "");
+            char a[110], b[110], b2[110]; dp_label(tr[r].leaf, a, sizeof a); dp_label(tr[r].guest ? tr[r].guest | 1ULL << 63 : 0, b, sizeof b); dp_label(tr[r].guest2 ? tr[r].guest2 | 1ULL << 63 : 0, b2, sizeof b2);
+            o += snprintf(out + o, (size_t)(cap - o), " %d%% %s%s%s%s%s;", 100 * tr[r].n / (tot ? tot : 1), a, tr[r].guest ? " <- " : "", tr[r].guest ? b : "", tr[r].guest2 ? " <- " : "", tr[r].guest2 ? b2 : "");
         }
         o += snprintf(out + o, (size_t)(cap - o), "]");
         cpu[bt] = 0; shown++;

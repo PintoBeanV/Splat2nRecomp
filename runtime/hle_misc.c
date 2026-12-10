@@ -100,7 +100,36 @@ static void c_aesimpl_init(Ctx *c) {                     /* (this, const void *k
     if (A2 == 16) memcpy(P(0), P(1), 16);
     else rt_warn("crypto", "AesImpl<16>::Initialize key size %llu", (unsigned long long)A2);
 }
+/* 2026-12-09 (Plaza start freeze, dip report): one block per call made, used and destroyed a BCrypt key each time (the
+ * game's CMAC over its data = thousands of key schedules). Now AES-NI with the expanded key kept per thread (BCrypt stays
+ * as the fallback on CPUs without AES-NI). */
+#include <wmmintrin.h>
+#include <intrin.h>
+#define AESX(k, r) __attribute__((target("aes,sse2"))) static __m128i aesx_##r(__m128i k) { __m128i t = _mm_aeskeygenassist_si128(k, r); t = _mm_shuffle_epi32(t, 0xff); k = _mm_xor_si128(k, _mm_slli_si128(k, 4)); k = _mm_xor_si128(k, _mm_slli_si128(k, 4)); k = _mm_xor_si128(k, _mm_slli_si128(k, 4)); return _mm_xor_si128(k, t); }
+AESX(k, 0x01) AESX(k, 0x02) AESX(k, 0x04) AESX(k, 0x08) AESX(k, 0x10) AESX(k, 0x20) AESX(k, 0x40) AESX(k, 0x80) AESX(k, 0x1b) AESX(k, 0x36)
+__attribute__((target("aes,sse2"))) static int aesni_enc(const uint8_t *key, const uint8_t *in, uint8_t *out) {
+    static __declspec(thread) uint8_t last[16]; static __declspec(thread) __m128i rk[11]; static __declspec(thread) int have;
+    if (!have || memcmp(last, key, 16)) {
+        rk[0] = _mm_loadu_si128((const __m128i *)key);
+        rk[1] = aesx_0x01(rk[0]); rk[2] = aesx_0x02(rk[1]); rk[3] = aesx_0x04(rk[2]); rk[4] = aesx_0x08(rk[3]); rk[5] = aesx_0x10(rk[4]);
+        rk[6] = aesx_0x20(rk[5]); rk[7] = aesx_0x40(rk[6]); rk[8] = aesx_0x80(rk[7]); rk[9] = aesx_0x1b(rk[8]); rk[10] = aesx_0x36(rk[9]);
+        memcpy(last, key, 16); have = 1;
+    }
+    __m128i x = _mm_xor_si128(_mm_loadu_si128((const __m128i *)in), rk[0]);
+    for (int r = 1; r < 10; r++) x = _mm_aesenc_si128(x, rk[r]);
+    _mm_storeu_si128((__m128i *)out, _mm_aesenclast_si128(x, rk[10]));
+    return 1;
+}
+static int aesni_ok(void) { static int ok = -1; if (ok < 0) { int r[4]; __cpuid(r, 1); ok = (r[2] >> 25) & 1; if (getenv("SPLAT_AES_BCRYPT")) ok = 0;
+        if (ok) {      /* FIPS-197 C.1: a wrong result keeps BCrypt */
+            static const uint8_t k[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}, p[16] = {0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff},
+                                 want[16] = {0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a};
+            uint8_t o[16]; aesni_enc(k, p, o); if (memcmp(o, want, 16)) { ok = 0; rt_warn("crypto", "AES-NI self-test failed: BCrypt is used"); }
+            uint8_t k2[16]; memset(k2, 0, 16); aesni_enc(k2, p, o);      /* (forget the test key) */
+        } } return ok; }
 static void c_aesimpl_enc(Ctx *c) {                      /* (this, void *dst, size_t dstSize, const void *src, size_t srcSize) */
+    if (A2 >= 16 && A4 >= 16 && aesni_ok()) { uint8_t tmp[16]; aesni_enc((const uint8_t *)P(0), (const uint8_t *)P(3), tmp); memcpy(P(1), tmp, 16); goto dumped; }
+    {
     static BCRYPT_ALG_HANDLE alg;
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     BOOL pending;
@@ -115,6 +144,8 @@ static void c_aesimpl_enc(Ctx *c) {                      /* (this, void *dst, si
         BCryptEncrypt(k, (PUCHAR)P(3), 16, NULL, NULL, 0, (PUCHAR)P(1), 16, &out, 0);
         BCryptDestroyKey(k);
     }
+    }
+dumped:
     {   /* TEST: SPLAT_CRYPTO_DUMP=1: every block (key, in, out) appended to logs\crypto\aesimpl.bin */
         static int dump = -1; static FILE *f; static SRWLOCK l = SRWLOCK_INIT;
         if (dump < 0) dump = getenv("SPLAT_CRYPTO_DUMP") && atoi(getenv("SPLAT_CRYPTO_DUMP"));
