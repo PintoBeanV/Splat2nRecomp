@@ -3446,7 +3446,23 @@ static DWORD WINAPI prep_main(void *arg) {
         snprintf(mk, sizeof mk, "marker %s", g_prep_marker);
         EnterCriticalSection(&g_sh_lock);
         FILE *df = fopen(vkc_file("area_done.txt"), "rb");
-        if (df && fgets(ln, sizeof ln, df)) { ln[strcspn(ln, "\r\n")] = 0; ok = !strcmp(ln, mk); }
+        char first[300] = "";
+        if (df && fgets(ln, sizeof ln, df)) { ln[strcspn(ln, "\r\n")] = 0; ok = !strcmp(ln, mk); snprintf(first, sizeof first, "%s", ln); }
+        if (!ok) {      /* 2026-12-10: a run with another marker (e.g. a test at another render scale) used to wipe the list for
+                         * good; the list of each marker is now kept as area_done_<hash of its marker>.txt and comes back */
+            char cur[300], keep[300];
+            snprintf(cur, sizeof cur, "%s", vkc_file("area_done.txt"));
+            if (df) { fclose(df); df = NULL; }
+            if (!strncmp(first, "marker ", 7)) {
+                snprintf(keep, sizeof keep, "%s/area_done_%016llx.txt", vkc_dir(), (unsigned long long)fnv(0xcbf29ce484222325ULL, first, strlen(first)));
+                CopyFileA(cur, keep, FALSE);
+            }
+            snprintf(keep, sizeof keep, "%s/area_done_%016llx.txt", vkc_dir(), (unsigned long long)fnv(0xcbf29ce484222325ULL, mk, strlen(mk)));
+            if (GetFileAttributesA(keep) != INVALID_FILE_ATTRIBUTES && CopyFileA(keep, cur, FALSE) && (df = fopen(cur, "rb")) && fgets(ln, sizeof ln, df)) {
+                ln[strcspn(ln, "\r\n")] = 0; ok = !strcmp(ln, mk);
+                if (ok) printf("nvn_vk_prep: the finished-container list of this marker came back from %s\n", keep);
+            }
+        }
         while (ok && df && fgets(ln, sizeof ln, df)) { ln[strcspn(ln, "\r\n")] = 0; for (int i = 0; i < g_prep_nfiles; i++) if (!strcmp(ln, g_prep_file[i].name)) { g_prep_file[i].done = 1; nd++; break; } }
         if (df) fclose(df);
         if (!ok) { df = fopen(vkc_file("area_done.txt"), "wb"); if (df) { fprintf(df, "%s\n", mk); fclose(df); } }      /* another GPU, driver or version: the list starts again */
