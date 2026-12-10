@@ -167,7 +167,11 @@ struct Slot {
     FILETIME mtime = {0, 0};
     char stat[ST_N][24] = {};                          // see STAT_KEY ("" = unknown)
     int splash = 0; Col ink = {1, 1, 1}; float tilt = 0;
+    /* the visualizer (launcher, 2026-12-10), from progress.bin: Hero levels 1..27 = [0..26], bosses 101..105 = [27..31] */
+    bool prog = false; int lv_state[32] = {}, lv_pick[32] = {}, lv_best[32][9] = {}, wlv[9] = {}, sard_now = -1;
 };
+int lv_index(int id) { return id >= 1 && id <= 27 ? id - 1 : id >= 101 && id <= 105 ? 27 + id - 101 : -1; }
+int lv_id(int k) { return k < 27 ? k + 1 : 101 + k - 27; }
 /* saves\<slot>\summary.txt keys. weapons = 9 digits, 1 = unlocked (WEAPON_TEX order); last = canyon | metro (the mode
  * played last: its trackers are on the small card, both modes on the selected one) */
 enum { ST_LEVEL, ST_WEAPONS, ST_LAST, ST_KETTLES, ST_ZAPFISH, ST_SCROLLS, ST_SARDINIUM, ST_EGGS, ST_STATIONS, ST_CAKES, ST_THANGS, ST_CQ, ST_OPEN };
@@ -206,6 +210,18 @@ void read_progress(Slot &s) {
     static unsigned char d[0x88d50]; size_t n = fread(d, 1, sizeof d, f); fclose(f);
     if (n != sizeof d) return;
     auto u32 = [&](size_t o) { int v; memcpy(&v, d + o, 4); return v; };
+    /* for the visualizer: every level record (state, pickups, best time per weapon at +0x18 + 4w, -1 none), the weapon
+     * levels (i32 per weapon from 0x3cb4c, -1 locked; analysis/save_fields.md) */
+    s.prog = true;
+    for (int k = 0; k < 32; k++) { s.lv_state[k] = 0; s.lv_pick[k] = 0; for (int w = 0; w < 9; w++) s.lv_best[k][w] = -1; }
+    for (int r = 0; r < 128; r++) {
+        size_t o = 0x3ad48 + (size_t)r * 0x3c; int k = lv_index(u32(o));
+        if (k < 0) continue;
+        s.lv_state[k] = u32(o + 4); s.lv_pick[k] = u32(o + 8);
+        for (int w = 0; w < 9; w++) s.lv_best[k][w] = u32(o + 0x18 + 4 * (size_t)w);
+    }
+    for (int w = 0; w < 9; w++) s.wlv[w] = u32(0x3cb4c + 4 * (size_t)w);
+    s.sard_now = u32(0x3cbb8);
     int zap = 0, scr = 0, sar = 0;
     for (int r = 0; r < 128; r++) if (u32(0x3ad48 + (size_t)r * 0x3c) == 28) s.canyon = true;      // campaign kettle (stage 28)
     for (int r = 0; r < 40; r++) {
@@ -276,6 +292,7 @@ struct Screen {
     ID2D1Bitmap *band_y = NULL, *band_p = NULL, *squid = NULL, *cover = NULL, *splash[64] = {}, *icons[8] = {};
     int icon_w[8] = {};
     ID2D1Bitmap *glyph[GL_N] = {}, *weapon[9] = {}, *weapon_off[9] = {}, *cake = NULL, *thang = NULL, *tram = NULL, *oct_logo = NULL;
+    ID2D1Bitmap *logo_ink[3] = {}, *btn_ink = NULL, *weapon_dim[9] = {};      // weapon_dim: locked, on the dark visualizer      // main menu: splats behind the logo, behind the chosen button
     HWND hwnd = NULL;
     int sel = 0; float scroll = 0, sel_anim[64] = {};
     int kettle = 0;                                      // start in the campaign kettle (start menu)
@@ -284,6 +301,9 @@ struct Screen {
     int naming = 0, skip_char = 0; char newname[40] = ""; char msg[96] = ""; double msg_until = 0;
     double t = 0, chosen_at = -1; int chosen = -1;
     bool pad = false; float scale = 1, ox = 0, oy = 0;
+    /* launcher (user 2026-12-10): screen 0 = the main menu (logo + buttons), 1 = the save cards; panel 1 Options, 2 Mods */
+    int screen = 0, main_sel = 0, panel = 0; float mm_anim[8] = {};
+    float wipe_x = 0, wipe_y = 0;                        // where the ink wipe of a start begins
 };
 Screen S;
 
@@ -334,9 +354,14 @@ void make_resources() {
     S.cover = make_bitmap(g_art.cover, {1, 1, 1}, 1);
     for (int i = 0; i < g_nslot && i < 64; i++) S.splash[i] = g_art.nsplash ? make_bitmap(g_art.splash[g_slot[i].splash], g_slot[i].is_new ? YELLOW : card_col(g_slot[i]), 1) : NULL;
     for (int i = 0; i < GL_N; i++) S.glyph[i] = make_bitmap(g_art.glyph[i], {1, 1, 1}, 1);
-    for (int i = 0; i < 9; i++) { S.weapon[i] = make_bitmap(g_art.weapon[i], {1, 1, 1}, 1); S.weapon_off[i] = make_bitmap(g_art.weapon[i], {0.02f, 0.01f, 0.03f}, 0.85f, true); }
+    for (int i = 0; i < 9; i++) { S.weapon[i] = make_bitmap(g_art.weapon[i], {1, 1, 1}, 1); S.weapon_off[i] = make_bitmap(g_art.weapon[i], {0.02f, 0.01f, 0.03f}, 0.85f, true); S.weapon_dim[i] = make_bitmap(g_art.weapon[i], {0.42f, 0.40f, 0.48f}, 0.55f, true); }
     S.cake = make_bitmap(g_art.cake, {1, 1, 1}, 1); S.thang = make_bitmap(g_art.thang, {1, 1, 1}, 1);
     S.tram = make_bitmap(g_art.tram, {1, 1, 1}, 1); S.oct_logo = make_bitmap(g_art.oct_logo, {1, 1, 1}, 1);
+    if (g_art.nsplash) {
+        const Col lc[3] = {PINK, INKS[1], YELLOW};
+        for (int i = 0; i < 3; i++) S.logo_ink[i] = make_bitmap(g_art.splash[(1 + i) % g_art.nsplash], lc[i], 1);
+        S.btn_ink = make_bitmap(g_art.splash[g_art.nsplash > 4 ? 4 : 0], YELLOW, 1);
+    }
     if (input_glyph_ready()) for (int i = 0; i < 4; i++) { S.icons[i] = make_icon(GLYPH_KBM, ICON_KBM[i], &S.icon_w[i]); S.icons[4 + i] = make_icon(GLYPH_XBOX, ICON_PAD[i], &S.icon_w[4 + i]); }
 }
 void free_resources() {
@@ -344,8 +369,10 @@ void free_resources() {
     for (auto &b : S.splash) rel(b);
     for (auto &b : S.icons) rel(b);
     for (auto &b : S.glyph) rel(b);
-    for (int i = 0; i < 9; i++) { rel(S.weapon[i]); rel(S.weapon_off[i]); }
+    for (int i = 0; i < 9; i++) { rel(S.weapon[i]); rel(S.weapon_off[i]); rel(S.weapon_dim[i]); }
     rel(S.cake); rel(S.thang); rel(S.tram); rel(S.oct_logo);
+    for (auto &b : S.logo_ink) rel(b);
+    rel(S.btn_ink);
 }
 
 IDWriteFontCollection1 *font_from_memory(const uint8_t *d, size_t n, WCHAR *family, int nfam) {
@@ -556,20 +583,21 @@ void draw_card(int i) {
 
 void shd_footer_text(char *o, size_t n); bool shd_running();      // the shader panel (below)
 void draw_footer() {
-    const char *lab[4] = {"Choose", "Play", "New save", "Quit"};
+    const char *lab[4] = {"Choose", "Play", "New save", "Back"};
     if (S.naming) { lab[1] = "Create"; lab[3] = "Cancel"; }
+    if (S.screen == 0) { lab[1] = "Select"; lab[3] = "Quit"; }
     float x = 70, y = H - 72;
     for (int i = 0; i < 4; i++) {
-        if (S.naming && i == 2) continue;
+        if ((S.naming || S.screen == 0) && i == 2) continue;
         ID2D1Bitmap *ic = S.icons[(S.pad ? 4 : 0) + i];
         if (ic) { D2D1_SIZE_F z = ic->GetSize(); float h = 40, w = z.width * h / z.height; S.rt->DrawBitmap(ic, D2D1::RectF(x, y - 4, x + w, y - 4 + h), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR); x += w + 8; }
         WCHAR wl[32]; MultiByteToWideChar(CP_UTF8, 0, lab[i], -1, wl, 32);
         text(lab[i], x, y - 10, 300, AL_L, true, 24, D2D1::ColorF(1, 1, 1, 1), true);
         x += text_w(wl, true, 24) + 44;
     }
-    if (!S.naming) text(S.pad ? "X: start in..." : "Right-click / K: start in...", x, y - 2, 360, AL_L, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
-    text("Splat2PC", W - 260, y - 2, 200, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
-    { char sf[96]; shd_footer_text(sf, sizeof sf); otext(sf, W - 620, 66, 560, AL_R, true, 18, shd_running() ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.8f)); }      // top right: the shader builder
+    if (!S.naming && S.screen == 1) text(S.pad ? "X: details / start in..." : "Right-click / K: details / start in...", x, y - 2, 360, AL_L, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
+    if (S.screen == 1) text("Splat2PC", W - 260, y - 2, 200, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
+    if (S.screen == 1) { char sf[96]; shd_footer_text(sf, sizeof sf); otext(sf, W - 620, 66, 560, AL_R, true, 18, shd_running() ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.8f)); }      // top right: the shader builder
     if (S.msg[0] && S.t < S.msg_until) text(S.msg, 0, LIST_BOT - 6, W, AL_C, true, 20, c4(YELLOW), true);
 }
 
@@ -617,6 +645,7 @@ void shd_save_settings() {
 }
 bool shd_running() { return G.proc != NULL; }
 bool shd_group_done(int g) { return (G.ftot[g] > 0 && G.fdone[g] >= G.ftot[g]) || (G.wtot[g] > 0 && G.wleft[g] == 0); }
+bool shd_all_built() { if (shd_running()) return false; for (int g = 0; g < SB_NGROUP; g++) if (!shd_group_done(g)) return false; return true; }
 void shd_start() {
     if (shd_running()) return;
     if (!(G.groups & 31)) { say("Tick at least one shader group first"); return; }
@@ -728,8 +757,34 @@ void draw_shaders() {
     otext("SHADERS", SP_X + 30, SP_Y - 8, 400, AL_L, true, 36, c4(YELLOW));
     char st[64]; snprintf(st, sizeof st, "Builder: %s", shd_state_word());
     text(st, SP_X + SP_W - 330, SP_Y + 4, 300, AL_R, true, 20, D2D1::ColorF(1, 1, 1, 0.85f));
-    text("Compiling shaders before you play removes stutter and black flashes. It runs while this screen is open;", SP_X + 30, SP_Y + 44, SP_W - 60, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.8f));
-    text("starting a save stops it, and it goes on from there next time (nothing made is lost).", SP_X + 30, SP_Y + 66, SP_W - 60, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    {   /* the warning (user 2026-12-10): the best experience needs EVERY group built before play; louder while building */
+        bool all = shd_all_built();
+        bool ticked_all = (G.groups & 31) == 31, run = shd_running();
+        float pulse = run ? 0.75f + 0.25f * sinf((float)S.t * 4.0f) : 1.0f;
+        D2D1_ROUNDED_RECT wb = D2D1::RoundedRect(D2D1::RectF(SP_X + 24, SP_Y + 52, SP_X + SP_W - 24, SP_Y + 116), 12, 12);
+        S.br->SetColor(all ? D2D1::ColorF(0.17f, 0.85f, 0.83f, 0.14f) : c4(YELLOW, 0.13f * pulse)); S.rt->FillRoundedRectangle(wb, S.br);
+        S.br->SetColor(all ? D2D1::ColorF(0.17f, 0.85f, 0.83f, 0.8f) : c4(YELLOW, pulse)); S.rt->DrawRoundedRectangle(wb, S.br, 2.5f);
+        float ix = SP_X + 54, iy = SP_Y + 84;               // a warning sign, drawn
+        if (!all) {
+            ID2D1PathGeometry *tri = NULL; ID2D1GeometrySink *gs = NULL;
+            if (SUCCEEDED(S.fac->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&gs))) {
+                gs->BeginFigure(D2D1::Point2F(ix, iy - 20), D2D1_FIGURE_BEGIN_FILLED);
+                gs->AddLine(D2D1::Point2F(ix + 22, iy + 18)); gs->AddLine(D2D1::Point2F(ix - 22, iy + 18));
+                gs->EndFigure(D2D1_FIGURE_END_CLOSED); gs->Close();
+                S.br->SetColor(c4(YELLOW, pulse)); S.rt->FillGeometry(tri, S.br);
+            }
+            rel(gs); rel(tri);
+            otext("!", ix - 20, iy - 27, 40, AL_C, true, 26, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
+        } else otext("OK", ix - 30, iy - 22, 60, AL_C, true, 22, D2D1::ColorF(0.17f, 0.85f, 0.83f, 1));
+        const char *l1 = all ? "Every shader group is built: the best experience. Enjoy!"
+                       : run ? "Building... for the best experience, let it finish ALL groups first."
+                             : "For the best experience, build ALL shader groups before you play.";
+        const char *l2 = all ? "New shaders made during play are added to the cache by themselves."
+                       : !ticked_all ? "Tick every group below. Shaders that are not built yet compile during play: stutter and short freezes."
+                                     : "Shaders that are not built yet compile during play: stutter and short freezes. Starting a save pauses it.";
+        otext(l1, SP_X + 88, SP_Y + 51, SP_W - 120, AL_L, true, 19, all ? D2D1::ColorF(1, 1, 1, 1) : c4(YELLOW));
+        text(l2, SP_X + 88, SP_Y + 79, SP_W - 120, AL_L, false, 15, D2D1::ColorF(1, 1, 1, 0.85f));
+    }
     for (int r = 0; r < SH_NROW; r++) {
         if (!shd_row_live(r)) continue;
         float x0, x1, y = shd_row_y(r), h = shd_row_h(r); shd_row_x(r, &x0, &x1);
@@ -785,6 +840,118 @@ void draw_shd_saving() {
     text(a, 0, H / 2 + 14, W, AL_C, false, 20, D2D1::ColorF(1, 1, 1, 0.85f));
 }
 
+// ------------------------------------------------------------------ the main menu (launcher, user 2026-12-10)
+/* A main menu with the Splat2PC logo and, below it, in this order: Continue (the save played last), Save Files (the cards),
+ * Shaders (the panel above), Options, Mods, Exit. */
+enum { MM_CONT, MM_SAVES, MM_SHD, MM_OPT, MM_MODS, MM_EXIT, MM_N };
+const char *const MM_LAB[MM_N] = {"Continue", "Save Files", "Shaders", "Options", "Mods", "Exit"};
+const float MM_W = 470, MM_X = (W - 470) / 2, MM_Y0 = 262, MM_ROW = 56, MM_H = 46;
+int latest_slot() { for (int i = 0; i < g_nslot; i++) if (g_slot[i].has_save && !g_slot[i].is_new) return i; return -1; }      // slots are sorted newest first
+bool mm_live(int i) { return i != MM_CONT || latest_slot() >= 0; }
+float mm_y(int i) { return MM_Y0 + i * MM_ROW; }
+int mm_at(float x, float y) {
+    for (int i = 0; i < MM_N; i++) if (mm_live(i) && x >= MM_X - 30 && x <= MM_X + MM_W + 30 && y >= mm_y(i) && y < mm_y(i) + MM_H + 4) return i;
+    return -1;
+}
+void mm_move(int d) { do S.main_sel = (S.main_sel + d + MM_N) % MM_N; while (!mm_live(S.main_sel)); }
+void draw_logo() {
+    float cx = W / 2, cy = 128;
+    for (int i = 0; i < 3; i++) {                        // ink behind the logo
+        static const float dx[3] = {-250, 230, 10}, dy[3] = {10, -8, 30}, sz[3] = {250, 230, 300}, rot[3] = {-20, 35, 160};
+        bitmap(S.logo_ink[i], cx + dx[i], cy + dy[i], sz[i] * 1.5f, sz[i], rot[i] + 4 * sinf((float)S.t * 0.8f + i), i == 2 ? 0.35f : 0.9f);
+    }
+    D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);
+    S.rt->SetTransform(D2D1::Matrix3x2F::Rotation(-4.0f, D2D1::Point2F(cx, cy)) * old);
+    const float fs = 104;
+    const char *part[3] = {"SPLAT", "2", "PC"};
+    D2D1_COLOR_F pc[3] = {D2D1::ColorF(1, 1, 1, 1), c4(YELLOW), c4(INKS[1])};
+    float w[3], tot = 0; for (int i = 0; i < 3; i++) { w[i] = tw(part[i], true, fs); tot += w[i]; }
+    float x = cx - tot / 2, y = cy - fs * 1.05f;
+    for (int i = 0; i < 3; i++) {
+        float bob = i == 1 ? 5 * sinf((float)S.t * 2.2f) : 0;
+        for (int k = 0; k < 12; k++) text(part[i], x + 5.0f * cosf(k * 0.5236f), y + bob + 5.0f * sinf(k * 0.5236f) + 3, w[i] + 20, AL_L, true, fs, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
+        text(part[i], x, y + bob, w[i] + 20, AL_L, true, fs, pc[i]);
+        x += w[i];
+    }
+    S.rt->SetTransform(old);
+    otext("Splatoon 2 on PC  -  single player", 0, cy + 92, W, AL_C, false, 20, D2D1::ColorF(1, 1, 1, 0.8f));
+}
+void draw_main() {
+    draw_logo();
+    int ls = latest_slot();
+    for (int i = 0; i < MM_N; i++) {
+        bool live = mm_live(i);
+        float a = S.mm_anim[i], y = mm_y(i), tilt = (i & 1) ? 0.7f : -0.7f;
+        float x0 = MM_X - 14 * a, x1 = MM_X + MM_W + 14 * a, cy = y + MM_H / 2;
+        D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);
+        S.rt->SetTransform(D2D1::Matrix3x2F::Rotation(tilt * (1 - a), D2D1::Point2F(W / 2, cy)) * old);
+        if (a > 0.02f) bitmap(S.btn_ink, x0 + 6, cy, 120 * a, 100 * a, (float)S.t * 20);      // a splat at the chosen button's left end
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x0, y, x1, y + MM_H), 23, 23);
+        D2D1_ROUNDED_RECT sh = rr; sh.rect.left += 5; sh.rect.top += 7; sh.rect.right += 5; sh.rect.bottom += 7;
+        S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.45f)); S.rt->FillRoundedRectangle(sh, S.br);
+        Col base = {0.17f, 0.13f, 0.23f};
+        Col c = {base.r + (PINK.r - base.r) * a, base.g + (PINK.g - base.g) * a, base.b + (PINK.b - base.b) * a};
+        S.br->SetColor(c4(c, 0.96f)); S.rt->FillRoundedRectangle(rr, S.br);
+        if (a > 0.02f) { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.7f * a)); S.rt->DrawRoundedRectangle(rr, S.br, 3); }
+        float la = live ? 1.0f : 0.35f;
+        if (i == MM_CONT && ls >= 0) {                   // Continue: the save's name on the right
+            otext(MM_LAB[i], x0 + 40, y - 12, 300, AL_L, true, 30, D2D1::ColorF(1, 1, 1, la));
+            otext(g_slot[ls].title, x1 - 330, y + 2, 300, AL_R, false, 20, D2D1::ColorF(1, 1, 1, 0.85f));
+        } else if (i == MM_SHD) {                        // Shaders: built or not, on the right
+            bool all = shd_all_built();
+            otext(MM_LAB[i], x0 + 40, y - 12, 300, AL_L, true, 30, D2D1::ColorF(1, 1, 1, la));
+            char st[64];
+            if (shd_running()) { LONG64 d = 0, t = 0; for (int g = 0; g < SB_NGROUP; g++) { d += G.sb->wt_done[g]; t += G.sb->wt_total[g]; } if (t > 0) snprintf(st, sizeof st, "building %d%%", (int)(100.0 * d / t)); else snprintf(st, sizeof st, "building..."); }
+            else snprintf(st, sizeof st, "%s", all ? "all built" : "not all built!");
+            otext(st, x1 - 330, y + 2, 300, AL_R, true, 20, all && !shd_running() ? D2D1::ColorF(1, 1, 1, 0.85f) : c4(YELLOW));
+        } else otext(MM_LAB[i], x0 + 40, y - 12, 300, AL_L, true, 30, D2D1::ColorF(1, 1, 1, la));
+        S.rt->SetTransform(old);
+    }
+    if (ls < 0) otext("No save yet: Save Files makes a new one", 0, mm_y(MM_CONT) + 12, W, AL_C, false, 18, D2D1::ColorF(1, 1, 1, 0.7f));
+}
+void say(const char *m);
+void activate();
+void mm_choose(int i) {
+    if (!mm_live(i)) { if (i == MM_CONT) say("No save yet: open Save Files to make one"); return; }
+    switch (i) {
+    case MM_CONT: S.sel = latest_slot(); activate(); S.wipe_x = W / 2; S.wipe_y = mm_y(MM_CONT) + MM_H / 2; break;
+    case MM_SAVES: S.screen = 1; break;
+    case MM_SHD: G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; break;
+    case MM_OPT: S.panel = 1; break;
+    case MM_MODS: S.panel = 2; break;
+    case MM_EXIT: PostMessageA(S.hwnd, WM_CLOSE, 0, 0); break;
+    }
+}
+/* Options and Mods: what they will hold (first look; the user shapes them) */
+const float PN_X = 290, PN_Y = 110, PN_W = 700, PN_H = 470;
+void draw_panel() {
+    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(PN_X, PN_Y, PN_X + PN_W, PN_Y + PN_H), 18, 18);
+    S.br->SetColor(c4(BG, 0.97f)); S.rt->FillRoundedRectangle(rr, S.br);
+    Col ac = S.panel == 1 ? INKS[1] : INKS[4];
+    S.br->SetColor(c4(ac)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    otext(S.panel == 1 ? "OPTIONS" : "MODS", PN_X + 30, PN_Y - 8, 400, AL_L, true, 36, c4(ac));
+    otext("COMING NEXT", PN_X + PN_W - 330, PN_Y + 4, 300, AL_R, true, 18, c4(YELLOW));
+    static const char *const opt[][2] = {
+        {"Video", "resolution (720p now, 1080p and up), window or full screen, frame rate"},
+        {"Audio", "volume, output and input device, mute in the background"},
+        {"Controls", "key and button binding, mouse aim, profiles"},
+        {"Shared", "the same settings as the in-game Esc menu: set them here before you play"}};
+    static const char *const mods[][2] = {
+        {"Campaigns", "modded levels and hub campaigns, each with its own collectibles"},
+        {"Level editor", "make and test your own levels and hubs"},
+        {"Tutorial", "a hub campaign that teaches hub- and level-making"},
+        {"On / off", "turn each mod on or off for a save"}};
+    const char *const (*rows)[2] = S.panel == 1 ? opt : mods;
+    for (int i = 0; i < 4; i++) {
+        float y = PN_Y + 70 + i * 84;
+        S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(PN_X + 24, y, PN_X + PN_W - 24, y + 72), 12, 12), S.br);
+        otext(rows[i][0], PN_X + 46, y - 2, 500, AL_L, true, 26, D2D1::ColorF(1, 1, 1, 1));
+        text(rows[i][1], PN_X + 46, y + 36, PN_W - 90, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.75f));
+    }
+    text(S.pad ? "B: close" : "Esc: close", PN_X, PN_Y + PN_H - 40, PN_W, AL_C, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
+}
+
 void draw_menu();
 void draw() {
     S.rt->BeginDraw();
@@ -793,15 +960,19 @@ void draw() {
     S.rt->SetTransform(D2D1::Matrix3x2F::Scale(S.scale, S.scale) * D2D1::Matrix3x2F::Translation(S.ox, S.oy));
     S.rt->PushAxisAlignedClip(D2D1::RectF(0, 0, W, H), D2D1_ANTIALIAS_MODE_ALIASED);
     draw_background();
-    for (int i = 0; i < g_nslot; i++) if (i != S.sel) draw_card(i);
-    draw_card(S.sel);                                    // the chosen one on top (it is bigger)
-    draw_bands();
-    draw_footer();
+    if (S.screen == 0) { draw_main(); draw_band(S.band_p, H - 100, 160, -30, 1); draw_footer(); }
+    else {
+        for (int i = 0; i < g_nslot; i++) if (i != S.sel) draw_card(i);
+        draw_card(S.sel);                                // the chosen one on top (it is bigger)
+        draw_bands();
+        draw_footer();
+    }
     if (S.menu) draw_menu();
+    if (S.panel) draw_panel();
     if (G.open) draw_shaders();
-    if (S.chosen_at >= 0) {                              // ink wipe from the card, then the game starts
+    if (S.chosen_at >= 0) {                              // ink wipe from the card / button, then the game starts
         float k = (float)((S.t - S.chosen_at) / 0.55);
-        float r = k * k * 1600, cx = LIST_X + CARD_W / 2, cy = card_y(S.chosen) + card_h(S.chosen) / 2;
+        float r = k * k * 1600, cx = S.wipe_x, cy = S.wipe_y;
         S.br->SetColor(c4(g_slot[S.chosen].ink)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), S.br);
         if (k > 0.6f) { S.br->SetColor(D2D1::ColorF(0, 0, 0, (k - 0.6f) / 0.4f > 1 ? 1 : (k - 0.6f) / 0.4f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br); }
     }
@@ -823,6 +994,7 @@ void activate() {
         snprintf(s.name, sizeof s.name, "%s", S.newname); S.naming = 0;
     }
     S.chosen = S.sel; S.chosen_at = S.t;
+    S.wipe_x = LIST_X + CARD_W / 2; S.wipe_y = card_y(S.sel) + card_h(S.sel) / 2;
 }
 /* the start menu (user 2026-11-30): right-click / K on a save = load into Octo Canyon, the Deepsea Metro or the campaign
  * kettle. A place the save has not reached yet is greyed out (its reason shows when chosen). */
@@ -834,43 +1006,171 @@ const char *start_block(const Slot &s, int i) {          // NULL = this save can
     if (i == 2 && !s.canyon) return "Enter Octo Canyon with this save once first";
     return NULL;
 }
-const float MENU_W = 330, MENU_ROW = 54;
-float menu_x() { return LIST_X + CARD_W - MENU_W - 24; }
-float menu_y() { return card_y(S.sel) + 22; }
-int menu_at(float x, float y) {
-    if (x < menu_x() || x > menu_x() + MENU_W) return -1;
-    int r = (int)floorf((y - menu_y() - 12) / MENU_ROW);
-    return r >= 0 && r < 3 ? r : -1;
+/* ------------------------------------------------------------------ the save visualizer (launcher, user 2026-12-10)
+ * Right-click / K / pad X on a save: everything the save holds, like the game's own screens. Octo Canyon: the 27 levels and
+ * 5 bosses (cleared / reached, scroll and sardinium, the weapons each was cleared with and the best time), hero weapon
+ * levels, eggs and sardinium; Octo Expansion: stations, mem cakes, CQ. At the bottom the start buttons (the old start
+ * menu). Items: 0..26 levels, 27..31 bosses, 32..34 the start buttons. Level titles: cache\ui\levelcard\card.ini [maps]
+ * (tools/42, from the player's dump). */
+enum { V_BOSS0 = 27, V_BTN0 = 32, V_N = 35 };
+const float VX = 36, VY = 18, VW = W - 72, VH = H - 36;
+const float T_X0 = 70, T_W = 78, T_H = 72, T_G = 8, T_Y0 = 122, B_Y = 374, B_W = (9 * (78 + 8) - 8 - 4 * 8) / 5.0f;
+const float BT_Y = 610, BT_W = 320, BT_H = 50, BT_X0 = (W - (3 * 320 + 2 * 28)) / 2;
+struct LvTitle { int id; char title[64], sub[64]; };
+LvTitle g_lt[40]; int g_nlt = -1;
+void load_titles() {
+    if (g_nlt >= 0) return; g_nlt = 0;
+    FILE *f = fopen("cache\\ui\\levelcard\\card.ini", "rb"); if (!f) return;
+    char ln[256]; bool maps = false;
+    while (fgets(ln, sizeof ln, f) && g_nlt < 40) {
+        if (ln[0] == '[') { maps = !strncmp(ln, "[maps]", 6); continue; }
+        char *eq = strchr(ln, '='); if (!maps || !eq) continue;
+        int id = atoi(eq + 1); char *c = strchr(eq, ','); if (!c || lv_index(id) < 0) continue;
+        c++; for (char *e = c + strlen(c); e > c && (e[-1] == '\n' || e[-1] == '\r'); ) *--e = 0;
+        LvTitle &t = g_lt[g_nlt++]; t.id = id; t.sub[0] = 0;
+        char *nl = strstr(c, "\\n");                       // a literal \n splits title and subtitle
+        if (nl) { *nl = 0; char *sb = nl + 2; while (*sb == '~' || *sb == ' ') sb++; char *e = sb + strlen(sb); while (e > sb && (e[-1] == '~' || e[-1] == ' ')) *--e = 0; snprintf(t.sub, sizeof t.sub, "%s", sb); }
+        snprintf(t.title, sizeof t.title, "%s", c);
+    }
+    fclose(f);
 }
-void kettle_start() {                                    // right-click / K: open the start menu on the selected save
+const LvTitle *lv_title(int id) { load_titles(); for (int i = 0; i < g_nlt; i++) if (g_lt[i].id == id) return &g_lt[i]; return NULL; }
+void v_rect(int i, float *x0, float *y0, float *x1, float *y1) {
+    if (i < V_BOSS0) { int c = i % 9, r = i / 9; *x0 = T_X0 + c * (T_W + T_G); *y0 = T_Y0 + r * (T_H + T_G); *x1 = *x0 + T_W; *y1 = *y0 + T_H; }
+    else if (i < V_BTN0) { int c = i - V_BOSS0; *x0 = T_X0 + c * (B_W + T_G); *y0 = B_Y; *x1 = *x0 + B_W; *y1 = *y0 + T_H; }
+    else { int c = i - V_BTN0; *x0 = BT_X0 + c * (BT_W + 28); *y0 = BT_Y; *x1 = *x0 + BT_W; *y1 = *y0 + BT_H; }
+}
+int v_at(float x, float y) { for (int i = 0; i < V_N; i++) { float a, b, c, d; v_rect(i, &a, &b, &c, &d); if (x >= a && x < c && y >= b && y < d) return i; } return -1; }
+void v_move(int dx, int dy) {                            // to the nearest item in that direction
+    float a, b, c, d; v_rect(S.menu_sel, &a, &b, &c, &d); float cx = (a + c) / 2, cy = (b + d) / 2;
+    int best = -1; float bd = 1e9f;
+    for (int i = 0; i < V_N; i++) {
+        if (i == S.menu_sel) continue;
+        float e, f, g, h; v_rect(i, &e, &f, &g, &h); float ix = (e + g) / 2 - cx, iy = (f + h) / 2 - cy;
+        float along = dx ? ix * dx : iy * dy, across = dx ? fabsf(iy) : fabsf(ix);
+        if (along <= 4) continue;
+        float dist = along + across * 3; if (dist < bd) { bd = dist; best = i; }
+    }
+    if (best >= 0) S.menu_sel = best;
+}
+void kettle_start() {                                    // right-click / K / X: open the visualizer on the selected save
     if (S.chosen_at >= 0 || S.naming) return;
-    if (g_slot[S.sel].is_new) { say("Pick an existing save for the start menu"); return; }
-    S.menu = 1; S.menu_sel = 0;
-    for (int i = 0; i < 3; i++) if (!start_block(g_slot[S.sel], i)) { S.menu_sel = i; break; }
+    if (g_slot[S.sel].is_new) { say("Pick an existing save to see its details"); return; }
+    S.menu = 1; S.menu_sel = V_BTN0;
+    for (int i = 0; i < 3; i++) if (!start_block(g_slot[S.sel], i)) { S.menu_sel = V_BTN0 + i; break; }
 }
-void menu_choose(int i) {
+void menu_choose(int i) {                                // a start button: 0 Octo Canyon, 1 Deepsea Metro, 2 the kettle
     if (i < 0 || i > 2) return;
     const char *why = start_block(g_slot[S.sel], i);
     if (why) { say(why); return; }
     S.menu = 0; S.start = i + 1; S.kettle = i == 2; activate();
+    float a, b, c, d; v_rect(V_BTN0 + i, &a, &b, &c, &d); S.wipe_x = (a + c) / 2; S.wipe_y = (b + d) / 2;
+}
+void v_activate() { if (S.menu_sel >= V_BTN0) menu_choose(S.menu_sel - V_BTN0); }
+void fmt_best(int fr, char *o, size_t n) {               // best time: frames at 60 per second (?)
+    if (fr < 0) { snprintf(o, n, "-"); return; }
+    int cs = (int)(fr * 100LL / 60); snprintf(o, n, "%d:%02d.%02d", cs / 6000, cs / 100 % 60, cs % 100);
+}
+void icon_fit(ID2D1Bitmap *b, float x, float cy, float h, float a = 1) {
+    if (!b) return; D2D1_SIZE_F z = b->GetSize(); float w = h * z.width / z.height;
+    S.rt->DrawBitmap(b, D2D1::RectF(x, cy - h / 2, x + w, cy + h / 2), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 void draw_menu() {
-    float x = menu_x(), y = menu_y(), h = 3 * MENU_ROW + 24;
-    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + MENU_W, y + h), 16, 16);
-    D2D1_ROUNDED_RECT sh = rr; sh.rect.left += 6; sh.rect.top += 8; sh.rect.right += 6; sh.rect.bottom += 8;
-    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.5f)); S.rt->FillRoundedRectangle(sh, S.br);
-    S.br->SetColor(c4(BG, 0.96f)); S.rt->FillRoundedRectangle(rr, S.br);
-    S.br->SetColor(c4(g_slot[S.sel].ink)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
-    for (int i = 0; i < 3; i++) {
-        float ry = y + 12 + i * MENU_ROW;
-        bool on = i == S.menu_sel, ok = !start_block(g_slot[S.sel], i);
-        if (on) { S.br->SetColor(c4(g_slot[S.sel].ink, 0.85f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + 10, ry, x + MENU_W - 10, ry + MENU_ROW - 6), 10, 10), S.br); }
-        otext(MENU_LAB[i], x + 26, ry + 8, MENU_W - 40, AL_L, true, 24, D2D1::ColorF(1, 1, 1, ok ? 1.0f : 0.35f));
+    const Slot &s = g_slot[S.sel];
+    Col ink = card_col(s);
+    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.7f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(VX, VY, VX + VW, VY + VH), 20, 20);
+    S.br->SetColor(c4(BG, 0.98f)); S.rt->FillRoundedRectangle(rr, S.br);
+    S.br->SetColor(c4(s.ink)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    /* header: the save book, name, level, last played */
+    bitmap(S.cover, VX + 46, VY + 38, 74, 74, -8);
+    otext(s.title, VX + 92, VY - 10, 520, AL_L, true, 38, D2D1::ColorF(1, 1, 1, 1));
+    char hd[128]; snprintf(hd, sizeof hd, "Lv. %s    %s", s.stat[ST_LEVEL][0] ? s.stat[ST_LEVEL] : "?", s.when);
+    text(hd, VX + VW - 640, VY + 14, 610, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.8f));
+    if (!s.prog) otext("No game data in this save yet (progress.bin): play it once.", T_X0, T_Y0 + 120, 760, AL_L, true, 22, c4(YELLOW));
+    /* Octo Canyon: levels and bosses */
+    otext("OCTO CANYON", T_X0, T_Y0 - 44, 300, AL_L, true, 22, D2D1::ColorF(1, 0.62f, 0.22f, 1));
+    int cleared = 0; for (int k = 0; k < 32; k++) if (s.lv_state[k] == 3) cleared++;
+    char ct[48]; snprintf(ct, sizeof ct, "%d / 32 cleared", cleared);
+    text(ct, T_X0 + 200, T_Y0 - 36, 300, AL_L, true, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    for (int i = 0; i < V_BTN0 && s.prog; i++) {
+        float x0, y0, x1, y1; v_rect(i, &x0, &y0, &x1, &y1);
+        int st = s.lv_state[i]; bool on = S.menu_sel == i, boss = i >= V_BOSS0;
+        D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), 10, 10);
+        if (st == 3) { S.br->SetColor(c4(ink)); S.rt->FillRoundedRectangle(tr, S.br); }
+        else if (st > 0) { S.br->SetColor(c4(ink, 0.25f)); S.rt->FillRoundedRectangle(tr, S.br); S.br->SetColor(c4(ink, 0.9f)); S.rt->DrawRoundedRectangle(tr, S.br, 2); }
+        else { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.05f)); S.rt->FillRoundedRectangle(tr, S.br); }
+        if (on) { S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(tr, S.br, 3.5f); }
+        float la = st > 0 ? 1.0f : 0.3f;
+        char num[16]; if (boss) snprintf(num, sizeof num, "BOSS %d", i - V_BOSS0 + 1); else snprintf(num, sizeof num, "%d", i + 1);
+        otext(num, x0 + 8, y0 - 6, x1 - x0 - 10, AL_L, true, boss ? 18 : 22, D2D1::ColorF(1, 1, 1, la));
+        if (s.lv_pick[i] & 1) icon_fit(S.glyph[GL_SCROLL], x1 - 24, y0 + 14, 20);       // sunken scroll
+        if (s.lv_pick[i] & 2) icon_fit(S.glyph[GL_SARDINIUM], x1 - (s.lv_pick[i] & 1 ? 46 : 24), y0 + 14, 20);
+        int nw = 0; float wx = x0 + 6;                    // weapons it was cleared with
+        for (int w = 0; w < 9; w++) if (s.lv_best[i][w] >= 0) { if (nw < (boss ? 5 : 3)) { icon_fit(S.weapon[w], wx, y1 - 18, 26); wx += 24; } nw++; }
+        if (nw > (boss ? 5 : 3)) { char pl[8]; snprintf(pl, sizeof pl, "+%d", nw - (boss ? 5 : 3)); otext(pl, wx, y1 - 36, 40, AL_L, true, 14, D2D1::ColorF(1, 1, 1, 1)); }
     }
+    /* the chosen level: title and best time per weapon */
+    float dy = B_Y + T_H + 16;
+    if (S.menu_sel < V_BTN0 && s.prog) {
+        int k = S.menu_sel, id = lv_id(k); const LvTitle *t = lv_title(id);
+        char ti[96]; if (t) snprintf(ti, sizeof ti, "%s %s", k < V_BOSS0 ? "" : "Boss:", t->title); else snprintf(ti, sizeof ti, k < V_BOSS0 ? "Level %d" : "Boss %d", k < V_BOSS0 ? id : id - 100);
+        otext(ti[0] == ' ' ? ti + 1 : ti, T_X0, dy - 8, 760, AL_L, true, 24, D2D1::ColorF(1, 1, 1, 1));
+        if (t && t->sub[0]) text(t->sub, T_X0, dy + 24, 760, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.7f));
+        const char *stw = s.lv_state[k] == 3 ? "Cleared" : s.lv_state[k] > 0 ? "Reached, not cleared" : "Not reached";
+        text(stw, T_X0 + 520, dy - 2, 240, AL_R, true, 18, s.lv_state[k] == 3 ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.7f));
+        float bx = T_X0; int nb = 0;
+        for (int w = 0; w < 9; w++) if (s.lv_best[k][w] >= 0) {
+            char bt[24]; fmt_best(s.lv_best[k][w], bt, sizeof bt);
+            icon_fit(S.weapon[w], bx, dy + 70, 36); otext(bt, bx + 40, dy + 54, 120, AL_L, true, 18, D2D1::ColorF(1, 1, 1, 1));
+            bx += 40 + tw(bt, true, 18) + 22; nb++;
+        }
+        if (!nb) text(s.lv_state[k] == 3 ? "No best time stored" : "Best times show here once cleared", T_X0, dy + 56, 600, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
+        else text("best time per weapon (?)", T_X0 + 600, dy + 60, 170, AL_R, false, 13, D2D1::ColorF(1, 1, 1, 0.5f));
+    } else if (s.prog) text("Point at a level for its name and best times.", T_X0, dy, 700, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.6f));
+    /* right column: hero weapons with their levels, counts, Octo Expansion */
+    const float RX = 880;
+    otext("HERO WEAPONS", RX, T_Y0 - 44, 300, AL_L, true, 22, D2D1::ColorF(1, 0.62f, 0.22f, 1));
+    for (int w = 0; w < 9; w++) {
+        float x = RX + (w % 3) * 110, y = T_Y0 + (w / 3) * 72;
+        bool un = s.prog ? s.wlv[w] >= 0 : (s.stat[ST_WEAPONS][0] && w < (int)strlen(s.stat[ST_WEAPONS]) && s.stat[ST_WEAPONS][w] == '1');
+        icon_fit(un ? S.weapon[w] : S.weapon_dim[w], x, y + 28, 54);
+        char lv[16]; if (un && s.prog) snprintf(lv, sizeof lv, "Lv %d", s.wlv[w] + 1); else snprintf(lv, sizeof lv, "%s", un ? "" : "locked");
+        otext(lv, x + 56, y + 10, 60, AL_L, true, 16, un ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(1, 1, 1, 0.4f));
+    }
+    float cy = T_Y0 + 3 * 72 + 26, tx = RX;
+    tx = tracker(S.glyph[GL_ZAPFISH], s.stat[ST_ZAPFISH], "32", tx, cy, 1);
+    tracker(S.glyph[GL_SCROLL], s.stat[ST_SCROLLS], "32", tx, cy, 1);
+    tx = RX; cy += 48;
+    tx = tracker(S.glyph[GL_EGG], s.stat[ST_EGGS], NULL, tx, cy, 1);
+    char sn[16] = ""; if (s.sard_now >= 0) snprintf(sn, sizeof sn, "%d", s.sard_now);
+    tx = tracker(S.glyph[GL_SARDINIUM], sn, NULL, tx, cy, 1);
+    text("to spend", tx - 18, cy - 9, 90, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.6f));
+    /* Octo Expansion */
+    float oy = cy + 52;
+    if (S.oct_logo) icon_fit(S.oct_logo, RX, oy + 16, 44); else otext("OCTO EXPANSION", RX, oy, 300, AL_L, true, 22, c4(INKS[1]));
+    oy += 62; tx = RX;
+    tx = tracker(S.tram, s.stat[ST_STATIONS], "80", tx, oy, 1);
+    tracker(S.cake, s.stat[ST_CAKES], "80", tx, oy, 1);
+    char o2[64]; snprintf(o2, sizeof o2, "%s stations open    CQ %s", s.stat[ST_OPEN][0] ? s.stat[ST_OPEN] : "0", s.stat[ST_CQ][0] ? s.stat[ST_CQ] : "0");
+    text(o2, RX, oy + 22, 330, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.8f));
+    /* the start buttons */
+    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->DrawLine(D2D1::Point2F(VX + 30, BT_Y - 18), D2D1::Point2F(VX + VW - 30, BT_Y - 18), S.br, 2);
+    for (int i = 0; i < 3; i++) {
+        float x0, y0, x1, y1; v_rect(V_BTN0 + i, &x0, &y0, &x1, &y1);
+        bool on = S.menu_sel == V_BTN0 + i, ok = !start_block(s, i);
+        D2D1_ROUNDED_RECT br = D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), 25, 25);
+        S.br->SetColor(on ? (ok ? c4(PINK) : D2D1::ColorF(0.35f, 0.33f, 0.38f, 1)) : D2D1::ColorF(0.17f, 0.13f, 0.23f, 1)); S.rt->FillRoundedRectangle(br, S.br);
+        if (on) { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.75f)); S.rt->DrawRoundedRectangle(br, S.br, 3); }
+        otext(MENU_LAB[i], x0, y0 - 6, x1 - x0, AL_C, true, 26, D2D1::ColorF(1, 1, 1, ok ? 1.0f : 0.35f));
+    }
+    const char *why = S.menu_sel >= V_BTN0 ? start_block(s, S.menu_sel - V_BTN0) : NULL;
+    text(why ? why : S.pad ? "A: start    B: close" : "Enter / click: start    Esc / right-click: close", 0, BT_Y + BT_H + 4, W, AL_C, false, 16, why ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.6f));
 }
 void back() {
     if (S.chosen_at >= 0) return;
     if (S.naming) { S.naming = 0; return; }
+    if (S.screen == 1) { S.screen = 0; return; }        // the save cards go back to the main menu
     PostMessageA(S.hwnd, WM_CLOSE, 0, 0);
 }
 void key_char(unsigned c) {
@@ -902,12 +1202,23 @@ void poll_pad(double now) {
         if (down & (0x2000 | 0x0020)) G.open = 0;
         prev = b; return;
     }
+    if (S.panel) { if (down & (0x2000 | 0x1000)) S.panel = 0; prev = b; return; }      // Options / Mods: B or A closes
+    if (S.screen == 0 && S.chosen_at < 0) {              // the main menu: up / down, A choose, B quit
+        if (down & 0x0004) mm_move(-1);
+        if (down & 0x0008) mm_move(1);
+        if (down & 0x1000) mm_choose(S.main_sel);
+        if (down & 0x2000) back();
+        if (down & 0x0020) mm_choose(MM_SHD);
+        prev = b; return;
+    }
     if ((down & 0x0020) && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; prev = b; return; }      // View (Back): the shader panel
-    if (S.menu) {                                        // the start menu: up / down, A choose, B close
-        if (down & 0x0004) S.menu_sel = (S.menu_sel + 2) % 3;
-        if (down & 0x0008) S.menu_sel = (S.menu_sel + 1) % 3;
-        if (down & 0x1000) menu_choose(S.menu_sel);
-        if (down & 0x2000) S.menu = 0;
+    if (S.menu) {                                        // the visualizer: d-pad / stick move, A start, B close
+        static int pdir;
+        int dir = (st.buttons & 1) || st.ly > 16000 ? 1 : (st.buttons & 2) || st.ly < -16000 ? 2 : (st.buttons & 4) || st.lx < -16000 ? 3 : (st.buttons & 8) || st.lx > 16000 ? 4 : 0;
+        if (dir && dir != pdir) v_move(dir == 3 ? -1 : dir == 4 ? 1 : 0, dir == 1 ? -1 : dir == 2 ? 1 : 0);
+        pdir = dir;
+        if (down & 0x1000) v_activate();
+        if (down & (0x2000 | 0x4000)) S.menu = 0;
         prev = b; return;
     }
     if (down & 0x4000) kettle_start();                   // X: the start menu
@@ -938,11 +1249,23 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (w == VK_ESCAPE || w == 'H') G.open = 0;
             return 0;
         }
+        if (S.panel) { if (w == VK_ESCAPE || w == VK_RETURN || w == VK_SPACE) S.panel = 0; return 0; }
+        if (S.screen == 0) {                             // the main menu
+            if (S.chosen_at >= 0) return 0;
+            if (w == VK_UP || w == 'W') mm_move(-1);
+            else if (w == VK_DOWN || w == 'S') mm_move(1);
+            else if (w == VK_RETURN || w == VK_SPACE) mm_choose(S.main_sel);
+            else if (w == VK_ESCAPE) back();
+            else if (w == 'H') mm_choose(MM_SHD);
+            return 0;
+        }
         if (w == 'H' && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; return 0; }
         if (S.menu) {                                    // the start menu
-            if (w == VK_UP || w == 'W') S.menu_sel = (S.menu_sel + 2) % 3;
-            else if (w == VK_DOWN || w == 'S') S.menu_sel = (S.menu_sel + 1) % 3;
-            else if (w == VK_RETURN || w == VK_SPACE) menu_choose(S.menu_sel);
+            if (w == VK_UP || w == 'W') v_move(0, -1);
+            else if (w == VK_DOWN || w == 'S') v_move(0, 1);
+            else if (w == VK_LEFT || w == 'A') v_move(-1, 0);
+            else if (w == VK_RIGHT || w == 'D') v_move(1, 0);
+            else if (w == VK_RETURN || w == VK_SPACE) v_activate();
             else if (w >= '1' && w <= '3') menu_choose((int)(w - '1'));
             else if (w == VK_ESCAPE || w == 'K') S.menu = 0;
             return 0;
@@ -957,24 +1280,31 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CHAR: if (S.skip_char) S.skip_char = 0; else key_char((unsigned)w); return 0;      /* skip: the N that opened the name box */
     case WM_MOUSEMOVE: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) G.sel = r; S.pad = false; return 0; }
-        if (S.menu) { int r = menu_at(x, y); if (r >= 0) S.menu_sel = r; S.pad = false; return 0; }
+        if (S.panel) return 0;
+        if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) S.main_sel = r; S.pad = false; return 0; }
+        if (S.menu) { int r = v_at(x, y); if (r >= 0) S.menu_sel = r; S.pad = false; return 0; }
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) S.sel = c; S.pad = false; return 0; }
     case WM_LBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) return 0;
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) shd_activate(r); else if (x < SP_X || x > SP_X + SP_W || y < SP_Y || y > SP_Y + SP_H) G.open = 0; return 0; }
+        if (S.panel) { S.panel = 0; return 0; }
+        if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) mm_choose(r); return 0; }
         if (y > 60 && y < 108 && x > W - 420 && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; return 0; }      // the status at the top right
-        if (S.menu) { int r = menu_at(x, y); if (r >= 0) menu_choose(r); else S.menu = 0; return 0; }
+        if (S.menu) { int r = v_at(x, y); if (r >= V_BTN0) menu_choose(r - V_BTN0); else if (x < VX || x > VX + VW || y < VY || y > VY + VH) S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
     case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.open) { G.open = 0; return 0; }
+        if (S.panel) { S.panel = 0; return 0; }
+        if (S.screen == 0) return 0;
         if (S.menu) { S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) { S.sel = c; kettle_start(); } return 0; }
-    case WM_MOUSEWHEEL: if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) { S.menu_sel = (S.menu_sel + (GET_WHEEL_DELTA_WPARAM(w) > 0 ? 2 : 1)) % 3; return 0; } move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+    case WM_MOUSEWHEEL: if (S.panel) return 0; if (S.screen == 0 && !G.open) { mm_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) return 0; move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
     }
     return DefWindowProcA(h, m, w, l);
 }
 
 void update(double dt) {
+    for (int i = 0; i < MM_N; i++) { float target = i == S.main_sel && !G.open && !S.panel ? 1.0f : 0.0f; S.mm_anim[i] += (target - S.mm_anim[i]) * (float)(1 - exp(-dt * 16)); }
     for (int i = 0; i < g_nslot && i < 64; i++) { float target = i == S.sel ? 1.0f : 0.0f; S.sel_anim[i] += (target - S.sel_anim[i]) * (float)(1 - exp(-dt * 14)); }
     /* keep the selection in view: centre it, without scrolling past either end (targets use the opened sizes) */
     float total = 0, ys = 0;
@@ -993,9 +1323,12 @@ int shot(const char *path) {                             // test aid: render off
     wic->CreateBitmap((UINT)W, (UINT)H, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp);
     if (bmp && SUCCEEDED(S.fac->CreateWicBitmapRenderTarget(bmp, D2D1::RenderTargetProperties(), &S.rt))) {
         make_resources(); fit((int)W, (int)H);
-        const char *e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? atoi(e) % (g_nslot ? g_nslot : 1) : 0;
+        const char *e = getenv("SPLAT_PICKER_SCREEN"); S.screen = e ? atoi(e) : 0;      // 0 main menu, 1 save cards
+        e = getenv("SPLAT_PICKER_MAIN"); S.main_sel = e ? atoi(e) % MM_N : 0; if (!mm_live(S.main_sel)) mm_move(1);
+        e = getenv("SPLAT_PICKER_OPT"); S.panel = e ? atoi(e) : 0;      // 1 Options, 2 Mods
+        e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? atoi(e) % (g_nslot ? g_nslot : 1) : 0;
         e = getenv("SPLAT_PICKER_NAME"); if (e && g_slot[S.sel].is_new) { S.naming = 1; snprintf(S.newname, sizeof S.newname, "%s", e); }
-        e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.menu = 1; S.menu_sel = atoi(e) - 1; }      /* the start menu open, that row lit */
+        e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.screen = 1; S.menu = 1; S.menu_sel = atoi(e) - 1; }      /* the visualizer open, item n-1 lit (33..35 = the start buttons) */
         e = getenv("SPLAT_PICKER_TIME"); double tt = e ? atof(e) : 1.2;
         for (S.t = 0; S.t < tt; S.t += 1 / 60.0) update(1 / 60.0);
         draw();
@@ -1024,6 +1357,7 @@ extern "C" const char *splat2_save_picker(void) {
     static char result[48];
     load_art();
     scan_slots();
+    if (!mm_live(S.main_sel)) mm_move(1);                // no save yet: Continue is greyed out
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &S.fac))) return "";
     make_fonts();
     const char *shot_path = getenv("SPLAT_PICKER_SHOT");
@@ -1043,7 +1377,7 @@ extern "C" const char *splat2_save_picker(void) {
     RegisterClassA(&wc);
     RECT r = {0, 0, (LONG)W, (LONG)H}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     int ww = r.right - r.left, wh = r.bottom - r.top;
-    S.hwnd = CreateWindowExA(0, wc.lpszClassName, "Splat2PC - Save files", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    S.hwnd = CreateWindowExA(0, wc.lpszClassName, "Splat2PC", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                              (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2, ww, wh, NULL, NULL, wc.hInstance, NULL);
     if (!S.hwnd) return "";
     SetForegroundWindow(S.hwnd);
