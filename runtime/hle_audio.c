@@ -66,6 +66,8 @@ typedef struct Voice {
     int16_t coef[16]; int16_t h1, h2;                 /* ADPCM */
     double frac; float s0[VCH], s1[VCH]; int primed;  /* resampler */
     Biquad bq[2];
+    float last[MCH];                                  /* its last output sample per destination buffer (depop when it stops) */
+    int listed;                                       /* in g_voices (once: a released and re-acquired voice was added again and rendered 2-4 times a frame = the garbled sound, 2026-12-09) */
 } Voice;
 static int g_alog = -1;
 static int alog_on(void) { if (g_alog < 0) g_alog = getenv("SPLAT_AUDIOLOG") && atoi(getenv("SPLAT_AUDIOLOG")); return g_alog; }
@@ -86,6 +88,7 @@ static int g_nvoices;
 typedef struct {
     uint64_t key; int used, final, ch, depth; uint64_t dest; float vol[MCH][MCH];      /* vol[src][dst] into dest */
     float buf[MCH][FR_MAX];
+    float depop[MCH];                                 /* stopped voices' last samples, fading out (the hardware's depop) */
 } Mix;
 static Mix g_mix[16]; static int g_nmix;
 static Mix *mix_get(uint64_t key, int create) {
@@ -170,7 +173,8 @@ static int fetch(Voice *v, float *out) {
 }
 
 /* one frame of the voice, resampled to 48 kHz, filtered, mixed into its destination */
-static float g_tmp[VCH][FR_MAX];
+static float g_tmp[VCH][FR_MAX]; static float g_raw0, g_raw1, g_g0[VCH];
+static struct Voice *g_ed_v[256]; static float g_ed_d[256], g_ed_s[256]; static int g_ed_n;      /* jump log: each voice's change across this frame edge (buffer 0) */      /* jump log: channel 0 before the filters */
 static void voice_render(Voice *v, int n) {
     Mix *d = v->dest ? mix_get(v->dest, 0) : NULL;
     int ch = v->ch;
@@ -184,35 +188,59 @@ static void voice_render(Voice *v, int n) {
         for (int k = 0; k < ch; k++) g_tmp[k][i] = v->s0[k] + (v->s1[k] - v->s0[k]) * t;
         v->frac += step;
     }
-    for (int q = 0; q < 2; q++) {                     /* biquad filters (Q14 coefficients) */
+    static int nobq = -1; if (nobq < 0) nobq = getenv("SPLAT_AUDIO_NOBIQUAD") && atoi(getenv("SPLAT_AUDIO_NOBIQUAD"));      /* test aid: filters off */
+    g_raw0 = g_tmp[0][0]; g_raw1 = g_tmp[0][1];
+    for (int q = 0; q < 2 && !nobq; q++) {           /* biquad filters (Q14 coefficients) */
         Biquad *b = &v->bq[q]; if (!b->on) continue;
         for (int k = 0; k < ch; k++) {
             float s0 = b->s0[k], s1 = b->s1[k];
-            for (int i = 0; i < n; i++) { float x = g_tmp[k][i], y = x * b->b0 + s0; s0 = x * b->b1 - y * b->a1 + s1; s1 = x * b->b2 - y * b->a2; g_tmp[k][i] = y; }
+            for (int i = 0; i < n; i++) { float x = g_tmp[k][i], y = x * b->b0 + s0; s0 = x * b->b1 + y * b->a1 + s1; s1 = x * b->b2 + y * b->a2; g_tmp[k][i] = y; }      /* + : the SDK stores the denominator negated (as Ryujinx BiquadFilterHelper applies it); '-' made the game's low-passes resonate (heavy distortion, user 2026-12-09) */
             if (!(fabsf(s0) < 1e7f) || !(fabsf(s1) < 1e7f)) s0 = s1 = 0;      /* unstable: reset */
             b->s0[k] = s0; b->s1[k] = s1;
         }
     }
     if (!d) return;
+    memset(g_g0, 0, sizeof g_g0);
     for (int k = 0; k < ch; k++)
         for (int j = 0; j < d->ch; j++) {
             float g1 = v->vol * v->mixv[k][j], g0 = v->vol_prev * v->mixv_prev[k][j];
+            if (j == 0) g_g0[k] = g0;
             v->mixv_prev[k][j] = v->mixv[k][j];
             if (g0 == 0 && g1 == 0) continue;
             float *o = d->buf[j], dg = (g1 - g0) / (float)n;
             for (int i = 0; i < n; i++) o[i] += g_tmp[k][i] * (g0 + dg * (float)i);
         }
+    {   /* SPLAT_AUDIO_JUMPLOG=1: a voice whose first sample of this frame does not continue its last of the frame before */
+        static int jl = -1; if (jl < 0) jl = getenv("SPLAT_AUDIO_JUMPLOG") && atoi(getenv("SPLAT_AUDIO_JUMPLOG"));
+        if (jl && d->ch > 0) {
+            int jj = 0; float f0 = 0, f1 = 0;      /* buffer 0 (where the edge breaks are); the gains of THIS frame's first sample */
+            for (int k = 0; k < ch; k++) { f0 += g_tmp[k][0] * g_g0[k]; f1 += g_tmp[k][1] * g_g0[k]; }
+            float step_in = fabsf(f1 - f0), jump = fabsf(f0 - v->last[jj]);
+            if (g_ed_n < 256) { g_ed_v[g_ed_n] = v; g_ed_d[g_ed_n] = f0 - v->last[jj]; g_ed_s[g_ed_n] = step_in; g_ed_n++; }
+            static int nj; if (jump > 300.0f && jump > 4 * step_in + 50 && nj < 300) { nj++;
+                QBuf *b = v->qn ? &v->q[v->qh] : NULL;
+                rt_log("audio", "JUMP voice %llx buffer %d: %.0f -> %.0f (in-frame step %.0f) fmt %d ch %d rate %u pitch %.3f vol %.3f->%.3f mix %.3f->%.3f frac %.3f queued %d off %d buf %d..%d loop %d played %llu | bq0 %d %.3f/%.3f bq1 %d %.3f/%.3f | raw %.0f %.0f",
+                       (unsigned long long)v->key, jj, v->last[jj], f0, step_in, v->fmt, ch, v->rate, v->pitch, v->vol_prev, v->vol, v->mixv_prev[0][0], v->mixv[0][0], v->frac, v->qn, v->off,
+                       b ? b->start : -1, b ? b->end : -1, b ? b->loop : -1, (unsigned long long)v->played, v->bq[0].on, v->bq[0].b0, v->bq[0].a1, v->bq[1].on, v->bq[1].b0, v->bq[1].a1, g_raw0, g_raw1); }
+        }
+    }
+    for (int j = 0; j < d->ch; j++) { float l = 0; for (int k = 0; k < ch; k++) l += g_tmp[k][n - 1] * v->vol * v->mixv[k][j]; v->last[j] = l; }
     v->vol_prev = v->vol;
 }
 
 /* aux: the input buffers go to the send ring; the output buffers are replaced by the return ring (zeros until the game
  * writes). Ring layout per frame: one block of n samples per channel, channel after channel. */
 static void aux_run(Aux *a, Mix *m, int n) {
+    static int noaux = -1; if (noaux < 0) noaux = getenv("SPLAT_AUDIO_NOAUX") && atoi(getenv("SPLAT_AUDIO_NOAUX"));      /* test aid: effect buses muted */
+    if (noaux) { for (int k = 0; k < a->n; k++) { int co = a->out[k]; if (co >= 0 && co < m->ch) memset(m->buf[co], 0, sizeof(float) * (size_t)n); } return; }
     if (!a->on || !a->send || a->n <= 0) return;
+    int blk = a->n * n;                               /* one frame = a block of n samples per channel */
+    if (blk <= a->cap) while (a->sn + blk > a->cap) { a->sh = (a->sh + blk) % a->cap; a->sn -= blk; }      /* full: the oldest WHOLE frame goes (never single samples: that shifted every channel block) */
     for (int k = 0; k < a->n; k++) {
-        int ci = a->in[k]; if (ci < 0 || ci >= m->ch) continue;
+        int ci = a->in[k];
         for (int i = 0; i < n; i++) {
-            if (a->sn >= a->cap) { a->sh = (a->sh + 1) % a->cap; a->sn--; }      /* full: the oldest goes */
+            if (a->sn >= a->cap) break;
+            if (ci < 0 || ci >= m->ch) { a->send[(a->sh + a->sn) % a->cap] = 0; a->sn++; continue; }
             float s = m->buf[ci][i]; a->send[(a->sh + a->sn) % a->cap] = (int32_t)(s > 2e9f ? 2e9f : s < -2e9f ? -2e9f : s); a->sn++;
         }
     }
@@ -229,12 +257,46 @@ static void aux_run(Aux *a, Mix *m, int n) {
     }
 }
 
+/* stage 0: after the voices, stage 1: after aux + submix -> final. A break = |first - last of the frame before| much larger
+ * than the steps inside the frame. Counted per mix and buffer, printed every 10 s. */
+static int g_ev[8];      /* voice events since the last frame: 0 start (from stopped), 1 resume (from paused), 2 stop, 3 pause, 4 release while playing, 5 acquire while playing, 6 ran dry, 7 destination changed while playing */
+static long long g_ev_at_break[8], g_ev_all[8], g_breaks;
+static long long g_jl_n[2][16][MCH]; static float g_jl_last[2][16][MCH];
+static void jl_check(int st, int n) {
+    static int jl = -1; if (jl < 0) jl = getenv("SPLAT_AUDIO_JUMPLOG") && atoi(getenv("SPLAT_AUDIO_JUMPLOG"));
+    if (!jl) return;
+    for (int i = 0; i < g_nmix; i++) { Mix *m = &g_mix[i]; if (!m->used) continue;
+        for (int k = 0; k < m->ch; k++) {
+            float *b = m->buf[k], mx = 0; for (int s = 1; s < n; s++) { float d = fabsf(b[s] - b[s - 1]); if (d > mx) mx = d; }
+            float j = fabsf(b[0] - g_jl_last[st][i][k]);
+            if (j > 300.0f && j > 4 * mx) { g_jl_n[st][i][k]++; if (st == 0 && k == 0 && !m->final) { g_breaks++;
+                static int nl; if (nl < 40) { nl++; char line[700]; int o = snprintf(line, sizeof line, "break %.0f -> %.0f (max in-frame step %.0f), %d voices; biggest changes:", g_jl_last[st][i][k], b[0], mx, g_ed_n);
+                    for (int r = 0; r < 4; r++) { int bi = -1; for (int q = 0; q < g_ed_n; q++) if (g_ed_v[q] && (bi < 0 || fabsf(g_ed_d[q]) > fabsf(g_ed_d[bi]))) bi = q; if (bi < 0) break;
+                        Voice *vv = g_ed_v[bi]; o += snprintf(line + o, sizeof line - o, " [%llx fmt %d rate %u pitch %.2f delta %.0f step %.0f q %d off %d]", (unsigned long long)vv->key, vv->fmt, vv->rate, vv->pitch, g_ed_d[bi], g_ed_s[bi], vv->qn, vv->off); g_ed_v[bi] = NULL; }
+                    rt_log("audio", "%s", line); } for (int e = 0; e < 8; e++) g_ev_at_break[e] += g_ev[e] != 0; } }
+            g_jl_last[st][i][k] = b[n - 1];
+        } }
+    static LARGE_INTEGER t0, fq; LARGE_INTEGER now; QueryPerformanceCounter(&now); if (!t0.QuadPart) { QueryPerformanceFrequency(&fq); t0 = now; }
+    if (st == 1 && now.QuadPart - t0.QuadPart > 10 * fq.QuadPart) { t0 = now;
+        for (int s2 = 0; s2 < 2; s2++) for (int i = 0; i < g_nmix; i++) { char line[600]; int o = 0;
+            for (int k = 0; k < g_mix[i].ch; k++) if (g_jl_n[s2][i][k]) o += snprintf(line + o, sizeof line - o, " %d:%lld", k, g_jl_n[s2][i][k]);
+            if (o) rt_log("audio", "edge breaks %s, %s %llx (buffer:count):%s", s2 ? "after effects + submix" : "after the voices", g_mix[i].final ? "FinalMix" : "SubMix", (unsigned long long)g_mix[i].key, line); }
+        rt_log("audio", "edge breaks in SubMix buffer 0: %lld; frames with each event among them: start %lld resume %lld stop %lld pause %lld release %lld re-acquire %lld dry %lld dest %lld (all frames: %lld %lld %lld %lld %lld %lld %lld %lld)", g_breaks, g_ev_at_break[0], g_ev_at_break[1], g_ev_at_break[2], g_ev_at_break[3], g_ev_at_break[4], g_ev_at_break[5], g_ev_at_break[6], g_ev_at_break[7], g_ev_all[0], g_ev_all[1], g_ev_all[2], g_ev_all[3], g_ev_all[4], g_ev_all[5], g_ev_all[6], g_ev_all[7]);
+        memset(g_ev_at_break, 0, sizeof g_ev_at_break); memset(g_ev_all, 0, sizeof g_ev_all); g_breaks = 0;
+        memset(g_jl_n, 0, sizeof g_jl_n); }
+}
 static int depth_of(Mix *m) { int d = 0; for (Mix *p = m; p && !p->final && d < 8; p = mix_get(p->dest, 0)) d++; return d; }
 static float g_out[2 * FR_MAX];
 static void render_frame(void) {
     int n = (int)g_frame; if (n > FR_MAX) n = FR_MAX;
     for (int i = 0; i < g_nmix; i++) if (g_mix[i].used) for (int k = 0; k < g_mix[i].ch; k++) memset(g_mix[i].buf[k], 0, sizeof(float) * (size_t)n);
+    for (int i = 0; i < g_nmix; i++) if (g_mix[i].used) for (int k = 0; k < g_mix[i].ch; k++) {      /* depop: a stopped voice's last value decays instead of stepping to 0 (a click at the frame edge) */
+        float dv = g_mix[i].depop[k]; if (dv == 0) continue;
+        for (int s = 0; s < n; s++) { g_mix[i].buf[k][s] += dv; dv *= 0.962189f; }
+        g_mix[i].depop[k] = fabsf(dv) < 0.5f ? 0 : dv;
+    }
     for (int i = 0; i < g_nvoices; i++) { Voice *v = g_voices[i]; if (v->valid && v->state == 0) voice_render(v, n); }
+    jl_check(0, n); g_ed_n = 0;                                   /* SPLAT_AUDIO_JUMPLOG: breaks at the frame edge, per stage and buffer */
     int maxd = 0; for (int i = 0; i < g_nmix; i++) if (g_mix[i].used) { g_mix[i].depth = depth_of(&g_mix[i]); if (g_mix[i].depth > maxd) maxd = g_mix[i].depth; }
     for (int dp = maxd; dp >= 0; dp--)                /* deepest SubMix first; the FinalMix (depth 0) last */
         for (int i = 0; i < g_nmix; i++) {
@@ -243,6 +305,8 @@ static void render_frame(void) {
             Mix *d = m->final ? NULL : mix_get(m->dest, 0);
             if (d) for (int s = 0; s < m->ch; s++) for (int t = 0; t < d->ch; t++) { float g = m->vol[s][t]; if (g != 0) for (int k = 0; k < n; k++) d->buf[t][k] += m->buf[s][k] * g; }
         }
+    jl_check(1, n);
+    for (int e = 0; e < 8; e++) { g_ev_all[e] += g_ev[e] != 0; g_ev[e] = 0; }
     Mix *f = g_sink.mix ? mix_get(g_sink.mix, 0) : NULL;
     for (int i = 0; i < n; i++) {
         float l = 0, r = 0;
@@ -261,12 +325,26 @@ static void render_frame(void) {
 /* ---------------------------------------------------------------- renderer */
 static uint64_t g_event;
 static volatile LONG g_running;
+/* 2026-12-09 (choppy, gargling sound): the event on an ABSOLUTE schedule, one per frame (200 a second at 240/48k), like the
+ * hardware. The old relative 5 ms timer drifted to ~187 a second, the renderer then made up with extra frames per update,
+ * and the game's aux effects (one frame per update) lost their block alignment. The period is trimmed by 2 % either way
+ * to keep the device queue at 30-80 ms (its clock wins in the long run). */
 static DWORD WINAPI frame_thread(LPVOID arg) {
     (void)arg;
     HANDLE t = CreateWaitableTimerExW(NULL, NULL, 0x00000002, TIMER_ALL_ACCESS);
+    LARGE_INTEGER fq, next; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&next);
     for (;;) {
-        LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((uint64_t)g_frame * 10000000ULL / g_rate);
-        if (t) { SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE); WaitForSingleObject(t, INFINITE); } else Sleep(5);
+        double per = (double)g_frame / (double)g_rate;
+        int q = audio_out_queued_ms();
+        if (q >= 0 && q < 30) per *= 0.98; else if (q > 80) per *= 1.02;
+        next.QuadPart += (LONGLONG)(per * (double)fq.QuadPart);
+        LARGE_INTEGER now; QueryPerformanceCounter(&now);
+        if (next.QuadPart < now.QuadPart - fq.QuadPart / 10) next = now;      /* 100 ms behind (a stall): do not burst to catch up */
+        LONGLONG left = next.QuadPart - now.QuadPart;
+        if (left > 0) {
+            LARGE_INTEGER due; due.QuadPart = -(left * 10000000LL / fq.QuadPart);
+            if (t && due.QuadPart < 0) { SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE); WaitForSingleObject(t, INFINITE); } else Sleep(1);
+        }
         if (g_running && g_event) os_event_signal(g_event);
     }
     return 0;
@@ -283,6 +361,7 @@ static void r_open(Ctx *c) {                          /* (AudioRendererHandle *,
 static void r_start(Ctx *c) { g_running = 1; RET(0); }
 static void r_stop(Ctx *c) { g_running = 0; }
 static double g_acc;
+static int g_multi = -1;                             /* SPLAT_AUDIO_MULTI=1: the old way (frames by wall clock per update) */
 static void r_update(Ctx *c) {
     AcquireSRWLockExclusive(&g_lock);
     {   /* updates per second vs the 200 the hardware does (240 samples at 48 kHz) */
@@ -297,6 +376,7 @@ static void r_update(Ctx *c) {
      * Input replays: the game clock. SPLAT_AUDIO_PERUPDATE=1: one frame per update. */
     static LARGE_INTEGER last, qf; static int perupd = -1;
     if (perupd < 0) { perupd = getenv("SPLAT_AUDIO_PERUPDATE") && atoi(getenv("SPLAT_AUDIO_PERUPDATE")); QueryPerformanceFrequency(&qf); }
+    if (g_multi < 0) g_multi = getenv("SPLAT_AUDIO_MULTI") && atoi(getenv("SPLAT_AUDIO_MULTI"));
     LARGE_INTEGER tnow; QueryPerformanceCounter(&tnow);
     double frames = 1.0;
     static int lock = -1; static double gt_last = -1;
@@ -305,18 +385,14 @@ static void r_update(Ctx *c) {
         frames = gt_last < 0 ? 1.0 : (gt - gt_last) * (double)g_rate / (double)g_frame; if (frames > 16.0) frames = 16.0; if (frames < 0) frames = 0; gt_last = gt; }
     else if (!perupd && last.QuadPart) { frames = (double)(tnow.QuadPart - last.QuadPart) / (double)qf.QuadPart * (double)g_rate / (double)g_frame; if (frames > 4.0) frames = 4.0; }
     last = tnow;
-    g_acc += frames;
-    int nf = (int)g_acc; g_acc -= nf;
-    if (!lock) {                                      /* keep 40-100 ms queued at the device: its clock wins over ours */
-        int q = audio_out_queued_ms();
-        if (q >= 0 && q < 40 && nf < 6) nf++;
-        else if (q > 100 && nf > 0) nf--;
-    }
+    int nf;
+    if (lock || perupd < 0 || g_multi) { g_acc += frames; nf = (int)g_acc; g_acc -= nf; }      /* replays: the game clock */
+    else nf = 1;                                      /* the hardware's rule: one frame per update (the event keeps the pace) */
     for (int f = 0; f < nf; f++) render_frame();
     for (int i = 0; i < g_nvoices; i++) {
         Voice *v = g_voices[i];
         if (!v->valid || v->state != 0) continue;
-        if (!v->qn && !v->starved) { v->starved = 1;
+        if (!v->qn && !v->starved) { v->starved = 1; g_ev[6]++;
             if (alog_on() && VSEC(v) >= 1.0) rt_log("audio", "voice %llx: ran dry (no buffers queued) after %.2f s played, %llu appended", (unsigned long long)v->key, VSEC(v), (unsigned long long)v->appended); }
     }
     if (alog_on()) {
@@ -356,21 +432,27 @@ static void mp_addr(Ctx *c) { AcquireSRWLockExclusive(&g_lock); uint64_t a = rec
 static void mp_size(Ctx *c) { AcquireSRWLockExclusive(&g_lock); uint64_t s = rec(A0)->pool_size; ReleaseSRWLockExclusive(&g_lock); RET(s); }
 
 /* ---------------------------------------------------------------- voices */
+static void depop(Voice *v) {                       /* the voice stops sounding now: its last output fades in its mix */
+    Mix *d = v->dest ? mix_get(v->dest, 0) : NULL;
+    if (d && v->state == 0) for (int j = 0; j < d->ch; j++) d->depop[j] += v->last[j];
+    memset(v->last, 0, sizeof v->last);
+}
 static void v_acquire(Ctx *c) {                       /* (config, voice, int rate, int channels, format, int prio, const void *param, size_t) -> bool */
     AcquireSRWLockExclusive(&g_lock);
     Voice *v = rec(A1);
     int fresh = !v->valid;
+    if (v->valid && v->state == 0) { g_ev[5]++; depop(v); }
     v->valid = 1; v->state = 1; v->rate = (uint32_t)A2; v->pitch = 1.0f; v->played = 0; v->qn = v->rn = 0; v->off = 0;
     v->ch = (int)(uint32_t)A3; if (v->ch < 1) v->ch = 1; if (v->ch > VCH) v->ch = VCH;
     v->fmt = (int)(uint32_t)A4; v->vol = v->vol_prev = 1.0f; v->dest = 0; v->primed = 0; v->frac = 0; v->starved = 0;
-    memset(v->mixv, 0, sizeof v->mixv); memset(v->mixv_prev, 0, sizeof v->mixv_prev); memset(v->bq, 0, sizeof v->bq);
+    memset(v->mixv, 0, sizeof v->mixv); memset(v->mixv_prev, 0, sizeof v->mixv_prev); memset(v->bq, 0, sizeof v->bq); memset(v->last, 0, sizeof v->last);
     memset(v->coef, 0, sizeof v->coef); v->h1 = v->h2 = 0;
     if (v->fmt == 6 && A6 && A7 >= 32) { for (int k = 0; k < 16; k++) v->coef[k] = G16(A6 + 2 * k); if (A7 >= 38) { v->h1 = G16(A6 + 34); v->h2 = G16(A6 + 36); } }
-    if (fresh && g_nvoices < 2048) g_voices[g_nvoices++] = v;
+    (void)fresh; if (!v->listed && g_nvoices < 2048) { g_voices[g_nvoices++] = v; v->listed = 1; }
     ReleaseSRWLockExclusive(&g_lock);
     RET(1);
 }
-static void v_release(Ctx *c) { AcquireSRWLockExclusive(&g_lock); Voice *v = rec(A1); v->valid = 0; v->qn = v->rn = 0; ReleaseSRWLockExclusive(&g_lock); }
+static void v_release(Ctx *c) { AcquireSRWLockExclusive(&g_lock); Voice *v = rec(A1); if (v->valid) { if (v->state == 0) g_ev[4]++; depop(v); } v->valid = 0; v->qn = v->rn = 0; ReleaseSRWLockExclusive(&g_lock); }
 static void v_valid(Ctx *c) { AcquireSRWLockExclusive(&g_lock); int ok = rec(A0)->valid; ReleaseSRWLockExclusive(&g_lock); RET(ok); }
 static void v_set_state(Ctx *c) {
     AcquireSRWLockExclusive(&g_lock);
@@ -379,6 +461,8 @@ static void v_set_state(Ctx *c) {
         rt_log("audio", "voice %llx: state %d -> %d after %.2f s played (rate %u, pitch %.3f, %d buffers queued, %llu appended, %llu released)",
                (unsigned long long)v->key, v->state, (int)A1, VSEC(v), v->rate, v->pitch, v->qn, (unsigned long long)v->appended, (unsigned long long)v->released_n);
     int was = v->state;
+    if (was == 0 && (int)A1 != 0) depop(v);
+    if (was != (int)A1) g_ev[(int)A1 == 0 ? (was == 2 ? 1 : 0) : (int)A1 == 2 ? 3 : 2]++;
     v->state = (int)A1;
     if (v->state == 1) {                              /* stopped: every queued buffer is released */
         while (v->qn) release_head(v);
@@ -395,7 +479,7 @@ static void v_mixvol(Ctx *c) {                        /* (voice, mix, float volu
     if (s >= 0 && s < VCH && d >= 0 && d < MCH) v->mixv[s][d] = f >= -128.0f && f < 128.0f ? f : 0.0f;
     ReleaseSRWLockExclusive(&g_lock);
 }
-static void v_dest(Ctx *c) { AcquireSRWLockExclusive(&g_lock); rec(A1)->dest = A2; ReleaseSRWLockExclusive(&g_lock); }
+static void v_dest(Ctx *c) { AcquireSRWLockExclusive(&g_lock); { Voice *v = rec(A1); if (v->valid && v->state == 0 && v->dest != A2) { g_ev[7]++; depop(v); } } rec(A1)->dest = A2; ReleaseSRWLockExclusive(&g_lock); }
 static void v_biquad(Ctx *c) {                        /* (voice, int index, const BiquadFilterParameter &) */
     AcquireSRWLockExclusive(&g_lock);
     Voice *v = rec(A0); int i = (int)(uint32_t)A1;
@@ -405,7 +489,7 @@ static void v_biquad(Ctx *c) {                        /* (voice, int index, cons
         b->on = on;
         b->b0 = (float)G16(A2 + 2) / 16384.0f; b->b1 = (float)G16(A2 + 4) / 16384.0f; b->b2 = (float)G16(A2 + 6) / 16384.0f;
         b->a1 = (float)G16(A2 + 8) / 16384.0f; b->a2 = (float)G16(A2 + 10) / 16384.0f;
-        if (alog_on() && on) { static int nb; if (nb++ < 8) rt_log("audio", "biquad %d on %d: b %.3f %.3f %.3f a %.3f %.3f", i, on, b->b0, b->b1, b->b2, b->a1, b->a2); }
+        if (alog_on() && (on || G32(A2 + 2) || G32(A2 + 6) || G16(A2 + 10))) { static int nb; if (nb++ < 40) { char hx[80]; int o = 0; for (int k = 0; k < 12; k++) o += snprintf(hx + o, sizeof hx - o, "%02x ", G8(A2 + k)); rt_log("audio", "biquad %d voice %llx raw %s-> on %d b %.3f %.3f %.3f a %.3f %.3f", i, (unsigned long long)A0, hx, on, b->b0, b->b1, b->b2, b->a1, b->a2); } }
     }
     ReleaseSRWLockExclusive(&g_lock);
 }

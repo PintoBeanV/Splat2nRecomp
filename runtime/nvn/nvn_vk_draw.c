@@ -4496,10 +4496,16 @@ static void exec(const Cmd *m, int depth) {
         int level = (v.set & 0x81) == 0x81 ? v.lvl0 : 0, layer = (v.set & 0x82) == 0x82 ? v.lay0 : 0;
         int whole = a[6] || (r[0] == 0 && r[1] == 0 && r[2] == 0 && r[3] >= lvl_(t->b.width, level) && r[4] >= lvl_(t->b.height, level));
         pass_end();
+        /* 2026-12-09 (Plaza start: one ClearTexture cost 312 ms): a texture with no image yet was made AND read from guest
+         * memory, then overwritten by this clear. A whole-texture clear (one level, one layer) marks it GPU-written first,
+         * so its image is made without the read; undone below if the clear cannot be done. SPLAT_CLEAR_NOREAD=0: off. */
+        static int noread = -1; if (noread < 0) { const char *e = getenv("SPLAT_CLEAR_NOREAD"); noread = !(e && *e == '0'); }
+        int skip_read = noread && whole && !t->gpu_written && nvn_front_tex_levels(t) == 1 && nvn_front_tex_layers(t) == 1;
+        if (skip_read) t->gpu_written = 1;
         VTex *vt = vt_get(t);
         int comps = t->b.format >= 1 && t->b.format <= 0x30 ? (t->b.format - 1) / 12 + 1 : 4;
-        if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !nvn_front_fmt(t->b.format, &f) || f.kind == 4 || vt->decode || vt->expand) { nvn_vk_missing("nvnCommandBufferClearTexture of a depth, compressed or 3-component texture"); break; }
-        if (!whole || ((unsigned)a[4] & ((1u << comps) - 1)) != (1u << comps) - 1) { nvn_vk_missing("nvnCommandBufferClearTexture of a part of a level or with a partial channel mask"); break; }
+        if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !nvn_front_fmt(t->b.format, &f) || f.kind == 4 || vt->decode || vt->expand) { if (skip_read) { t->gpu_written = 0; t->dirty = 1; } nvn_vk_missing("nvnCommandBufferClearTexture of a depth, compressed or 3-component texture"); break; }
+        if (!whole || ((unsigned)a[4] & ((1u << comps) - 1)) != (1u << comps) - 1) { if (skip_read) { t->gpu_written = 0; t->dirty = 1; } nvn_vk_missing("nvnCommandBufferClearTexture of a part of a level or with a partial channel mask"); break; }
         cmd_begin();
         vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)level, 1, (uint32_t)(vt->is3d ? 0 : layer), 1};
