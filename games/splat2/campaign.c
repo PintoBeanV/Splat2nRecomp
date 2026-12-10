@@ -275,7 +275,8 @@ static void ours_show(int show) {
         float *sc = (float *)(uintptr_t)(g_pane[i] - PANE_SCALE_BACK);
         uint8_t *flag = (uint8_t *)(uintptr_t)(g_pane[i] - PANE_FLAG_BACK);
         if (!show) {
-            if (!g_ours_hidden) { g_saved_scale[i][0] = sc[0]; g_saved_scale[i][1] = sc[1]; g_saved_flag[i] = *flag; }
+            if (!g_ours_hidden && (sc[0] != 0.0f || sc[1] != 0.0f)) { g_saved_scale[i][0] = sc[0]; g_saved_scale[i][1] = sc[1]; g_saved_flag[i] = *flag; }      /* never save our own hidden state as the original */
+            else if (!g_ours_hidden && g_saved_scale[i][0] == 0.0f && g_saved_scale[i][1] == 0.0f) { g_saved_scale[i][0] = g_saved_scale[i][1] = 1.0f; g_saved_flag[i] = (uint8_t)(*flag | 1); }      /* nothing saved yet: the badge parts are shown at 1.0 */
             sc[0] = sc[1] = 0.0f; *flag &= (uint8_t)~1;                       /* bit 0: visible */
         } else if (g_ours_hidden) {
             sc[0] = g_saved_scale[i][0]; sc[1] = g_saved_scale[i][1]; *flag = (uint8_t)((*flag & ~1) | (g_saved_flag[i] & 1));
@@ -314,8 +315,11 @@ static void lookup_probe(Ctx *c, uint64_t target) {
         int ours = s && !_stricmp((const char *)(uintptr_t)s, KETTLE_MAP);
         if (g_cardlog) { printf("campaign: card %llx filled with %s\n", (unsigned long long)card, s ? (const char *)(uintptr_t)s : "?"); fflush(stdout); }
         if (ours) {
-            find_panes(card);
-            g_card = card; g_card_at = GetTickCount64(); g_ours_hidden = 0; pick_group(card);
+            /* E054 (2026-12-10, user picture: level 8 without its badge): the game fills a card again as the player moves.
+             * A refill of our card while its panes are hidden must keep the saved originals: resetting g_ours_hidden made
+             * the next hide save scale 0 as the "original", and the card's next kettle got that back */
+            if (!(card == g_card && g_group_lo && g_ours_hidden)) { find_panes(card); g_ours_hidden = 0; pick_group(card); }
+            g_card = card; g_card_at = GetTickCount64();
         } else if (card == g_card && g_group_lo) { ours_show(1); g_card = 0; g_group_lo = 0; }   /* our card now shows another kettle */
     }
     if (g_group_lo) {                                                  /* keep ours hidden (animations may set them again) */
