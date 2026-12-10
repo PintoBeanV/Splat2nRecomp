@@ -42,6 +42,7 @@ int main(int argc, char **argv) {
     /* 2026-12-08, the BACKGROUND SHADER BUILDER: the save picker's shader panel starts this exe again with
      * SPLAT_SHADER_BUILDER=<group mask> (runtime/shader_builder.h): a hidden window and the Vulkan device, no game; the
      * preparation thread prepares the chosen groups (nvn_vk_m4.c bld_main) and ends the process itself. */
+    if (!getenv("SSBU_VK_RS_ALWAYS")) _putenv_s("SSBU_VK_RS_ALWAYS", "1");      /* E063: one shader set for every render resolution (builder and game alike) */
     const char *bldm = getenv("SPLAT_SHADER_BUILDER");
     int builder = bldm && atoi(bldm) > 0;
     if (builder) {

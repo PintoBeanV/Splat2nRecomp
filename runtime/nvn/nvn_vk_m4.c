@@ -118,7 +118,7 @@ static uint64_t ssrc_hb(const SSrc *o) {
     uint64_t h = fnv(0xcbf29ce484222325ULL ^ (uint64_t)o->stage, o->code, (size_t)o->code_len);
     if (o->stage == 5) { h = fnv(h, o->local, sizeof o->local); h = fnv(h, &o->smem, 4); h = fnv(h, &o->lmem, 4); }
     if (o->cdata) h = fnv(h ^ o->cdata_size, o->cdata, o->cdata_size);
-    if (o->stage == 1 && RS_ON) h = fnv(h, "rs1", 3);      /* track O: the fragment stages of a run with an internal resolution scale are another translation (MxIn.screen_scale); at 1.0 the hash is the one it always was */
+    if (o->stage == 1 && RS_TR) h = fnv(h, "rs1", 3);      /* track O: the fragment stages of a run with an internal resolution scale are another translation (MxIn.screen_scale); at 1.0 the hash is the one it always was */
     if ((o->stage == 0 || o->stage == 1) && ryu_wanted()) h = fnv(h, o->stage == 0 && !getenv("SPLAT_RYU_ATTRS_OLD") ? "ryu3" : "ryu2", 4);      /* ryu3 (2026-11-29, E035): vertex stages with typed integer inputs */      /* the shader helper's stages: records of their own (ryu2: DebugMode output; the optimised GLSL has float - bool errors) */
     return fnv(h, &ver, 4);
 }
@@ -287,7 +287,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
             memcpy(in.local_size, src->local, sizeof in.local_size); in.smem_bytes = src->smem; in.lmem_bytes = src->lmem;
         }
         snprintf(what, sizeof what, "program #%d %s stage", src->serial, s == 5 ? "compute" : s ? "fragment" : "vertex");
-        if (s == 1 && RS_ON) in.screen_scale = 1;
+        if (s == 1 && RS_TR) in.screen_scale = 1;
         if (!mx_translate(&in, &out)) { printf("nvn_vk: %s: machine code not translated: %s\n", what, out.why); fflush(stdout); }
         else {
             uint64_t spv_hash = 0;
@@ -3618,7 +3618,7 @@ static void prep_start(void) {
         if (lf) fclose(lf);
         snprintf(kv, sizeof kv, "_pack_vl%06x", (unsigned)(lh & 0xFFFFFF));
     }      /* 2026-12-08 E056: _vl = the vertex layout versions (vertex_layouts.txt); every container is looked at again once */      /* Splat2PC: the area / pack mode's first-start list has a marker of its own (2026-12-07: "_pack", the start pack replaced common.txt) */      /* Splat2PC: the area mode's first-run list has a marker of its own (not the full preparation's) */
-    snprintf(g_prep_marker, sizeof g_prep_marker, "%s/prepared_v%u%s_s%d_%s_%04x_%04x_%08x.txt", vkc_dir(), MX_VK_VERSION, kv, RS_ON ? 1 : 0, D.has_gpl && gpl_sep() ? "lib" : D.has_vids ? "nolib" : "novi" /* a pass without libraries (SSBU_VK_PREP=1, run s10n0) must not make a later run with libraries skip theirs */, (unsigned)V.props.vendorID, (unsigned)V.props.deviceID, (unsigned)V.props.driverVersion);
+    snprintf(g_prep_marker, sizeof g_prep_marker, "%s/prepared_v%u%s_s%d_%s_%04x_%04x_%08x.txt", vkc_dir(), MX_VK_VERSION, kv, RS_TR ? 1 : 0, D.has_gpl && gpl_sep() ? "lib" : D.has_vids ? "nolib" : "novi" /* a pass without libraries (SSBU_VK_PREP=1, run s10n0) must not make a later run with libraries skip theirs */, (unsigned)V.props.vendorID, (unsigned)V.props.deviceID, (unsigned)V.props.driverVersion);
     if (on && GetFileAttributesA(g_prep_marker) != INVALID_FILE_ATTRIBUTES && !(e && atoi(e) == 2)) {
         /* 2026-10-16, the owner's order ("all of them during the white screen at the start, with a small loading screen"):
          * graphics.ini shader_load = start (default; SSBU_VK_LOAD_AT_START=0/1 wins, SSBU_VK_PREP_KEEP=<n> too): EVERY

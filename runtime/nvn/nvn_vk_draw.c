@@ -816,6 +816,11 @@ static float rs_scale(void) {
     return g_rs;
 }
 #define RS_ON (rs_scale() != 1.0f)
+/* E063 (2026-12-10): SSBU_VK_RS_ALWAYS=1 translates fragment stages the scaled way (MxIn.screen_scale) at every scale,
+ * 1.0 included (mx_fcs = 1, mx_tf returns the coordinates unchanged), so one cached shader set serves every resolution;
+ * without it a change to or from 1.0 translated every fragment stage again (minutes that looked like a freeze) */
+static int rs_tr(void) { static int v = -1; if (v < 0) { const char *e = getenv("SSBU_VK_RS_ALWAYS"); v = e && atoi(e) > 0; } return v || RS_ON; }
+#define RS_TR rs_tr()
 static int rs_screen_class(int w, int h) { for (int k = 0; k < 7; k++) if (w == 1920 >> k && h == 1080 >> k) return 1; return 0; }
 /* A coordinate of the game's grid on a scaled image (nearest image texel edge, inside 0..max). */
 static int rs_edge(int v, float s, int max) { int r = (int)floorf((float)v * s + 0.5f); return r < 0 ? 0 : r > max ? max : r; }
@@ -3616,7 +3621,7 @@ static int draw_prepare(unsigned prim) {
             if (dbg_at == -2) dbg_at = getenv("SPLAT_DBG_FRAME") ? atoll(getenv("SPLAT_DBG_FRAME")) : -1;
             if (dbg_at > 0 && g_rframe == dbg_at) pc[0] |= 0x80000000u;
         }
-        if (RS_ON) {                               /* track O: mx_fcs = game pixels per image pixel of this pass (fragment stages translated with screen_scale); points shrink with the image */
+        if (RS_TR) {                               /* track O: mx_fcs = game pixels per image pixel of this pass (fragment stages translated with screen_scale); points shrink with the image */
             float fcs = R.pass_rs ? 1.0f / R.pass_sx : 1.0f, ps = R.pass_rs ? R.point_size * R.pass_sx : R.point_size;
             memcpy(&pc[3], &fcs, 4); memcpy(&pc[2], &ps, 4);
         }
