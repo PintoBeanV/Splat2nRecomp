@@ -26,5 +26,6 @@ int gfx_menu(void);                       /* menu = off 0 | on 1 (the in-game se
 int gfx_volume(void);                     /* volume = auto -1 | 0..100 (the copies a person plays; nnaudio.c) */
 const char *gfx_language(void);           /* language = auto "" | a language code of the game (nnmisc.c) */
 void gfx_set_overlay(int on);             /* frame_time_overlay, changed while running */
+void gfx_options_reload(void);           /* read graphics.ini again (a launcher's changes, before the renderer starts) */
 int gfx_ini_set(const char *key, const char *value);      /* writes `key = value` into graphics.ini (the line replaced, comments kept; appended when missing); 1 = written */
 #endif

@@ -241,6 +241,9 @@ const GfxOptions *gfx_options(void) {
     InitOnceExecuteOnce(&g_once, opt_load, NULL, NULL);
     return &g_opt;
 }
+/* read graphics.ini again: a front end (a launcher) that changed keys with gfx_ini_set before the renderer starts calls
+ * this so the run uses the new values. Not while rendering: the struct is changed in place. */
+void gfx_options_reload(void) { gfx_options(); opt_load(NULL, NULL, NULL); }
 
 /* ---- U1, the settings menu (menu.cpp): changes while running, and the writer of graphics.ini */
 void gfx_set_overlay(int on) { gfx_options(); g_opt.overlay = on != 0; }

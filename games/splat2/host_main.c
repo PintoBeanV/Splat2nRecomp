@@ -62,6 +62,7 @@ int main(int argc, char **argv) {
         if (pk && atoi(pk) && !(sv && sv[0]) && !builder) {
             const char *splat2_save_picker(void);
             const char *slot = splat2_save_picker();
+            { void gfx_options_reload(void); gfx_options_reload(); }      /* the launcher's Options may have changed graphics.ini */
             if (!slot || !slot[0]) return 0;
             char e[80]; snprintf(e, sizeof e, "SPLAT_SAVE=%s", slot); _putenv(e);
             SetEnvironmentVariableA("SPLAT_SAVE", slot);     /* also for a Testing-tab restart (child process) */

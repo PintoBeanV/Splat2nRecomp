@@ -734,6 +734,81 @@ static void device_combo(const char *id, int input) {
     }
 }
 static bool g_mic_test;
+/* ------------------------------------------------------------------ Video page (2026-12-10)
+ * The keys of graphics.ini (gfx_options.c), the same ones a front end (the Splat2PC launcher's Options) sets before play.
+ * Written at once with gfx_ini_set; the renderer reads them at start, so most apply at the next start (marked). */
+static char g_v_val[16][32]; static int g_v_loaded;
+static const char *const V_KEYS[] = {"window", "width", "height", "resolution_scale", "vsync", "anisotropic_filtering", "latency",
+                                     "shader_wait", "profile", "frame_time_overlay", "stats_overlay"};
+enum { VK_WIN, VK_W, VK_H, VK_SCALE, VK_VSYNC, VK_ANISO, VK_LAT, VK_WAIT, VK_PROF, VK_FTIME, VK_STATS, VK_NKEY };
+static void v_load(void) {
+    for (int k = 0; k < VK_NKEY; k++) g_v_val[k][0] = 0;
+    FILE *f = fopen(gfx_options()->path, "rb"); char ln[512];
+    while (f && fgets(ln, sizeof ln, f)) {
+        char *p = ln; while (*p == ' ' || *p == '\t') p++;
+        if (*p == ';') continue;
+        for (int k = 0; k < VK_NKEY; k++) {
+            size_t kl = strlen(V_KEYS[k]); if (_strnicmp(p, V_KEYS[k], kl)) continue;
+            char *q = p + kl; while (*q == ' ' || *q == '\t') q++;
+            if (*q != '=') continue;
+            q++; while (*q == ' ' || *q == '\t') q++;
+            char *e = q + strlen(q); while (e > q && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+            snprintf(g_v_val[k], sizeof g_v_val[k], "%s", q);
+        }
+    }
+    if (f) fclose(f);
+    g_v_loaded = 1;
+}
+static bool v_combo(const char *label, int key, const char *const *keys, const char *const *names, int n, const char *tip, bool later = true) {
+    int cur = 0; for (int i = 0; i < n; i++) if (!_stricmp(g_v_val[key], keys[i])) cur = i;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16);
+    bool ch = ImGui::Combo(label, &cur, names, n);
+    if (tip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+    if (later) { ImGui::SameLine(); ImGui::TextDisabled("(next start)"); }
+    if (ch) { snprintf(g_v_val[key], sizeof g_v_val[key], "%s", keys[cur]); gfx_ini_set(V_KEYS[key], keys[cur]); status("Video: %s = %s saved", V_KEYS[key], keys[cur]); }
+    return ch;
+}
+static void page_video(void) {
+    if (!g_v_loaded) v_load();
+    if (g_status[0] && GetTickCount64() - g_status_at < 6000) ImGui::TextColored(ACC2, "%s", g_status);
+    else ImGui::TextDisabled("Saved at once to graphics.ini (the launcher's Options use the same file). Most apply at the next start.");
+    ImGui::SeparatorText("Window");
+    static const char *const wk[] = {"windowed", "borderless", "fullscreen"}, *const wn[] = {"Window", "Borderless window", "Full screen"};
+    v_combo("Display", VK_WIN, wk, wn, 3, "F11 switches between window and borderless right now.");
+    static const char *const sk[] = {"1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"}, *const sn[] = {"1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
+    char cur[32]; snprintf(cur, sizeof cur, "%sx%s", g_v_val[VK_W][0] ? g_v_val[VK_W] : "1280", g_v_val[VK_H][0] ? g_v_val[VK_H] : "720");
+    int si = -1; for (int i = 0; i < 5; i++) if (!strcmp(cur, sk[i])) si = i;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16);
+    if (ImGui::BeginCombo("Window size", si >= 0 ? sn[si] : cur)) {
+        for (int i = 0; i < 5; i++) if (ImGui::Selectable(sn[i], i == si)) {
+            char w[8], h[8]; sscanf(sk[i], "%7[0-9]x%7[0-9]", w, h);
+            snprintf(g_v_val[VK_W], 32, "%s", w); snprintf(g_v_val[VK_H], 32, "%s", h);
+            gfx_ini_set("width", w); gfx_ini_set("height", h); status("Video: window size %s saved", sn[i]);
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(); ImGui::TextDisabled("(next start; window mode only)");
+    ImGui::SeparatorText("Picture");
+    static const char *const rk[] = {"0.50", "0.75", "1.00", "1.25", "1.50", "2.00"}, *const rn[] = {"960 x 540", "1440 x 810", "1920 x 1080 (game)", "2400 x 1350", "2880 x 1620", "3840 x 2160"};
+    char rs[32]; snprintf(rs, sizeof rs, "%.2f", g_v_val[VK_SCALE][0] ? atof(g_v_val[VK_SCALE]) : 1.0);
+    snprintf(g_v_val[VK_SCALE], sizeof g_v_val[VK_SCALE], "%s", rs);
+    v_combo("Render resolution", VK_SCALE, rk, rn, 6, "The size the game is drawn at; lower for a weak GPU.");
+    static const char *const vk[] = {"auto", "display", "clock", "off"}, *const vn[] = {"Auto", "Display", "Own 60 Hz clock", "Off (tearing)"};
+    v_combo("VSync", VK_VSYNC, vk, vn, 4, "Auto: matches the monitor. Off: lowest delay, can tear.");
+    static const char *const ak[] = {"game", "2", "4", "8", "16"}, *const an[] = {"As the game", "2x", "4x", "8x", "16x"};
+    v_combo("Texture filtering", VK_ANISO, ak, an, 5, "Sharper textures seen at an angle.");
+    static const char *const pk[] = {"custom", "low"}, *const pn[] = {"Off", "On (960 x 540, clock, game filtering)"};
+    v_combo("Low-end PC preset", VK_PROF, pk, pn, 2, "For a weak or integrated GPU; overrides the three rows above.");
+    ImGui::SeparatorText("Timing");
+    static const char *const lk[] = {"normal", "low", "lowest"}, *const ln2[] = {"Normal", "Low", "Lowest"};
+    v_combo("Input delay", VK_LAT, lk, ln2, 3, "Low / Lowest read the controls later in each frame.");
+    static const char *const hk[] = {"hold", "skip"}, *const hn[] = {"Wait for it", "Skip the object"};
+    v_combo("Shader not ready", VK_WAIT, hk, hn, 2, "Wait: a short stall with the right picture. Skip: the object is missing for a moment.");
+    static const char *const ok[] = {"off", "on"}, *const on[] = {"Off", "On"};
+    if (v_combo("Frame time in title", VK_FTIME, ok, on, 2, "Frames per second and frame time in the window title.", false)) gfx_set_overlay(!_stricmp(g_v_val[VK_FTIME], "on"));
+    v_combo("Stats box", VK_STATS, ok, on, 2, "F2 switches it right now.");
+}
+
 static void page_audio(void) {
     if (g_status[0] && GetTickCount64() - g_status_at < 6000) ImGui::TextColored(ACC2, "%s", g_status);
     else ImGui::TextDisabled("Changes are saved at once (config\\audio.ini).");
@@ -896,6 +971,10 @@ static void draw_menu(int width, int height) {
     if (ImGui::BeginTabBar("tabs")) {
         static int tab_ctl = -1;      /* SPLAT_MENU_TAB=Controls (test aid) */
         if (tab_ctl < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_ctl = e && !_stricmp(e, "Controls") ? 1 : 0; }
+        static int tab_vid = -1;      /* SPLAT_MENU_TAB=Video (test aid) */
+        if (tab_vid < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_vid = e && !_stricmp(e, "Video") ? 1 : 0; }
+        if (ImGui::BeginTabItem("Video", NULL, tab_vid == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_vid = 2; page_video(); ImGui::EndTabItem(); }
+        else g_v_loaded = 0;          /* read the file again when the tab is shown next */
         if (ImGui::BeginTabItem("Controls", NULL, tab_ctl == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_ctl = 2; page_controls(); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Input")) { page_input(); ImGui::EndTabItem(); }
         static int tab_au = -1;       /* SPLAT_MENU_TAB=Audio (test aid) */

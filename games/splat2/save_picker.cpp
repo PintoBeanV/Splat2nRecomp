@@ -23,6 +23,10 @@
 extern "C" {
 #include "nx_formats.h"
 #include "input_glyph.h"
+extern "C" {
+#include "gfx_options.h"                                  // Options: graphics.ini
+#include "audio_out.h"                                    // Options: config\audio.ini
+}
 #include "shader_builder.h"                              // the background shader builder's shared block (2026-12-08)
 }
 
@@ -1044,9 +1048,282 @@ void mm_choose(int i) {
     case MM_EXIT: PostMessageA(S.hwnd, WM_CLOSE, 0, 0); break;
     }
 }
-/* Options and Mods: what they will hold (first look; the user shapes them) */
-const float PN_X = 290, PN_Y = 110, PN_W = 700, PN_H = 470;
+/* ------------------------------------------------------------------ Options (user 2026-12-10)
+ * Three tabs, the same settings as the in-game Esc menu, saved at once to the same files:
+ *   VIDEO    graphics.ini (runtime/nvn/gfx_options.c; gfx_ini_set writes a key, gfx_options_reload at the end of the
+ *            launcher so the run uses it)
+ *   AUDIO    config\audio.ini (runtime/audio_out.c)
+ *   CONTROLS the active input profile (runtime/input_map.h; key binding stays in the Esc menu's Input tab)
+ * One row per setting: left / right (or a click on the arrows / the bar) changes it; a help line explains the chosen row. */
+enum { OK_CHOICE, OK_SLIDER, OK_BUTTON, OK_INFO };
+struct ORow { const char *label; int kind; char value[96]; float frac; const char *help; bool dim; };
+const char *const OT_NAME[3] = {"VIDEO", "AUDIO", "CONTROLS"};
+struct OptState {
+    int tab = 0, sel = 0; bool loaded = false;
+    /* video: indexes into the tables below */
+    int win = 0, size = 0, scale = 2, vsync = 0, aniso = 0, lat = 0, wait = 0, low = 0, ftime = 0, stats = 0;
+    int cw = 1280, ch = 720;                             // the file's own window size (kept when it is not in the list)
+    /* audio */
+    bool audio = false; int ndev = 0, dev = 0, missing = -1; char devs[16][128] = {};
+    /* controls */
+    InputProfile ip = {};
+} O;
+const int SIZES[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+const int NSIZE = 5;
+const float SCALES[] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+const int NSCALE = 6;
+const char *const WIN_K[] = {"windowed", "borderless", "fullscreen"}, *const WIN_N[] = {"Window", "Borderless window", "Full screen"};
+const char *const VS_K[] = {"auto", "display", "clock", "off"}, *const VS_N[] = {"Auto", "Display", "Own 60 Hz clock", "Off (tearing)"};
+const int ANISO_V[] = {0, 2, 4, 8, 16};
+const char *const LAT_K[] = {"normal", "low", "lowest"}, *const LAT_N[] = {"Normal", "Low", "Lowest"};
+
+void ini_get(const char *key, char *out, size_t n) {   // graphics.ini as written (not the profile-adjusted values)
+    out[0] = 0;
+    FILE *f = fopen(gfx_options()->path, "rb"); if (!f) return;
+    char ln[512]; size_t kl = strlen(key);
+    while (fgets(ln, sizeof ln, f)) {
+        char *p = ln; while (*p == ' ' || *p == '\t') p++;
+        if (*p == ';' || _strnicmp(p, key, kl)) continue;
+        char *q = p + kl; while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=') continue;
+        q++; while (*q == ' ' || *q == '\t') q++;
+        char *e = q + strlen(q); while (e > q && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+        snprintf(out, n, "%s", q); break;
+    }
+    fclose(f);
+}
+int pick(const char *v, const char *const *keys, int n, int def) { for (int i = 0; i < n; i++) if (!_stricmp(v, keys[i])) return i; return def; }
+void opt_load() {
+    if (O.loaded) return; O.loaded = true;
+    char v[96];
+    ini_get("window", v, sizeof v); O.win = pick(v, WIN_K, 3, 0);
+    ini_get("width", v, sizeof v); O.cw = atoi(v) >= 320 ? atoi(v) : 1280;
+    ini_get("height", v, sizeof v); O.ch = atoi(v) >= 180 ? atoi(v) : 720;
+    O.size = -1; for (int i = 0; i < NSIZE; i++) if (SIZES[i][0] == O.cw && SIZES[i][1] == O.ch) O.size = i;
+    ini_get("resolution_scale", v, sizeof v); float sc = v[0] ? (float)atof(v) : 1.0f;
+    O.scale = 2; for (int i = 0; i < NSCALE; i++) if (fabsf(SCALES[i] - sc) < 0.01f) O.scale = i;
+    ini_get("vsync", v, sizeof v); O.vsync = pick(v, VS_K, 4, 0);
+    ini_get("anisotropic_filtering", v, sizeof v); O.aniso = 0; for (int i = 1; i < 5; i++) if (atoi(v) == ANISO_V[i]) O.aniso = i;
+    ini_get("latency", v, sizeof v); O.lat = pick(v, LAT_K, 3, 0);
+    ini_get("shader_wait", v, sizeof v); O.wait = !_stricmp(v, "skip");
+    ini_get("profile", v, sizeof v); O.low = !_stricmp(v, "low");
+    ini_get("frame_time_overlay", v, sizeof v); O.ftime = !_stricmp(v, "on");
+    ini_get("stats_overlay", v, sizeof v); O.stats = !_stricmp(v, "on");
+    input_profile_get(&O.ip);
+}
+void opt_audio() {                                       // the sound device opens with the Audio tab (the game reuses it)
+    if (O.audio) return; O.audio = true;
+    audio_out_init();
+    O.ndev = 1; snprintf(O.devs[0], 128, "System default");
+    char names[15][128]; int n = audio_out_list(0, names, 15);
+    printf("launcher options: %d output devices, current \"%s\"\n", n, audio_out_device(0)); for (int i = 0; i < n; i++) printf("  device: %s\n", names[i]); fflush(stdout);
+    for (int i = 0; i < n; i++) snprintf(O.devs[O.ndev++], 128, "%s", names[i]);
+    O.dev = 0; const char *cur = audio_out_device(0);
+    for (int i = 1; i < O.ndev; i++) if (cur && !strcmp(cur, O.devs[i])) O.dev = i;
+    if (cur && cur[0] && !O.dev && O.ndev < 16) { snprintf(O.devs[O.ndev], 128, "%s", cur); O.missing = O.dev = O.ndev++; }      // the saved choice stays visible
+}
+int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : 10; }
+float sens_frac(float s) { return logf(s / 0.1f) / logf(50.0f); }         // 0.1 .. 5.0, logarithmic like the Esc menu
+float frac_sens(float f) { return 0.1f * powf(50.0f, f < 0 ? 0 : f > 1 ? 1 : f); }
+void opt_row(int i, ORow *r) {
+    memset(r, 0, sizeof *r); r->kind = OK_CHOICE;
+    if (O.tab == 0) switch (i) {
+    case 0: r->label = "Display"; snprintf(r->value, 96, "%s", WIN_N[O.win]);
+        r->help = "Window, a borderless window over the monitor, or full screen. F11 switches between window and borderless while playing."; break;
+    case 1: r->label = "Window size"; if (O.size >= 0) snprintf(r->value, 96, "%d x %d", SIZES[O.size][0], SIZES[O.size][1]); else snprintf(r->value, 96, "%d x %d (own)", O.cw, O.ch);
+        r->dim = O.win != 0; r->help = O.win ? "Only for Display = Window (borderless and full screen use the monitor's size)." : "The size of the game window. The picture keeps its 16:9 shape."; break;
+    case 2: { float s = SCALES[O.scale]; r->label = "Render resolution"; snprintf(r->value, 96, "%d x %d%s", (int)(1920 * s + 0.5f), (int)(1080 * s + 0.5f), s == 1.0f ? " (game)" : "");
+        r->dim = O.low != 0; r->help = O.low ? "Set by the low-end PC preset (it uses 960 x 540)." : "The size the game is drawn at. 1920 x 1080 is the game's own; lower for a weak GPU, higher (strong GPUs only) for a sharper picture."; break; }
+    case 3: r->label = "VSync"; snprintf(r->value, 96, "%s", VS_N[O.vsync]); r->dim = O.low != 0;
+        r->help = O.low ? "Set by the low-end PC preset (own 60 Hz clock)." : "Auto: matches your monitor (60 / 120 / 240 Hz exact, else the own clock). Off: lowest delay, the picture can tear."; break;
+    case 4: r->label = "Texture filtering"; if (O.aniso) snprintf(r->value, 96, "%dx", ANISO_V[O.aniso]); else snprintf(r->value, 96, "As the game");
+        r->dim = O.low != 0; r->help = "Sharper textures on floors and walls seen at an angle. Costs little on any GPU. 'As the game' = the Switch look."; break;
+    case 5: r->label = "Input delay"; snprintf(r->value, 96, "%s", LAT_N[O.lat]);
+        r->help = "Low / Lowest read the controls later in each frame, closer to the screen. Lowest can make motion a little uneven."; break;
+    case 6: r->label = "Shader not ready"; snprintf(r->value, 96, O.wait ? "Skip the object" : "Wait for it");
+        r->help = "When something needs a shader that is not built yet: wait (a short stall, the right picture) or leave it out for a moment. Build all shaders first and this rarely happens."; break;
+    case 7: r->label = "Low-end PC preset"; snprintf(r->value, 96, O.low ? "On" : "Off");
+        r->help = "For a weak or integrated GPU: 960 x 540 render resolution, the game's texture filtering, own 60 Hz clock."; break;
+    case 8: r->label = "Frame time in title"; snprintf(r->value, 96, O.ftime ? "On" : "Off");
+        r->help = "Shows frames per second and the frame time in the window title."; break;
+    case 9: r->label = "Stats box"; snprintf(r->value, 96, O.stats ? "On" : "Off");
+        r->help = "A small box in the corner with frames per second and frame time. F2 switches it while playing."; break;
+    } else if (O.tab == 1) switch (i) {
+    case 0: r->label = "Volume"; r->kind = OK_SLIDER; { int v = audio_out_volume(); r->frac = v / 100.0f; if (v) snprintf(r->value, 96, "%d %%", v); else snprintf(r->value, 96, "Muted"); }
+        r->help = "The game's whole sound. Music and effects apart: the game's own Options > Sound."; break;
+    case 1: r->label = "In the background"; snprintf(r->value, 96, audio_out_mute_background() ? "Mute" : "Keep playing");
+        r->help = "Whether the sound stops while the game window is not the active one."; break;
+    case 2: r->label = "Output device"; snprintf(r->value, 96, "%s", O.ndev ? O.devs[O.dev] : "System default");
+        r->help = !audio_out_available() ? "No sound device could be opened (SDL3.dll next to the game?)."
+               : O.dev == O.missing && O.dev > 0 ? "This device is saved but not connected right now: the sound goes to Windows' default until it is back."
+               : "Where the sound goes. System default follows Windows' choice."; break;
+    case 3: r->label = "Test sound"; r->kind = OK_BUTTON; snprintf(r->value, 96, "Play a beep");
+        r->help = "A short beep on the chosen device at the volume above."; break;
+    } else switch (i) {
+    case 0: r->label = "Mouse moves"; snprintf(r->value, 96, "%s", O.ip.mouse_mode == MOUSE_MOTION ? "Motion controls" : O.ip.mouse_mode == MOUSE_RSTICK ? "Right stick" : "Nothing");
+        r->help = "Motion controls: the mouse aims like the Switch's gyro (the game's default). Right stick: the mouse acts as the camera stick."; break;
+    case 1: r->label = "Mouse feel"; snprintf(r->value, 96, O.ip.mouse_feel == MOUSE_FEEL_DIRECT ? "Direct" : "Classic"); r->dim = O.ip.mouse_mode == MOUSE_OFF;
+        r->help = "Direct: raw mouse movement, no Windows acceleration (same hand move = same turn). Classic: the Windows cursor, with its acceleration."; break;
+    case 2: r->label = "Sensitivity (sideways)"; r->kind = OK_SLIDER; r->frac = sens_frac(O.ip.sens_x); snprintf(r->value, 96, "%.2f", O.ip.sens_x); r->dim = O.ip.mouse_mode == MOUSE_OFF;
+        r->help = "How far the aim turns per mouse movement. 1.00 = the default. The game's own Motion Sensitivity applies on top."; break;
+    case 3: r->label = "Sensitivity (up / down)"; r->kind = OK_SLIDER; r->frac = sens_frac(O.ip.sens_y); snprintf(r->value, 96, "%.2f", O.ip.sens_y); r->dim = O.ip.mouse_mode == MOUSE_OFF;
+        r->help = "The same for up and down. Set both alike for an even feel."; break;
+    case 4: r->label = "Invert mouse sideways"; snprintf(r->value, 96, O.ip.invert_x ? "On" : "Off"); r->dim = O.ip.mouse_mode == MOUSE_OFF;
+        r->help = "Turns the sideways mouse direction around."; break;
+    case 5: r->label = "Invert mouse up / down"; snprintf(r->value, 96, O.ip.invert_y ? "On" : "Off"); r->dim = O.ip.mouse_mode == MOUSE_OFF;
+        r->help = "Turns the up / down mouse direction around."; break;
+    case 6: r->label = "Stick dead zone"; r->kind = OK_SLIDER; r->frac = O.ip.deadzone / 0.5f; snprintf(r->value, 96, "%d %%", (int)(O.ip.deadzone * 100 + 0.5f));
+        r->help = "How far a gamepad stick must move before it counts. Raise it if the camera or Inkling drifts on its own."; break;
+    case 7: r->label = "Swap sticks"; snprintf(r->value, 96, O.ip.swap_sticks ? "On" : "Off");
+        r->help = "Left stick turns the camera, right stick moves."; break;
+    case 8: r->label = "Invert right stick up / down"; snprintf(r->value, 96, O.ip.invert_ry ? "On" : "Off");
+        r->help = "Turns the camera stick's up / down around."; break;
+    case 9: r->label = "Keys and buttons"; r->kind = OK_INFO; snprintf(r->value, 96, "In game: Esc > Input");
+        r->help = "Rebinding every key, mouse and gamepad button (and profiles) is in the in-game menu: press Esc while playing, Input tab."; break;
+    }
+}
+void gfx_set(const char *k, const char *v) { gfx_ini_set(k, v); }
+void opt_change(int i, int d) {                          // d = -1 / +1 (a step), or 0 = press
+    auto cyc = [&](int &v, int n) { v = ((v + (d ? d : 1)) % n + n) % n; };
+    if (O.tab == 0) {
+        char b[32];
+        switch (i) {
+        case 0: cyc(O.win, 3); gfx_set("window", WIN_K[O.win]); break;
+        case 1: if (O.win) return; if (O.size < 0) O.size = d < 0 ? NSIZE - 1 : 0; else cyc(O.size, NSIZE);
+            O.cw = SIZES[O.size][0]; O.ch = SIZES[O.size][1]; snprintf(b, sizeof b, "%d", O.cw); gfx_set("width", b); snprintf(b, sizeof b, "%d", O.ch); gfx_set("height", b); break;
+        case 2: if (O.low) return; O.scale += d ? d : 1; if (O.scale < 0) O.scale = 0; if (O.scale >= NSCALE) O.scale = d ? NSCALE - 1 : 0;
+            snprintf(b, sizeof b, "%.2f", SCALES[O.scale]); gfx_set("resolution_scale", b); break;
+        case 3: if (O.low) return; cyc(O.vsync, 4); gfx_set("vsync", VS_K[O.vsync]); break;
+        case 4: if (O.low) return; cyc(O.aniso, 5); if (O.aniso) snprintf(b, sizeof b, "%d", ANISO_V[O.aniso]); else snprintf(b, sizeof b, "game"); gfx_set("anisotropic_filtering", b); break;
+        case 5: cyc(O.lat, 3); gfx_set("latency", LAT_K[O.lat]); break;
+        case 6: O.wait = !O.wait; gfx_set("shader_wait", O.wait ? "skip" : "hold"); break;
+        case 7: O.low = !O.low; gfx_set("profile", O.low ? "low" : "custom"); break;
+        case 8: O.ftime = !O.ftime; gfx_set("frame_time_overlay", O.ftime ? "on" : "off"); break;
+        case 9: O.stats = !O.stats; gfx_set("stats_overlay", O.stats ? "on" : "off"); break;
+        }
+    } else if (O.tab == 1) {
+        switch (i) {
+        case 0: { int v = audio_out_volume() + (d ? d : 1) * 5; audio_out_set_volume(v < 0 ? 0 : v > 100 ? 100 : v); break; }
+        case 1: audio_out_set_mute_background(!audio_out_mute_background()); break;
+        case 2: if (O.ndev > 1) {
+                cyc(O.dev, O.ndev);
+                char nm[128]; snprintf(nm, sizeof nm, "%s", O.dev ? O.devs[O.dev] : "");
+                audio_out_set_device(0, nm);
+            } break;
+        case 3: if (!d) audio_out_test_tone(); break;
+        }
+    } else {
+        InputProfile &p = O.ip; float st = (d ? d : 1) * 0.05f;
+        switch (i) {
+        case 0: { int m[3] = {MOUSE_MOTION, MOUSE_RSTICK, MOUSE_OFF}, k = p.mouse_mode == MOUSE_RSTICK ? 1 : p.mouse_mode == MOUSE_OFF ? 2 : 0; cyc(k, 3); p.mouse_mode = m[k]; break; }
+        case 1: p.mouse_feel = p.mouse_feel == MOUSE_FEEL_DIRECT ? MOUSE_FEEL_CLASSIC : MOUSE_FEEL_DIRECT; break;
+        case 2: p.sens_x = frac_sens(sens_frac(p.sens_x) + st * 0.5f); break;
+        case 3: p.sens_y = frac_sens(sens_frac(p.sens_y) + st * 0.5f); break;
+        case 4: p.invert_x = !p.invert_x; break;
+        case 5: p.invert_y = !p.invert_y; break;
+        case 6: { float v = p.deadzone + st * 0.5f; p.deadzone = v < 0 ? 0 : v > 0.5f ? 0.5f : v; break; }
+        case 7: p.swap_sticks = !p.swap_sticks; break;
+        case 8: p.invert_ry = !p.invert_ry; break;
+        default: return;
+        }
+        input_profile_set(&p);
+    }
+}
+void opt_set_frac(int i, float f) {                      // a click on a slider bar
+    f = f < 0 ? 0 : f > 1 ? 1 : f;
+    if (O.tab == 1 && i == 0) audio_out_set_volume((int)(f * 20 + 0.5f) * 5);
+    else if (O.tab == 2 && (i == 2 || i == 3)) { float v = floorf(frac_sens(f) * 20 + 0.5f) / 20; if (v < 0.1f) v = 0.1f; (i == 2 ? O.ip.sens_x : O.ip.sens_y) = v; input_profile_set(&O.ip); }
+    else if (O.tab == 2 && i == 6) { O.ip.deadzone = floorf(f * 0.5f * 100 + 0.5f) / 100; input_profile_set(&O.ip); }
+}
+/* geometry */
+const float PN_X = 140, PN_Y = 56, PN_W = 1000, PN_H = 600;
+const float OR_Y0 = PN_Y + 92, OR_H = 38, OV_X0 = PN_X + 560, OV_X1 = PN_X + PN_W - 40;
+const float OT_Y = PN_Y + 16, OT_H = 40, OT_W = 200, OT_X0 = PN_X + PN_W - 3 * 210 - 30;
+int opt_row_at(float x, float y) { if (x < PN_X + 20 || x > PN_X + PN_W - 20) return -1; int r = (int)floorf((y - OR_Y0) / OR_H); return y >= OR_Y0 && r >= 0 && r < opt_rows() ? r : -1; }
+int opt_tab_at(float x, float y) { if (y < OT_Y || y > OT_Y + OT_H) return -1; for (int t = 0; t < 3; t++) if (x >= OT_X0 + t * 210 && x < OT_X0 + t * 210 + OT_W) return t; return -1; }
+void opt_tab(int t) { O.tab = (t % 3 + 3) % 3; O.sel = 0; if (O.tab == 1) opt_audio(); }
+void opt_move(int d) { int n = opt_rows(); O.sel = ((O.sel + d) % n + n) % n; }
+void opt_click(float x, float y) {
+    int tb = opt_tab_at(x, y); if (tb >= 0) { opt_tab(tb); return; }
+    int r = opt_row_at(x, y); if (r < 0) { if (x < PN_X || x > PN_X + PN_W || y < PN_Y || y > PN_Y + PN_H) S.panel = 0; return; }
+    O.sel = r; ORow row; opt_row(r, &row);
+    if (row.kind == OK_SLIDER && x >= OV_X0 + 40 && x <= OV_X1 - 120) { opt_set_frac(r, (x - (OV_X0 + 40)) / (OV_X1 - 120 - (OV_X0 + 40))); return; }
+    if (x >= OV_X0 && x < OV_X0 + 40) opt_change(r, -1);
+    else if (x >= OV_X1 - 40 && x <= OV_X1) opt_change(r, 1);
+    else if (x >= OV_X0) opt_change(r, row.kind == OK_BUTTON ? 0 : 1);
+}
+void arrow(float cx, float cy, int dir, D2D1_COLOR_F c) {
+    ID2D1PathGeometry *g = NULL; if (FAILED(S.fac->CreatePathGeometry(&g))) return;
+    ID2D1GeometrySink *k = NULL; g->Open(&k);
+    k->BeginFigure(D2D1::Point2F(cx + dir * 7, cy), D2D1_FIGURE_BEGIN_FILLED);
+    k->AddLine(D2D1::Point2F(cx - dir * 5, cy - 8)); k->AddLine(D2D1::Point2F(cx - dir * 5, cy + 8));
+    k->EndFigure(D2D1_FIGURE_END_CLOSED); k->Close(); rel(k);
+    S.br->SetColor(c); S.rt->FillGeometry(g, S.br); rel(g);
+}
+float wtext(const char *u8, float x, float y, float w, bool bold, float size, D2D1_COLOR_F col);      // (the visualizer)
+void draw_options() {
+    opt_load(); if (O.tab == 1) opt_audio();
+    if (O.sel >= opt_rows()) O.sel = 0;
+    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(PN_X, PN_Y, PN_X + PN_W, PN_Y + PN_H), 18, 18);
+    S.br->SetColor(c4(BG, 1)); S.rt->FillRoundedRectangle(rr, S.br);
+    Col ac = INKS[1];
+    S.br->SetColor(c4(ac)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    otext("OPTIONS", PN_X + 30, PN_Y + 4, 300, AL_L, true, 34, c4(ac));
+    for (int t = 0; t < 3; t++) {                        // tabs, Q / E (LB / RB) either side
+        float x0 = OT_X0 + t * 210;
+        D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, OT_Y, x0 + OT_W, OT_Y + OT_H), 20, 20);
+        S.br->SetColor(O.tab == t ? c4(ac) : c4(ac, 0.18f)); S.rt->FillRoundedRectangle(tr, S.br);
+        ctext(OT_NAME[t], x0 + OT_W / 2, OT_Y + OT_H / 2, true, 20, D2D1::ColorF(1, 1, 1, O.tab == t ? 1.0f : 0.6f), true);
+    }
+    prompt("keyboard_q", "xbox_lb", NULL, OT_X0 - 42, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    prompt("keyboard_e", "xbox_rb", NULL, OT_X0 + 3 * 210 - 2, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    if (O.tab == 2) { char pf[96]; snprintf(pf, sizeof pf, "Profile: %s", input_profile_name(input_profile_active())); text(pf, PN_X + 34, PN_Y + 56, 400, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f)); }
+    else text("Saved at once. The in-game Esc menu uses the same settings.", PN_X + 34, PN_Y + 56, 520, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
+    ORow cur = {};
+    for (int i = 0; i < opt_rows(); i++) {
+        ORow r; opt_row(i, &r); if (i == O.sel) cur = r;
+        float y = OR_Y0 + i * OR_H, cy = y + OR_H / 2; bool on = i == O.sel;
+        D2D1_ROUNDED_RECT br = D2D1::RoundedRect(D2D1::RectF(PN_X + 24, y + 2, PN_X + PN_W - 24, y + OR_H - 2), 12, 12);
+        S.br->SetColor(on ? c4(ac, 0.28f) : D2D1::ColorF(1, 1, 1, i % 2 ? 0.03f : 0.06f)); S.rt->FillRoundedRectangle(br, S.br);
+        if (on) { S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(br, S.br, 2.5f); }
+        float a = r.dim ? 0.4f : 1.0f;
+        ctext(r.label, PN_X + 48, cy, true, 19, D2D1::ColorF(1, 1, 1, a), false, true);
+        D2D1_COLOR_F vc = D2D1::ColorF(1, 1, 1, a);
+        if (r.kind == OK_CHOICE) {
+            arrow(OV_X0 + 16, cy, -1, on ? c4(YELLOW, a) : D2D1::ColorF(1, 1, 1, 0.35f * a));
+            arrow(OV_X1 - 16, cy, 1, on ? c4(YELLOW, a) : D2D1::ColorF(1, 1, 1, 0.35f * a));
+            float room = OV_X1 - OV_X0 - 70, fs = 18; char v[96]; snprintf(v, sizeof v, "%s", r.value);      // long names (audio devices): smaller, then shortened
+            while (fs > 13 && tw(v, true, fs) > room) fs -= 1;
+            for (size_t n = strlen(v); n > 4 && tw(v, true, fs) > room; ) { n--; v[n] = 0; if (n > 3) { v[n - 1] = v[n - 2] = v[n - 3] = '.'; } }
+            ctext(v, (OV_X0 + OV_X1) / 2, cy, true, fs, vc);
+        } else if (r.kind == OK_SLIDER) {
+            float b0 = OV_X0 + 40, b1 = OV_X1 - 120;
+            arrow(OV_X0 + 16, cy, -1, on ? c4(YELLOW, a) : D2D1::ColorF(1, 1, 1, 0.35f * a));
+            S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f * a)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b0, cy - 4, b1, cy + 4), 4, 4), S.br);
+            float fx = b0 + (b1 - b0) * (r.frac < 0 ? 0 : r.frac > 1 ? 1 : r.frac);
+            S.br->SetColor(c4(ac, a)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b0, cy - 4, fx, cy + 4), 4, 4), S.br);
+            S.br->SetColor(on ? c4(YELLOW, a) : D2D1::ColorF(1, 1, 1, a)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fx, cy), 8, 8), S.br);
+            arrow(b1 + 16, cy, 1, on ? c4(YELLOW, a) : D2D1::ColorF(1, 1, 1, 0.35f * a));
+            ctext(r.value, (b1 + 30 + OV_X1) / 2, cy, true, 18, vc);
+        } else if (r.kind == OK_BUTTON) {
+            D2D1_ROUNDED_RECT bb = D2D1::RoundedRect(D2D1::RectF(OV_X0 + 80, y + 5, OV_X1 - 80, y + OR_H - 5), 14, 14);
+            S.br->SetColor(on ? c4(PINK) : D2D1::ColorF(0.17f, 0.13f, 0.23f, 1)); S.rt->FillRoundedRectangle(bb, S.br);
+            ctext(r.value, (OV_X0 + OV_X1) / 2, cy, true, 18, vc);
+        } else ctext(r.value, (OV_X0 + OV_X1) / 2, cy, false, 17, D2D1::ColorF(1, 1, 1, 0.75f));
+    }
+    /* the chosen row explained */
+    float hy = PN_Y + PN_H - 112;
+    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.06f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(PN_X + 24, hy, PN_X + PN_W - 24, hy + 62), 12, 12), S.br);
+    if (cur.help) wtext(cur.help, PN_X + 44, hy + 8, PN_W - 88, false, 16, D2D1::ColorF(1, 1, 1, 0.85f));
+    float px = PN_X + PN_W / 2 - 260, py = PN_Y + PN_H - 26;
+    px = prompt("keyboard_arrows_vertical", "xbox_dpad_vertical", "Choose", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    px = prompt("keyboard_arrows_horizontal", "xbox_dpad_horizontal", "Change", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    prompt("keyboard_escape", "xbox_button_color_b", "Back", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+}
+/* Mods: what it will hold (first look; built when the modded content is) */
 void draw_panel() {
+    if (S.panel == 1) { draw_options(); return; }
     S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(PN_X, PN_Y, PN_X + PN_W, PN_Y + PN_H), 18, 18);
     S.br->SetColor(c4(BG, 0.97f)); S.rt->FillRoundedRectangle(rr, S.br);
@@ -1071,7 +1348,7 @@ void draw_panel() {
         otext(rows[i][0], PN_X + 46, y - 2, 500, AL_L, true, 26, D2D1::ColorF(1, 1, 1, 1));
         text(rows[i][1], PN_X + 46, y + 36, PN_W - 90, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.75f));
     }
-    text(S.pad ? "B: close" : "Esc: close", PN_X, PN_Y + PN_H - 40, PN_W, AL_C, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
+    prompt("keyboard_escape", "xbox_button_color_b", "Back", PN_X + PN_W / 2 - 50, PN_Y + PN_H - 30, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
 }
 
 void draw_menu();
@@ -1534,7 +1811,20 @@ void poll_pad(double now) {
         if (down & (0x2000 | 0x0020)) G.open = 0;
         prev = b; return;
     }
-    if (S.panel) { if (down & (0x2000 | 0x1000)) S.panel = 0; prev = b; return; }      // Options / Mods: B or A closes
+    if (S.panel == 1) {                                  // Options: up / down rows, left / right change (held = repeat), A press, LB / RB tabs, B back
+        int dir = (st.buttons & 1) || st.ly > 16000 ? 1 : (st.buttons & 2) || st.ly < -16000 ? 2 : (st.buttons & 4) || st.lx < -16000 ? 3 : (st.buttons & 8) || st.lx > 16000 ? 4 : 0;
+        static int pdir; static double rep_at;
+        if (dir && (dir != pdir || now >= rep_at)) {
+            rep_at = now + (dir != pdir ? 0.4 : 0.07);
+            if (dir == 1) opt_move(-1); else if (dir == 2) opt_move(1); else opt_change(O.sel, dir == 3 ? -1 : 1);
+        }
+        pdir = dir;
+        if (down & 0x1000) opt_change(O.sel, 0);
+        if (down & 0x0100) opt_tab(O.tab - 1); else if (down & 0x0200) opt_tab(O.tab + 1);
+        if (down & 0x2000) S.panel = 0;
+        prev = b; return;
+    }
+    if (S.panel) { if (down & (0x2000 | 0x1000)) S.panel = 0; prev = b; return; }      // Mods: B or A closes
     if (S.screen == 0 && S.chosen_at < 0) {              // the main menu: up / down, A choose, B quit
         if (down & 0x0004) mm_move(-1);
         if (down & 0x0008) mm_move(1);
@@ -1581,6 +1871,17 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (w == VK_ESCAPE || w == 'H') G.open = 0;
             return 0;
         }
+        if (S.panel == 1) {                              // Options
+            if (w == VK_UP || w == 'W') opt_move(-1);
+            else if (w == VK_DOWN || w == 'S') opt_move(1);
+            else if (w == VK_LEFT || w == 'A') opt_change(O.sel, -1);
+            else if (w == VK_RIGHT || w == 'D') opt_change(O.sel, 1);
+            else if (w == VK_RETURN || w == VK_SPACE) opt_change(O.sel, 0);
+            else if (w == 'Q') opt_tab(O.tab - 1);
+            else if (w == 'E' || w == VK_TAB) opt_tab(O.tab + 1);
+            else if (w == VK_ESCAPE) S.panel = 0;
+            return 0;
+        }
         if (S.panel) { if (w == VK_ESCAPE || w == VK_RETURN || w == VK_SPACE) S.panel = 0; return 0; }
         if (S.screen == 0) {                             // the main menu
             if (S.chosen_at >= 0) return 0;
@@ -1614,6 +1915,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CHAR: if (S.skip_char) S.skip_char = 0; else key_char((unsigned)w); return 0;      /* skip: the N that opened the name box */
     case WM_MOUSEMOVE: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) G.sel = r; S.pad = false; return 0; }
+        if (S.panel == 1) { int r = opt_row_at(x, y); if (r >= 0) O.sel = r; S.pad = false; return 0; }
         if (S.panel) return 0;
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) S.main_sel = r; S.pad = false; return 0; }
         if (S.menu) { int r = v_at(x, y); if (r >= 0) { S.menu_sel = r; if (!S.vtab && r < 5) S.hsec = r; } S.pad = false; return 0; }
@@ -1621,6 +1923,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) return 0;
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) shd_activate(r); else if (x < SP_X || x > SP_X + SP_W || y < SP_Y || y > SP_Y + SP_H) G.open = 0; return 0; }
+        if (S.panel == 1) { opt_click(x, y); return 0; }
         if (S.panel) { S.panel = 0; return 0; }
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) mm_choose(r); return 0; }
         { float a, b2, c, d; if (S.screen == 1 && !S.menu && S.chosen_at < 0 && details_rect(S.sel, &a, &b2, &c, &d) && x >= a && x < c && y >= b2 && y < d) { kettle_start(); return 0; } }      // the card's Details button
@@ -1632,7 +1935,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (S.screen == 0) return 0;
         if (S.menu) { S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) { S.sel = c; kettle_start(); } return 0; }
-    case WM_MOUSEWHEEL: if (S.panel) return 0; if (S.screen == 0 && !G.open) { mm_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) return 0; move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+    case WM_MOUSEWHEEL: if (S.panel == 1) { opt_change(O.sel, GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1); return 0; } if (S.panel) return 0; if (S.screen == 0 && !G.open) { mm_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) return 0; move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -1661,6 +1964,7 @@ int shot(const char *path) {                             // test aid: render off
         e = getenv("SPLAT_PICKER_SCREEN"); S.screen = e ? atoi(e) : 0;      // 0 main menu, 1 save cards
         e = getenv("SPLAT_PICKER_MAIN"); S.main_sel = e ? atoi(e) % MM_N : 0; if (!mm_live(S.main_sel)) mm_move(1);
         e = getenv("SPLAT_PICKER_OPT"); S.panel = e ? atoi(e) : 0;      // 1 Options, 2 Mods
+        e = getenv("SPLAT_PICKER_OPT_TAB"); if (e && S.panel == 1) { opt_tab(atoi(e)); e = getenv("SPLAT_PICKER_OPT_ROW"); if (e) O.sel = atoi(e); }      // Options tab 0..2, row
         e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? atoi(e) % (g_nslot ? g_nslot : 1) : 0;
         e = getenv("SPLAT_PICKER_NAME"); if (e && g_slot[S.sel].is_new) { S.naming = 1; snprintf(S.newname, sizeof S.newname, "%s", e); }
         e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.screen = 1; kettle_start(); int n = atoi(e); if (n >= 200) { v_tab(1); n -= 200; } if (n > 0) { S.menu_sel = n - 1; if (!S.vtab && n - 1 < 5) S.hsec = n - 1; } }      /* the visualizer open: n = item+1 (101..103 the start buttons), +200 = the Octo tab; 0 = as opened */
