@@ -53,3 +53,6 @@ recordings/
 # Mod folders (may hold files made from game data)
 mods/
 saves_old/
+
+# The double-click launcher (tools/59 builds it)
+/Splat2PC.exe
