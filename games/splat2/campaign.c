@@ -137,10 +137,18 @@ const char *splat2_campaign_return(const char *stage, const char *to_scene) {
     if (g_after) { printf("campaign: cleared: the level list opens at the hub's first frame\n"); fflush(stdout); }
     return back ? KETTLE_MAP : NULL;
 }
+static void card_forget(unsigned ms_in);
 /* every game frame (scene_jump.c frame hook, game thread) */
 void splat2_campaign_frame(Ctx *c) {
     (void)c;
     if (g_watch) g_frames++;
+    {   /* E054 (2026-12-10): a new scene = new card objects; the kettle card's pane addresses of the last hub are stale (the
+         * next hub's cards can sit at the same addresses with the same pane names, so their level numbers got hidden) */
+        static char last[32]; static unsigned last_ms;
+        unsigned ms = 0; const char *sc = splat2_scene_current(&ms);
+        if (sc && (strcmp(sc, last) || ms < last_ms)) { if (last[0]) card_forget(ms); snprintf(last, sizeof last, "%s", sc); }
+        last_ms = ms;
+    }
     /* Level Editor test run (SPLAT_LEVEL_CARD, 2026-12-01): its level card shows the level's own name, colour and
      * picture, like a campaign level's: the message scan starts at once, the card data when the Mission starts */
     static int ed_card = -1;
@@ -275,6 +283,12 @@ static void ours_show(int show) {
     }
     g_ours_hidden = !show;
 }
+static ULONGLONG g_card_at;                              /* when our card was last filled */
+static void card_forget(unsigned ms_in) {                /* the scene changed: nothing of the old card is touched again */
+    if (g_card && g_card_at + ms_in + 50 >= GetTickCount64()) return;      /* filled in the new scene already: keep it */
+    if (g_card && g_cardlog) { printf("campaign: scene change: kettle card %llx forgotten\n", (unsigned long long)g_card); fflush(stdout); }
+    g_card = 0; g_group_lo = g_group_hi = 0; g_ours_hidden = 0; g_npane = -1;
+}
 static void lookup_probe(Ctx *c, uint64_t target) {
     uint64_t lr = *(const uint64_t *)(uintptr_t)(c->x[31] + 0x178);
     (void)target;
@@ -298,7 +312,7 @@ static void lookup_probe(Ctx *c, uint64_t target) {
         if (g_cardlog) { printf("campaign: card %llx filled with %s\n", (unsigned long long)card, s ? (const char *)(uintptr_t)s : "?"); fflush(stdout); }
         if (ours) {
             find_panes(card);
-            g_card = card; g_ours_hidden = 0; pick_group(card);
+            g_card = card; g_card_at = GetTickCount64(); g_ours_hidden = 0; pick_group(card);
         } else if (card == g_card && g_group_lo) { ours_show(1); g_card = 0; g_group_lo = 0; }   /* our card now shows another kettle */
     }
     if (g_group_lo) {                                                  /* keep ours hidden (animations may set them again) */

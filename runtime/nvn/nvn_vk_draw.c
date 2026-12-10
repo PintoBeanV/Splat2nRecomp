@@ -830,8 +830,9 @@ static int splat_passlog_full(void);
 static int g_szf_w, g_szf_h; static LONG64 g_szf_draw = -1, g_szf_frame = -1;      /* E037: SPLAT_PASSLOG_FULL=size:<w>x<h> */
 static LONG64 g_tiny_draw = -1, g_tiny_frame = -1;      /* Splat2PC: the last draw that sampled a texture of 256 pixels or less */
 static LONG64 g_tgt_kept, g_tgt_lost, g_tgt_alias;
-static Tex *g_pl_tgt[16]; static int g_pl_ntgt;
-static int g_fb_barrier = -1; static LONG64 g_fb_barriers;     /* E035: SPLAT_FB_BARRIER (feedback draws: a barrier before each) */
+#define PL_TGT_MAX 40
+static Tex *g_pl_tgt[PL_TGT_MAX]; static int g_pl_ntgt;
+static int g_fb_barrier = -1; static LONG64 g_fb_barriers, g_pass_no, g_fb_at_pass = -1;     /* E035: SPLAT_FB_BARRIER (feedback draws: a barrier before each) */
 static volatile LONG64 g_rframe;      /* Splat2PC: frames the render thread has finished (counted where R.frame_draws is reset) */
 static LONG64 splat_passlog_at(void);
 void splat_passlog_request(void);
@@ -2018,7 +2019,7 @@ static int pass_begin(void) {
         Tex *ct = R.col[i].tex; int k;
         if (!ct || wintex_is(ct)) continue;
         for (k = 0; k < g_pl_ntgt && g_pl_tgt[k] != ct; k++) {}
-        if (k == g_pl_ntgt && g_pl_ntgt < 16) g_pl_tgt[g_pl_ntgt++] = ct;
+        if (k == g_pl_ntgt && g_pl_ntgt < PL_TGT_MAX) g_pl_tgt[g_pl_ntgt++] = ct;
     }      /* Splat2PC: SPLAT_SHOT_OFF */
     { Tex *c0 = R.ncol ? R.col[0].tex : NULL; fl_pass(w, h, c0 ? (int)c0->b.format : 0, c0 && wintex_is(c0), R.ncol, ri.pDepthAttachment != NULL); }      /* session 13: the flash detector's pass list */
     {   /* Splat2PC, SPLAT_PASSLOG=<frame>: every pass begun in that presented frame, with the draws of the frame so far */
@@ -2060,7 +2061,7 @@ static int pass_begin(void) {
     if (g_pt_on > 0) { Tex *c0 = R.ncol ? R.col[0].tex : NULL; pt_mark(w, h, R.ncol, c0 ? (int)c0->b.format : 0, ri.pDepthAttachment != NULL, c0 && wintex_is(c0), 0); }
     CKPT_OP("pass begin (first colour view, w, h, colour count)", ca[0].imageView, w, h, R.ncol);
     dtm_pass_begin(w, h);
-    vkCmdBeginRendering(R.cmd, &ri);
+    vkCmdBeginRendering(R.cmd, &ri); g_pass_no++;
     R.in_pass = 1; R.pass_w = w; R.pass_h = h;
     return 1;
 }
@@ -2277,7 +2278,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
         if (pl && (r & 1) && getenv("SPLAT_PASSLOG_SAVE_SMP") && (int)t->b.width == atoi(getenv("SPLAT_PASSLOG_SAVE_SMP"))) {
             /* E035 2026-11-29: SPLAT_PASSLOG_SAVE_SMP=<width>: also save the SAMPLED textures of that width (every layer) */
             int k; for (k = 0; k < g_pl_ntgt && g_pl_tgt[k] != t; k++) {}
-            if (k == g_pl_ntgt && g_pl_ntgt < 16) g_pl_tgt[g_pl_ntgt++] = t;
+            if (k == g_pl_ntgt && g_pl_ntgt < PL_TGT_MAX) g_pl_tgt[g_pl_ntgt++] = t;
         }
         if (pl && !(r & 1)) { void nvn_front_handle_why(TexPool *, uint64_t, char *, size_t); char why[160]; nvn_front_handle_why(R.tpool, u < 32 ? R.nvn_tex[s][u] : 0, why, sizeof why); printf("splat_smp:   DUMMY because %s\n", why); }
     }
@@ -2316,8 +2317,12 @@ static void resolve_sampler(int s, VStage *v, int i) {
                  * barrier); in Vulkan, nothing orders them inside a pass, and an iGPU's sampler cache keeps old texels.
                  * End the pass and order the earlier colour writes before this draw's reads. */
                 if (g_fb_barrier < 0) g_fb_barrier = getenv("SPLAT_FB_BARRIER") ? atoi(getenv("SPLAT_FB_BARRIER")) : 0;
-                if (g_fb_barrier && R.depth.tex != t) {
-                    pass_end();
+                /* E057 (2026-12-10, World 1 boss intro: blocky pink bloom): the bloom chain renders mip level N of a
+                 * texture while sampling level N+1 of it, written by the pass just before. A layout already GENERAL
+                 * gets no transition, so nothing ordered that pass's writes before these reads: stale texels came
+                 * back as 30x17 blocks. Default: one barrier per pass (at its first such draw); =1: before every draw. */
+                if (R.depth.tex != t && (g_fb_barrier || g_pass_no + (R.in_pass ? 0 : 1) != g_fb_at_pass)) {
+                    pass_end(); g_fb_at_pass = g_pass_no + 1;
                     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT };
                     vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
                     g_fb_barriers++;
