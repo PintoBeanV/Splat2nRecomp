@@ -593,6 +593,11 @@ static void aux_read(Ctx *c) {                        /* ReadAuxSendBuffer(aux, 
     int32_t *o = (int32_t *)(uintptr_t)A1;
     if (a && a->send && o) { while (got < want && a->sn > 0) { o[got++] = a->send[a->sh]; a->sh = (a->sh + 1) % a->cap; a->sn--; } }
     ReleaseSRWLockExclusive(&g_lock);
+    if (alog_on()) {      /* 2026-12-09 (CPU check): the game's aux reads per second */
+        static LONG64 calls, zero, wsum, gsum, t0; static LARGE_INTEGER fq; LARGE_INTEGER now; QueryPerformanceCounter(&now); if (!fq.QuadPart) { QueryPerformanceFrequency(&fq); t0 = now.QuadPart; }
+        calls++; zero += got == 0; wsum += want; gsum += got;
+        if (now.QuadPart - t0 > 5 * fq.QuadPart) { rt_log("audio", "aux reads in 5 s: %lld calls (%lld got nothing), asked %lld samples, got %lld; thread %lu", calls, zero, wsum, gsum, GetCurrentThreadId()); calls = zero = wsum = gsum = 0; t0 = now.QuadPart; }
+    }
     RET(got);
 }
 static void aux_write(Ctx *c) {                       /* WriteAuxReturnBuffer(aux, const int32 *, int count) -> samples written */

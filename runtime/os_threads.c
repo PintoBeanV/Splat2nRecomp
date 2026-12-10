@@ -123,6 +123,14 @@ static DWORD WINAPI thread_main(LPVOID arg) {
     LeaveCriticalSection(&o->cs);
     return 0;
 }
+/* 2026-12-09: the game's name of a host thread (reports: the dip sampler, the watchdog); NULL = not a game thread */
+DWORD g_guest_main_tid;
+const char *os_thread_name_of(DWORD tid) {
+    if (tid && tid == g_guest_main_tid) return "MainThread";
+    LONG n = g_nthreads; if (n > 256) n = 256;
+    for (LONG i = 0; i < n; i++) { Obj *o = g_threads[i]; if (o && o->thread && GetThreadId(o->thread) == tid) return o->name[0] ? o->name : "(game thread)"; }
+    return NULL;
+}
 static void th_create(Ctx *c) {                         /* (ThreadType*, fn, arg, stack, stackSize, priority[, idealCore]) */
     Obj *o = obj(A0);
     o->fn = A1; o->arg = A2; o->stack = A3; o->stack_size = A4; o->priority = (int)c->x[5];

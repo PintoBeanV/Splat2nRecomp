@@ -546,12 +546,194 @@ static void cp_start(void) {
     if (h) { SetThreadPriority(h, THREAD_PRIORITY_HIGHEST); CloseHandle(h); }
     printf("splat_cpuprof: sampling every thread from frame %lld to %lld\n", g_cp_from, g_cp_to);
 }
+/* 2026-12-09 (dip report, user: "split the game threads dips"): an always-on light sampler for the dip report. About once a
+ * millisecond each GAME thread (one with a guest name) that ran since the last look is suspended for its unwind; the game's
+ * present thread is looked at always, so its waits show too. Each sample: thread, leaf kind (game code / our code / a wait),
+ * the leaf function, and the nearest game function on the stack. dip_frame asks for a frame's samples (nvn_dip_prof) when
+ * the "game" part of a dip is big. SPLAT_DIPPROF=0: off. Guest names: SPLAT_FUNC_NAMES (';' list of tsv files: address,
+ * name in the first two columns; later files win), default analysis/ghidra_main_functions.tsv;analysis/names_main.tsv. */
+typedef struct { LONG64 t; uint64_t leaf, guest; uint32_t cyc; uint16_t thr; uint8_t kind; } DpSmp;      /* cyc: the thread's CPU cycles since its previous sample / 1024 */      /* kind 0 game code, 1 our code, 2 waiting */
+#define DP_RING (1 << 18)
+static DpSmp *g_dps; static volatile LONG64 g_dps_n;
+static struct { DWORD tid; HANDLE h; ULONG64 cyc; } g_dp_thr[CP_THR]; static int g_dp_nthr;
+typedef struct { uint64_t addr; char *name; int ord; } DpName;
+static DpName *g_dp_names; static int g_dp_nnames; static volatile LONG g_dp_names_ready;
+static int dp_name_cmp(const void *a, const void *b) { const DpName *p = a, *q = b; return p->addr < q->addr ? -1 : p->addr > q->addr ? 1 : p->ord - q->ord; }
+static void dp_names_load(void) {
+    const char *e = getenv("SPLAT_FUNC_NAMES"); char list[1024];
+    snprintf(list, sizeof list, "%s", e ? e : "analysis/ghidra_main_functions.tsv;analysis/names_main.tsv");
+    int cap = 0; char ln[1024];
+    for (char *f = strtok(list, ";"); f; f = strtok(NULL, ";")) {
+        FILE *fp = fopen(f, "rb"); if (!fp) continue;
+        int col = 1;                                   /* the name column: "name" or "new_name" in a # header line, else the second */
+        while (fgets(ln, sizeof ln, fp)) {
+            if (ln[0] == '#') { int c = 0; for (char *p = ln + 1; p && *p; c++) { char *e = strpbrk(p, "\t\r\n"); size_t L = e ? (size_t)(e - p) : strlen(p);
+                    if ((L == 4 && !strncmp(p, "name", 4)) || (L == 8 && !strncmp(p, "new_name", 8))) col = c; p = e && *e == '\t' ? e + 1 : NULL; } continue; }
+            uint64_t a = strtoull(ln, NULL, 16); if (!a) continue;
+            char *nm = ln; for (int c = 0; c < col && nm; c++) { nm = strchr(nm, '\t'); if (nm) nm++; }
+            if (!nm) continue;
+            char *end = strpbrk(nm, "\t\r\n"); if (end) *end = 0;
+            if (!*nm || !strncmp(nm, "FUN_", 4)) continue;
+            if (g_dp_nnames == cap) { cap = cap ? cap * 2 : 65536; DpName *nn = realloc(g_dp_names, (size_t)cap * sizeof *nn); if (!nn) break; g_dp_names = nn; }
+            g_dp_names[g_dp_nnames].addr = a; g_dp_names[g_dp_nnames].name = _strdup(nm); g_dp_names[g_dp_nnames].ord = g_dp_nnames; g_dp_nnames++;
+        }
+        fclose(fp);
+    }
+    if (g_dp_nnames) {      /* stable: a later file's name for the same address wins (it comes later after the sort by address + index) */
+        qsort(g_dp_names, (size_t)g_dp_nnames, sizeof *g_dp_names, dp_name_cmp);
+    }
+    InterlockedExchange(&g_dp_names_ready, 1);
+}
+static const char *dp_guest_name(uint64_t a) {
+    if (!g_dp_names_ready) return NULL;
+    int lo = 0, hi = g_dp_nnames - 1, at = -1;
+    while (lo <= hi) { int mid = (lo + hi) / 2; if (g_dp_names[mid].addr <= a) { at = mid; lo = mid + 1; } else hi = mid - 1; }      /* the LAST entry at a: the later file wins */
+    return at >= 0 && g_dp_names[at].addr == a ? g_dp_names[at].name : NULL;
+}
+static void dp_threads(void) {                     /* the process's threads not yet known (game and host; not the render thread) */
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te; te.dwSize = sizeof te;
+    if (snap == INVALID_HANDLE_VALUE) return;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+        if (te.th32ThreadID == g_render_tid) continue;      /* its time is in the dip line already */
+        int i; for (i = 0; i < g_dp_nthr && g_dp_thr[i].tid != te.th32ThreadID; i++) {}
+        if (i < g_dp_nthr || g_dp_nthr == CP_THR) continue;
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        g_dp_thr[g_dp_nthr].tid = te.th32ThreadID; g_dp_thr[g_dp_nthr].h = h; g_dp_thr[g_dp_nthr].cyc = 0; g_dp_nthr++;
+    }
+    CloseHandle(snap);
+}
+static DWORD WINAPI dp_main(void *arg) {
+    (void)arg;
+    dp_names_load();
+    uint64_t lo[6], hi[6]; const char *mods[6] = {"ntdll.dll", "KERNELBASE.dll", "kernel32.dll", "win32u.dll", "user32.dll", "SDL3.dll"};      /* a leaf in these = a wait (or the OS) */
+    for (int m = 0; m < 6; m++) { HMODULE h = GetModuleHandleA(mods[m]); MODULEINFO mi; memset(&mi, 0, sizeof mi); if (h) K32GetModuleInformation(GetCurrentProcess(), h, &mi, sizeof mi); lo[m] = (uint64_t)(uintptr_t)h; hi[m] = lo[m] + mi.SizeOfImage; }
+    static CONTEXT ctx; uint64_t pcs[40];
+    int refresh = 0;
+    while (!g_wd_quit) {
+        if (refresh++ % 500 == 0) dp_threads();
+        DWORD main_tid = (DWORD)nvn_front_present_tid();
+        for (int t = 0; t < g_dp_nthr; t++) {
+            ULONG64 cyc = 0; QueryThreadCycleTime(g_dp_thr[t].h, &cyc);
+            ULONG64 dc = g_dp_thr[t].cyc ? cyc - g_dp_thr[t].cyc : 0; g_dp_thr[t].cyc = cyc;
+            if (!dc && g_dp_thr[t].tid != main_tid && refresh % 10) continue;      /* idle: looked at every 10th tick only (what it waits in) */
+            int n = 0;
+            if (SuspendThread(g_dp_thr[t].h) == (DWORD)-1) continue;
+            memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_FULL;
+            if (GetThreadContext(g_dp_thr[t].h, &ctx)) n = wd_walk(&ctx, pcs, 40);
+            ResumeThread(g_dp_thr[t].h);
+            if (!n) continue;
+            DpSmp s; memset(&s, 0, sizeof s);
+            LARGE_INTEGER now; QueryPerformanceCounter(&now); s.t = now.QuadPart; s.thr = (uint16_t)t; s.cyc = (uint32_t)((dc >> 10) > 0xffffffffull ? 0xffffffffull : dc >> 10);
+            int k = 0, os = 0;
+            for (int m = 0; m < 6; m++) if (pcs[0] >= lo[m] && pcs[0] < hi[m]) os = 1;
+            if (os) { s.kind = 2; while (k < n) { int in = 0; for (int m = 0; m < 6; m++) if (pcs[k] >= lo[m] && pcs[k] < hi[m]) in = 1; if (!in) break; k++; } }      /* the first frame outside the OS: who waits */
+            uint64_t g0 = k < n ? cp_guest(pcs[k]) : 0;
+            if (!os) s.kind = g0 ? 0 : 1;
+            s.leaf = g0 ? g0 | 1ULL << 63 : k < n ? pcs[k] : 0;
+            for (int q = k + (g0 ? 1 : 0); q < n; q++) { uint64_t g = cp_guest(pcs[q]); if (g) { s.guest = g; break; } }      /* the game function it is working for (the caller) */
+            LONG64 i = g_dps_n; g_dps[i & (DP_RING - 1)] = s; g_dps_n = i + 1;
+        }
+        Sleep(1);
+    }
+    return 0;
+}
+static double g_dp_cyc_per_qpc;                    /* thread cycles (TSC) per QPC tick */
+static void dp_start(void) {
+    const char *e = getenv("SPLAT_DIPPROF"); if (e && !atoi(e)) return;
+    const char *d = getenv("SPLAT_DIP_MS"); if (d && atof(d) <= 0) return;      /* the dip report is off */
+    g_dps = calloc(DP_RING, sizeof *g_dps); if (!g_dps) return;
+    if (!g_cp_fn) {
+        g_cp_fn = malloc(sizeof *g_cp_fn * (size_t)fn_table_count);
+        for (int i = 0; i < fn_table_count; i++) { g_cp_fn[i].fn = (void *)fn_table[i].fn; g_cp_fn[i].addr = fn_table[i].addr; }
+        g_cp_nfn = fn_table_count;
+        qsort(g_cp_fn, (size_t)g_cp_nfn, sizeof *g_cp_fn, cp_fn_cmp);
+    }
+    { LARGE_INTEGER q0, q1; QueryPerformanceCounter(&q0); ULONG64 c0 = __rdtsc(); Sleep(30); QueryPerformanceCounter(&q1); ULONG64 c1 = __rdtsc(); g_dp_cyc_per_qpc = (double)(c1 - c0) / (double)(q1.QuadPart - q0.QuadPart); }
+    HANDLE h = CreateThread(NULL, 0, dp_main, NULL, 0, NULL);
+    if (h) { SetThreadPriority(h, THREAD_PRIORITY_HIGHEST); CloseHandle(h); }
+}
+static void dp_label(uint64_t key, char *out, size_t n) {      /* a sample key as text: game functions with their name */
+    if (!key) { snprintf(out, n, "?"); return; }
+    if (key >> 63) { uint64_t a = key & ~(1ULL << 63); const char *nm = dp_guest_name(a); if (nm) snprintf(out, n, "%.70s (f_%llx)", nm, (unsigned long long)a); else snprintf(out, n, "f_%llx", (unsigned long long)a); return; }
+    cp_name(key, out, n);
+}
+typedef struct { uint64_t leaf, guest; int kind, n; } DpRow;
+static int dp_row_cmp(const void *a, const void *b) { return ((const DpRow *)b)->n - ((const DpRow *)a)->n; }
+/* The samples between two QPC times, as text for a dip line: the three threads that RAN the most (share of the frame's
+ * ~1 ms ticks, with their top two functions: game functions by name, "<- caller" = the game function it works for), then
+ * what the game's present thread waited in. Returns the length written. */
+int nvn_dip_prof(LONG64 t0, LONG64 t1, char *out, int cap) {
+    if (!g_dps || cap < 64 || t1 <= t0) return 0;
+    LONG64 end = g_dps_n, beg = end - DP_RING; if (beg < 0) beg = 0;
+    DWORD main_tid = (DWORD)nvn_front_present_tid();
+    static double cpu[CP_THR]; static int waits[CP_THR]; memset(cpu, 0, sizeof cpu); memset(waits, 0, sizeof waits);
+    double span = (double)(t1 - t0) * g_dp_cyc_per_qpc / 1024.0;      /* the frame in cycles/1024 */
+    int any = 0;
+    for (LONG64 i = end - 1; i >= beg; i--) {
+        const DpSmp *s = &g_dps[i & (DP_RING - 1)];
+        if (s->t < t0) break; if (s->t > t1) continue;
+        cpu[s->thr] += s->cyc; if (s->kind == 2) waits[s->thr]++; any++;
+    }
+    if (!any || span <= 0) return 0;
+    int o = snprintf(out, (size_t)cap, " || CPU:");
+    int shown = 0;
+    for (int pass = 0; pass < 3 && o < cap - 300; pass++) {      /* the three threads that used the most CPU in the frame */
+        int bt = -1; for (int t = 0; t < g_dp_nthr; t++) if (cpu[t] > 0 && (bt < 0 || cpu[t] > cpu[bt])) bt = t;
+        if (bt < 0 || cpu[bt] < 0.10 * span) break;      /* under 10 % of the frame: not a cause */
+        static DpRow tr[512]; int nt = 0, tot = 0;
+        for (LONG64 i = end - 1; i >= beg; i--) {
+            const DpSmp *s = &g_dps[i & (DP_RING - 1)];
+            if (s->t < t0) break; if (s->t > t1 || s->thr != bt || s->kind == 2) continue;
+            tot++;
+            int r; for (r = 0; r < nt && !(tr[r].leaf == s->leaf && tr[r].guest == s->guest); r++) {}
+            if (r == nt && nt < 512) { tr[nt].leaf = s->leaf; tr[nt].guest = s->guest; tr[nt].kind = s->kind; tr[nt].n = 0; nt++; }
+            if (r < nt) tr[r].n++;
+        }
+        qsort(tr, (size_t)nt, sizeof *tr, dp_row_cmp);
+        char tb[64]; const char *tn = wd_tname(g_dp_thr[bt].tid, tb, sizeof tb);
+        o += snprintf(out + o, (size_t)(cap - o), " [%.28s %.0f%%:", tn, 100.0 * cpu[bt] / span);
+        for (int r = 0; r < nt && r < 2 && o < cap - 260; r++) {
+            char a[110], b[110]; dp_label(tr[r].leaf, a, sizeof a); dp_label(tr[r].guest ? tr[r].guest | 1ULL << 63 : 0, b, sizeof b);
+            o += snprintf(out + o, (size_t)(cap - o), " %d%% %s%s%s;", 100 * tr[r].n / (tot ? tot : 1), a, tr[r].guest ? " <- " : "", tr[r].guest ? b : "");
+        }
+        o += snprintf(out + o, (size_t)(cap - o), "]");
+        cpu[bt] = 0; shown++;
+    }
+    if (!shown) o += snprintf(out + o, (size_t)(cap - o), " no thread over 10%% (all waiting)");
+    o += snprintf(out + o, (size_t)(cap - o), " | WAITS:");
+    for (int pass = 0; pass < 6 && o < cap - 220; pass++) {      /* the game threads' waits (present thread first), their commonest wait each */
+        int bt = -1;
+        for (int t = 0; t < g_dp_nthr; t++) { if (!waits[t] || !guest_thread_name_of(g_dp_thr[t].tid)) continue; if (g_dp_thr[t].tid == main_tid) { bt = t; break; } if (bt < 0 || waits[t] > waits[bt]) bt = t; }
+        if (bt < 0) break;
+        static DpRow tr[256]; int nt = 0;
+        for (LONG64 i = end - 1; i >= beg; i--) {
+            const DpSmp *s = &g_dps[i & (DP_RING - 1)];
+            if (s->t < t0) break; if (s->t > t1 || s->thr != bt || s->kind != 2) continue;
+            int r; for (r = 0; r < nt && !(tr[r].leaf == s->leaf && tr[r].guest == s->guest); r++) {}
+            if (r == nt && nt < 256) { tr[nt].leaf = s->leaf; tr[nt].guest = s->guest; tr[nt].kind = 2; tr[nt].n = 0; nt++; }
+            if (r < nt) tr[r].n++;
+        }
+        qsort(tr, (size_t)nt, sizeof *tr, dp_row_cmp);
+        char tb[64], a[110], b[110]; const char *tn = wd_tname(g_dp_thr[bt].tid, tb, sizeof tb);
+        dp_label(tr[0].leaf, a, sizeof a); dp_label(tr[0].guest ? tr[0].guest | 1ULL << 63 : 0, b, sizeof b);
+        o += snprintf(out + o, (size_t)(cap - o), " %.24s%s: %s%s%s;", tn, g_dp_thr[bt].tid == main_tid ? " (presents)" : "", a, tr[0].guest ? " <- " : "", tr[0].guest ? b : "");
+        waits[bt] = 0;
+    }
+    return o;
+}
 #else
 static void cp_start(void) {}
+static double g_dp_cyc_per_qpc;                    /* thread cycles (TSC) per QPC tick */
+static void dp_start(void) {}
+int nvn_dip_prof(LONG64 t0, LONG64 t1, char *out, int cap) { (void)t0; (void)t1; (void)out; (void)cap; return 0; }
 #endif
 static void wd_start(void) {
     static double limit = 1.0;                      /* session 13: was 5 s; the owner's freezes left no report */
     cp_start();                                    /* SPLAT_CPUPROF (TEST) */
+    dp_start();                                    /* the dip report's sampler (SPLAT_DIPPROF=0: off) */
     const char *e = getenv("SSBU_VK_WATCHDOG");
     if (e) limit = atof(e);
     if (limit <= 0 || g_offline) { printf("nvn_vk_watchdog: off (SSBU_VK_WATCHDOG=0)\n"); return; }

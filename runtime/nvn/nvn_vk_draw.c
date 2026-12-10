@@ -1115,6 +1115,7 @@ static int g_up_fr_n, g_ta_inside;
 enum { UC_NEW, UC_PEND, UC_UNCOMP, UC_OTHER, UC_REREAD, UC_N };
 static struct { int n; LONG64 tk, bytes, age_min, age_max; } g_uc[UC_N];
 static int g_ta_npend;                             /* tex_ahead's pending list length after its last run */
+static struct { int n; LONG64 tk, bytes, age_min, age_max; } g_uc_dip[UC_N];      /* g_uc of the frame just ended (the dip report) */
 static const char *const k_uc_name[UC_N] = {"new", "pending", "not-compressed", "other-rule", "re-read"};
 static void uc_note(Tex *t, int created, long long as0, LONG64 d, LONG64 bytes) {
     int c; Fmt f;
@@ -4225,7 +4226,7 @@ void nvn_dip_area(const char *name) { if (name && *name) g_dip_area = name; }
 enum { DC_BUILD, DC_UPLOAD, DC_CMD, DC_GPU, DC_COPY, DC_PRESENT, DC_GAME, DC_N };
 static const char *const k_dc_name[DC_N] = {"shader/pipeline build", "texture upload", "render commands", "GPU wait", "copy-back", "present", "game threads"};
 static double g_dc_ms[DC_N]; static long long g_dc_n[DC_N], g_dip_frames, g_dip_total_frames;
-typedef struct { double ms; long long frame; int cause; char line[400]; } DipWorst;
+typedef struct { double ms; long long frame; int cause; char line[1400]; } DipWorst;
 static DipWorst g_dip_worst[15]; static FILE *g_dip_f; static LONG64 g_dip_t0;
 void nvn_dip_summary(void);
 static void dip_frame(long long frame) {
@@ -4249,10 +4250,20 @@ static void dip_frame(long long frame) {
             int c = 0; for (int i = 1; i < DC_N; i++) if (p[i] > p[c]) c = i;
             int top = -1; LONG64 tb = 0; for (int o = 0; o < OP_COUNT; o++) if (g_op_tk[o] - l_op[o] > tb) { tb = g_op_tk[o] - l_op[o]; top = o; }
             const char *const *nvn_front_op_names(void); const char *const *nm = nvn_front_op_names();
-            char line[400];
-            snprintf(line, sizeof line, "%8.1f s  frame %6lld  %-14s %6.1f ms  cause: %-22s | build %.1f upload %.1f cmd %.1f (most: %s %.1f) gpu %.1f copy %.1f present %.1f game %.1f%s",
+            char line[1400];
+            int lo = snprintf(line, sizeof line, "%8.1f s  frame %6lld  %-14s %6.1f ms  cause: %-22s | build %.1f upload %.1f cmd %.1f (most: %s %.1f) gpu %.1f copy %.1f present %.1f game %.1f%s",
                      (double)(now - g_dip_t0) * k / 1000.0, frame, g_dip_area, dt, k_dc_name[c], p[DC_BUILD], p[DC_UPLOAD], p[DC_CMD], top >= 0 && nm ? nm[top] : "-", (double)tb * k,
                      p[DC_GPU], p[DC_COPY], p[DC_PRESENT], p[DC_GAME], g_in_fight ? "  [fight]" : iv > 1 ? "  [game aims at 30 fps]" : "");
+            if (lo < 0 || lo >= (int)sizeof line) lo = (int)sizeof line - 1;
+            if (p[DC_UPLOAD] >= 5.0 && lo < (int)sizeof line - 300) {      /* 2026-12-09: the textures behind the upload time, by why they were not made ahead */
+                lo += snprintf(line + lo, sizeof line - (size_t)lo, " || textures %d, %.1f MB:", g_up_fr_n, (double)g_up_fr_bytes / 1048576.0);
+                for (int q = 0; q < UC_N; q++) if (g_uc_dip[q].n && lo < (int)sizeof line - 80)
+                    lo += snprintf(line + lo, sizeof line - (size_t)lo, " %s %d (%.1f MB, %.0f ms)", k_uc_name[q], g_uc_dip[q].n, (double)g_uc_dip[q].bytes / 1048576.0, (double)g_uc_dip[q].tk * k);
+            }
+            if (p[DC_GAME] >= 12.0 && lo < (int)sizeof line - 300) {      /* 2026-12-09: what the game's threads did (nvn_vk_wd.c sampler) */
+                int nvn_dip_prof(LONG64 t0, LONG64 t1, char *out, int cap);
+                lo += nvn_dip_prof(last, now, line + lo, (int)sizeof line - lo);
+            }
             if (!g_dip_f) { g_dip_f = fopen("logs/play/dips.txt", "w"); if (g_dip_f) fprintf(g_dip_f, "Dip report: every frame over %.0f ms (+16.7 ms where the game aims at 30 fps itself, like the Plaza). Parts in ms; cause = the biggest part. Summary: dips_summary.txt (rewritten every 30 s).\n", lim); }
             if (g_dip_f && g_dip_frames < 20000) { fprintf(g_dip_f, "%s\n", line); fflush(g_dip_f); }
             g_dip_frames++; g_dc_ms[c] += dt; g_dc_n[c]++;
@@ -5493,7 +5504,7 @@ swap: ;
                         printf("%s%c", buf, 10);
                     }
                     fflush(stdout); } }
-                memset(g_uc, 0, sizeof g_uc);
+                memcpy(g_uc_dip, g_uc, sizeof g_uc_dip); memset(g_uc, 0, sizeof g_uc);
             }
             {   /* SPLAT_SECLOG=1 (2026-11-29): once a second, where the frame time goes: game thread CPU, render thread CPU, GPU
                  * (needs SSBU_VK_GPUTIME=1). The biggest of the three against the frame time says what limits the frame rate. */

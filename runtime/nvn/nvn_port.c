@@ -126,7 +126,8 @@ uint64_t album_movie_native_window(void) { return 0; }
 void debug_mode_frame(long long frame) { (void)frame; }
 int diag_minidump(EXCEPTION_POINTERS *ep, const char *why) { (void)ep; (void)why; return 0; }
 int diag_report_path(char *out, size_t size, const char *suffix) { (void)out; (void)size; (void)suffix; return 0; }
-const char *guest_thread_name_of(DWORD tid) { (void)tid; return "?"; }
+const char *os_thread_name_of(DWORD tid);               /* os_threads.c */
+const char *guest_thread_name_of(DWORD tid) { return os_thread_name_of(tid); }
 void hitch_frame(long long frame, double ms, int battle) { (void)frame; (void)ms; (void)battle; }
 void hitch_init(void) {}
 void hitch_pacing(int on) { (void)on; }
