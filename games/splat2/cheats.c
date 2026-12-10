@@ -116,6 +116,22 @@ static void oh_note(uint64_t par) {
     if (i == g_oh_n && g_oh_n < ONEHIT_MAX) g_oh_par[g_oh_n++] = par;
     ReleaseSRWLockExclusive(&g_oh_lock);
 }
+/* one committed region; guarded, since the scan runs on its own thread (2026-12-10) and the game may free (decommit) the
+ * pages meanwhile: a fault ends this region only */
+static int oh_scan_region(uint64_t p, uint64_t end) {
+    int hits = 0;
+    __try {
+        for (uint64_t q = ((p + 7) & ~7ull) + 16; q + 32 <= end; q += 8) {
+            if (*(const uint64_t *)(uintptr_t)q != MLIFE_NAME) continue;
+            uint64_t par = q - 16;
+            if (!oh_image(*(const uint64_t *)(uintptr_t)par) || !*(const uint64_t *)(uintptr_t)(par + 32)) continue;
+            int32_t life = *(const int32_t *)(uintptr_t)(par + MLIFE_VALUE);
+            if (life < 1 || life > 1000000) continue;
+            oh_note(par); hits++;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return hits;
+}
 static void onehit_scan(void) {      /* backup for params loaded before the cheat was switched on */
     uint64_t base, size; os_heap_range(&base, &size);
     ULONGLONG t0 = GetTickCount64(); int hits = 0;
@@ -124,19 +140,13 @@ static void onehit_scan(void) {      /* backup for params loaded before the chea
         if (!VirtualQuery((void *)(uintptr_t)p, &mi, sizeof mi)) break;
         uint64_t end = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize; if (end > base + size) end = base + size;
         if (mi.State == MEM_COMMIT && (mi.Protect & PAGE_READWRITE) && !(mi.Protect & PAGE_GUARD))
-            for (uint64_t q = ((p + 7) & ~7ull) + 16; q + 32 <= end; q += 8) {
-                if (*(const uint64_t *)(uintptr_t)q != MLIFE_NAME) continue;
-                uint64_t par = q - 16;
-                if (!oh_image(*(const uint64_t *)(uintptr_t)par) || !*(const uint64_t *)(uintptr_t)(par + 32)) continue;
-                int32_t life = *(const int32_t *)(uintptr_t)(par + MLIFE_VALUE);
-                if (life < 1 || life > 1000000) continue;
-                oh_note(par); hits++;
-            }
+            hits += oh_scan_region(p, end);
         p = end;
     }
     printf("splat_cheat: one-hit enemies: search found %d mLife params (%d listed, %lld set to 1 by the loader hooks so far), %llu ms\n",
            hits, g_oh_n, g_oh_set, (unsigned long long)(GetTickCount64() - t0)); fflush(stdout);
 }
+static DWORD WINAPI oh_scan_thread(LPVOID busy) { onehit_scan(); InterlockedExchange((volatile LONG *)busy, 0); return 0; }
 /* The search alone came too late (2026-12-05 level2 replay: 13 params set, arena still not cleared): an enemy copies its
  * health when it spawns, during the scene load. So the int param class's own methods are wrapped (vtable 0x71029e9bb0,
  * found with SPLAT_ONEHIT_DUMP): every slot that calls the getter (loaders, copiers) is followed by "mLife -> 1", before
@@ -156,7 +166,13 @@ static int onehit_hook(void) {
 static void onehit_tick(uint64_t pl) {
     if (pl != g_oh_player) { g_oh_player = pl; g_oh_frames = 0; g_oh_scan_at = 2; }      /* new scene: search soon */
     g_oh_frames++;
-    if (g_oh_frames == g_oh_scan_at) { onehit_scan(); g_oh_scan_at = -1; }      /* once, while the scene fades in (a second search 3 s in was a 0.3-1.2 s hitch in perf runs) */
+    if (g_oh_frames == g_oh_scan_at) {      /* once, while the scene fades in (a second search 3 s in was a 0.3-1.2 s hitch in perf runs) */
+        /* 2026-12-10 perf pass: the search took 0.4 s of the game thread at every scene (hub replay dips of 440-460 ms,
+         * 70% onehit_scan): it runs on a thread of its own now; one at a time */
+        static volatile LONG busy;
+        if (!InterlockedExchange(&busy, 1)) { HANDLE h = CreateThread(NULL, 0, oh_scan_thread, (LPVOID)&busy, 0, NULL); if (h) CloseHandle(h); else busy = 0; }
+        g_oh_scan_at = -1;
+    }
     AcquireSRWLockExclusive(&g_oh_lock);
     for (int i = 0; i < g_oh_n; i++) {
         uint64_t par = g_oh_par[i];

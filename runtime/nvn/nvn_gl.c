@@ -5361,26 +5361,35 @@ static void queue_present(Ctx *c) {                     /* (queue, window, textu
 
 /* ---- debug labels: kept for every object (nvn_label_get), and given to the OpenGL object where there is one */
 typedef struct LabelEnt { uint64_t key; char text[96]; struct LabelEnt *next; } LabelEnt;
-static LabelEnt *g_labels[1024];
+/* 2026-12-10 perf pass: was 1024 buckets indexed by the LOW bits of a multiplicative hash (objects are aligned, so only a
+ * few buckets were used) and entries were never removed, only blanked: every finalize (nvn_label_drop) walked a long chain
+ * under the lock, part of 0.3-0.5 s hub scene-change dips. Now: the hash's top 14 bits, and a drop unlinks the entry. */
+#define LABEL_BITS 14
+static LabelEnt *g_labels[1 << LABEL_BITS];
 static SRWLOCK g_label_lock = SRWLOCK_INIT;
+static unsigned label_slot(uint64_t obj) { return (unsigned)(((obj >> 3) * 0x9E3779B97F4A7C15ull) >> (64 - LABEL_BITS)); }
 void nvn_label_set(uint64_t obj, const char *text) {
-    unsigned h = (unsigned)((obj >> 4) * 2654435761u) & 1023;
+    unsigned h = label_slot(obj);
     AcquireSRWLockExclusive(&g_label_lock);
-    LabelEnt *e = g_labels[h];
-    while (e && e->key != obj) e = e->next;
-    if (!e) { e = calloc(1, sizeof *e); e->key = obj; e->next = g_labels[h]; g_labels[h] = e; }
-    snprintf(e->text, sizeof e->text, "%s", text ? text : "");
+    LabelEnt **pp = &g_labels[h];
+    while (*pp && (*pp)->key != obj) pp = &(*pp)->next;
+    if (!text || !text[0]) { if (*pp) { LabelEnt *e = *pp; *pp = e->next; free(e); } }      /* no label: no entry */
+    else {
+        LabelEnt *e = *pp;
+        if (!e) { e = calloc(1, sizeof *e); e->key = obj; e->next = g_labels[h]; g_labels[h] = e; }
+        snprintf(e->text, sizeof e->text, "%s", text);
+    }
     ReleaseSRWLockExclusive(&g_label_lock);
 }
 const char *nvn_label_get(uint64_t obj) {
-    unsigned h = (unsigned)((obj >> 4) * 2654435761u) & 1023;
+    unsigned h = label_slot(obj);
     const char *r = "";
     AcquireSRWLockShared(&g_label_lock);
-    for (LabelEnt *e = g_labels[h]; e; e = e->next) if (e->key == obj) r = e->text;
+    for (LabelEnt *e = g_labels[h]; e; e = e->next) if (e->key == obj) { r = e->text; break; }
     ReleaseSRWLockShared(&g_label_lock);
     return r;
 }
-void nvn_label_drop(uint64_t obj) { if (nvn_label_get(obj)[0]) nvn_label_set(obj, ""); }
+void nvn_label_drop(uint64_t obj) { nvn_label_set(obj, NULL); }
 static void any_set_label(Ctx *c) {                     /* nvn<Object>SetDebugLabel(object, const char *label) */
     nvn_label_set(A0, A1 ? (const char *)P(A1) : "");
     Tex *t = hobj(A0, K_TEX);
