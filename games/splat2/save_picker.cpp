@@ -169,6 +169,8 @@ struct Slot {
     int splash = 0; Col ink = {1, 1, 1}; float tilt = 0;
     /* the visualizer (launcher, 2026-12-10), from progress.bin: Hero levels 1..27 = [0..26], bosses 101..105 = [27..31] */
     bool prog = false; int lv_state[32] = {}, lv_pick[32] = {}, lv_best[32][9] = {}, wlv[9] = {}, sard_now = -1;
+    int hub_scroll[5] = {}, hub_sard[5] = {};            // per sector hub (Octo Canyon areas 1..5)
+    int oc_cake[85] = {}, oc_clear[85] = {}, oc_state[85] = {};      // Deepsea Metro station records (UIID = record = map part)
 };
 int lv_index(int id) { return id >= 1 && id <= 27 ? id - 1 : id >= 101 && id <= 105 ? 27 + id - 101 : -1; }
 int lv_id(int k) { return k < 27 ? k + 1 : 101 + k - 27; }
@@ -222,6 +224,8 @@ void read_progress(Slot &s) {
     }
     for (int w = 0; w < 9; w++) s.wlv[w] = u32(0x3cb4c + 4 * (size_t)w);
     s.sard_now = u32(0x3cbb8);
+    for (int a = 0; a < 5; a++) { s.hub_scroll[a] = d[0x3cb9c + a] != 0; s.hub_sard[a] = d[0x3cba1 + a] != 0; }
+    for (int r = 0; r < 85; r++) { size_t o = 0x86808 + (size_t)r * 20; s.oc_cake[r] = u32(o); s.oc_clear[r] = u32(o + 4); s.oc_state[r] = u32(o + 8); }
     int zap = 0, scr = 0, sar = 0;
     for (int r = 0; r < 128; r++) if (u32(0x3ad48 + (size_t)r * 0x3c) == 28) s.canyon = true;      // campaign kettle (stage 28)
     for (int r = 0; r < 40; r++) {
@@ -304,6 +308,7 @@ struct Screen {
     /* launcher (user 2026-12-10): screen 0 = the main menu (logo + buttons), 1 = the save cards; panel 1 Options, 2 Mods */
     int screen = 0, main_sel = 0, panel = 0; float mm_anim[8] = {};
     float wipe_x = 0, wipe_y = 0;                        // where the ink wipe of a start begins
+    int vtab = 0, hsec = 0;                              // visualizer: 0 Hero Mode tab, 1 Octo Expansion tab; the Hero sector shown
 };
 Screen S;
 
@@ -1076,10 +1081,16 @@ const char *start_block(const Slot &s, int i) {          // NULL = this save can
  * levels, eggs and sardinium; Octo Expansion: stations, mem cakes, CQ. At the bottom the start buttons (the old start
  * menu). Items: 0..26 levels, 27..31 bosses, 32..34 the start buttons. Level titles: cache\ui\levelcard\card.ini [maps]
  * (tools/42, from the player's dump). */
-enum { V_BOSS0 = 27, V_BTN0 = 32, V_N = 35 };
+/* Two tabs (user 2026-12-10): HERO MODE = the game's records screen (sectors on the left; per level: got it, the 9 weapon
+ * circles, best time with its weapon), OCTO EXPANSION = the Deepsea Metro map (cache\ui\octmap.txt, tools/58: lines,
+ * stations with codes / names / weapon choices; per station from the save: cleared, open, mem cake). Each tab keeps
+ * its 100 % tracker; the start buttons stay at the bottom. Items: hero 0..4 = sectors; octo 0..84 = stations;
+ * V_BTN0.. = the start buttons. Q / E, Tab, LB / RB or a click on a tab switches. */
+enum { V_BTN0 = 100, V_N = 103 };
 const float VX = 36, VY = 18, VW = W - 72, VH = H - 36;
-const float T_X0 = 70, T_W = 78, T_H = 72, T_G = 8, T_Y0 = 122, B_Y = 374, B_W = (9 * (78 + 8) - 8 - 4 * 8) / 5.0f;
 const float BT_Y = 610, BT_W = 320, BT_H = 50, BT_X0 = (W - (3 * 320 + 2 * 28)) / 2;
+/* Octo Canyon sectors (hub kettles, Map/Fld_World01..05_Wld Obj_Gateway -> level numbers of card.ini) */
+const int SEC_FIRST[5] = {1, 4, 10, 16, 22}, SEC_N[5] = {3, 6, 6, 6, 6};
 struct LvTitle { int id; char title[64], sub[64]; };
 LvTitle g_lt[40]; int g_nlt = -1;
 void load_titles() {
@@ -1099,29 +1110,87 @@ void load_titles() {
     fclose(f);
 }
 const LvTitle *lv_title(int id) { load_titles(); for (int i = 0; i < g_nlt; i++) if (g_lt[i].id == id) return &g_lt[i]; return NULL; }
-void v_rect(int i, float *x0, float *y0, float *x1, float *y1) {
-    if (i < V_BOSS0) { int c = i % 9, r = i / 9; *x0 = T_X0 + c * (T_W + T_G); *y0 = T_Y0 + r * (T_H + T_G); *x1 = *x0 + T_W; *y1 = *y0 + T_H; }
-    else if (i < V_BTN0) { int c = i - V_BOSS0; *x0 = T_X0 + c * (B_W + T_G); *y0 = B_Y; *x1 = *x0 + B_W; *y1 = *y0 + T_H; }
-    else { int c = i - V_BTN0; *x0 = BT_X0 + c * (BT_W + 28); *y0 = BT_Y; *x1 = *x0 + BT_W; *y1 = *y0 + BT_H; }
+/* the metro map (tools/58) */
+struct OSt { bool ok; float x, y, s; int line; char code[8], name[48], quote[96], goal[128], w[3][40]; };
+struct OLine { char letter[4]; Col col; int ids[24], n; };
+OSt g_ost[85]; OLine g_oln[12]; int g_noln = -1;
+void load_octmap() {
+    if (g_noln >= 0) return; g_noln = 0;
+    FILE *f = fopen("cache\\ui\\octmap.txt", "rb"); if (!f) return;
+    char ln[1024];
+    while (fgets(ln, sizeof ln, f)) {
+        for (char *e = ln + strlen(ln); e > ln && (e[-1] == '\n' || e[-1] == '\r'); ) *--e = 0;
+        if (!strncmp(ln, "line ", 5) && g_noln < 12) {
+            OLine &L = g_oln[g_noln]; int id, r, g, b, n = 0; char lt[8], ids[256];
+            if (sscanf(ln, "line %d %7s %d %d %d %255s", &id, lt, &r, &g, &b, ids) != 6) continue;
+            snprintf(L.letter, sizeof L.letter, "%s", lt); L.col = {r / 255.0f, g / 255.0f, b / 255.0f};
+            for (char *t = strtok(ids, ","); t && n < 24; t = strtok(NULL, ",")) L.ids[n++] = atoi(t);
+            L.n = n; g_noln++;
+        } else if (!strncmp(ln, "st ", 3)) {
+            int u, o = 0; float x, y, sc;
+            if (sscanf(ln, "st %d %f %f %f %n", &u, &x, &y, &sc, &o) < 4 || u < 0 || u >= 85 || !o) continue;
+            OSt &t = g_ost[u]; t.ok = true; t.x = x; t.y = y; t.s = sc; t.line = -1;
+            char *fld[7] = {}; int nf = 0; char *p = ln + o;
+            while (nf < 7) { fld[nf++] = p; char *bar = strchr(p, '|'); if (!bar) break; *bar = 0; p = bar + 1; }
+            snprintf(t.code, sizeof t.code, "%s", fld[0] ? fld[0] : "?"); snprintf(t.name, sizeof t.name, "%s", fld[1] ? fld[1] : "");
+            snprintf(t.quote, sizeof t.quote, "%s", fld[2] ? fld[2] : ""); snprintf(t.goal, sizeof t.goal, "%s", fld[3] ? fld[3] : "");
+            for (int k = 0; k < 3; k++) snprintf(t.w[k], sizeof t.w[k], "%s", fld[4 + k] ? fld[4 + k] : "");
+        }
+    }
+    fclose(f);
+    for (int l = 0; l < g_noln; l++) for (int k = 0; k < g_oln[l].n; k++) { int u = g_oln[l].ids[k]; if (u >= 0 && u < 84 && g_ost[u].line < 0) g_ost[u].line = l; }
 }
-int v_at(float x, float y) { for (int i = 0; i < V_N; i++) { float a, b, c, d; v_rect(i, &a, &b, &c, &d); if (x >= a && x < c && y >= b && y < d) return i; } return -1; }
+/* map area: layout units (y up) -> screen */
+const float OM_CX = 478, OM_CY = 336, OM_S = 0.72f;
+float om_x(float lx) { return OM_CX + lx * OM_S; }
+float om_y(float ly) { return OM_CY - (ly + 30) * OM_S; }
+bool v_valid(int i) {
+    if (i >= V_BTN0) return i < V_N;
+    if (S.vtab == 0) return i < 5;
+    load_octmap(); return i < 85 && g_ost[i].ok;
+}
+void v_rect(int i, float *x0, float *y0, float *x1, float *y1) {
+    if (i >= V_BTN0) { int c = i - V_BTN0; *x0 = BT_X0 + c * (BT_W + 28); *y0 = BT_Y; *x1 = *x0 + BT_W; *y1 = *y0 + BT_H; return; }
+    if (S.vtab == 0) { *x0 = 64; *y0 = 92 + i * 56; *x1 = 290; *y1 = *y0 + 46; return; }
+    float r = i == 84 ? 20 : 14, x = om_x(g_ost[i].x), y = om_y(g_ost[i].y);
+    *x0 = x - r; *y0 = y - r; *x1 = x + r; *y1 = y + r;
+}
+int v_at(float x, float y) { for (int i = 0; i < V_N; i++) { if (!v_valid(i)) continue; float a, b, c, d; v_rect(i, &a, &b, &c, &d); if (x >= a && x < c && y >= b && y < d) return i; } return -1; }
 void v_move(int dx, int dy) {                            // to the nearest item in that direction
     float a, b, c, d; v_rect(S.menu_sel, &a, &b, &c, &d); float cx = (a + c) / 2, cy = (b + d) / 2;
     int best = -1; float bd = 1e9f;
     for (int i = 0; i < V_N; i++) {
-        if (i == S.menu_sel) continue;
+        if (i == S.menu_sel || !v_valid(i)) continue;
         float e, f, g, h; v_rect(i, &e, &f, &g, &h); float ix = (e + g) / 2 - cx, iy = (f + h) / 2 - cy;
         float along = dx ? ix * dx : iy * dy, across = dx ? fabsf(iy) : fabsf(ix);
         if (along <= 4) continue;
         float dist = along + across * 3; if (dist < bd) { bd = dist; best = i; }
     }
-    if (best >= 0) S.menu_sel = best;
+    if (best >= 0) { S.menu_sel = best; if (S.vtab == 0 && best < 5) S.hsec = best; }
+}
+int sec_reached(const Slot &s, int sc) {                 // any level or the boss of this sector reached
+    for (int k = 0; k < SEC_N[sc]; k++) if (s.lv_state[SEC_FIRST[sc] - 1 + k] > 0) return 1;
+    return s.lv_state[27 + sc] > 0 || s.hub_scroll[sc] || s.hub_sard[sc];
+}
+void v_tab(int t) {                                      // switch tab; the selection goes to that tab's natural item
+    const Slot &s = g_slot[S.sel];
+    S.vtab = t;
+    if (S.menu_sel >= V_BTN0) return;
+    if (t == 0) S.menu_sel = S.hsec;
+    else {
+        load_octmap(); S.menu_sel = 84;
+        for (int r = 0; r < 84; r++) if (g_ost[r].ok && s.oc_state[r] == 3 && !s.oc_clear[r]) { S.menu_sel = r; break; }
+        if (!v_valid(S.menu_sel)) S.menu_sel = V_BTN0;
+    }
 }
 void kettle_start() {                                    // right-click / K / X: open the visualizer on the selected save
     if (S.chosen_at >= 0 || S.naming) return;
     if (g_slot[S.sel].is_new) { say("Pick an existing save to see its details"); return; }
+    const Slot &s = g_slot[S.sel];
     S.menu = 1; S.menu_sel = V_BTN0;
-    for (int i = 0; i < 3; i++) if (!start_block(g_slot[S.sel], i)) { S.menu_sel = V_BTN0 + i; break; }
+    for (int i = 0; i < 3; i++) if (!start_block(s, i)) { S.menu_sel = V_BTN0 + i; break; }
+    S.hsec = 0; for (int sc = 0; sc < 5; sc++) if (sec_reached(s, sc)) S.hsec = sc;
+    v_tab(!_stricmp(s.stat[ST_LAST], "metro") ? 1 : 0);
 }
 void menu_choose(int i) {                                // a start button: 0 Octo Canyon, 1 Deepsea Metro, 2 the kettle
     if (i < 0 || i > 2) return;
@@ -1133,113 +1202,220 @@ void menu_choose(int i) {                                // a start button: 0 Oc
 void v_activate() { if (S.menu_sel >= V_BTN0) menu_choose(S.menu_sel - V_BTN0); }
 void fmt_best(int fr, char *o, size_t n) {               // best time: frames at 60 per second (?)
     if (fr < 0) { snprintf(o, n, "-"); return; }
-    int cs = (int)(fr * 100LL / 60); snprintf(o, n, "%d:%02d.%02d", cs / 6000, cs / 100 % 60, cs % 100);
+    int sec = fr / 60; snprintf(o, n, "%02d:%02d", sec / 60, sec % 60);
 }
 void icon_fit(ID2D1Bitmap *b, float x, float cy, float h, float a = 1) {
     if (!b) return; D2D1_SIZE_F z = b->GetSize(); float w = h * z.width / z.height;
     S.rt->DrawBitmap(b, D2D1::RectF(x, cy - h / 2, x + w, cy + h / 2), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
+void icon_box(ID2D1Bitmap *b, float cx, float cy, float box, float a = 1) {      // fit inside a square, centred
+    if (!b) return; D2D1_SIZE_F z = b->GetSize(); float k = box / (z.width > z.height ? z.width : z.height), w = z.width * k, h = z.height * k;
+    S.rt->DrawBitmap(b, D2D1::RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+}
+float wtext(const char *u8, float x, float y, float w, bool bold, float size, D2D1_COLOR_F col) {     // wrapped text; returns its height
+    WCHAR s[400]; MultiByteToWideChar(CP_UTF8, 0, u8, -1, s, 400);
+    IDWriteTextFormat *f = fmt(bold, size); IDWriteTextLayout *l = NULL;
+    if (!f || FAILED(S.dw->CreateTextLayout(s, (UINT32)wcslen(s), f, w, 400, &l))) return size * 1.3f;
+    l->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP); l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    S.br->SetColor(col); S.rt->DrawTextLayout(D2D1::Point2F(x, y), l, S.br);
+    DWRITE_TEXT_METRICS m = {}; l->GetMetrics(&m); rel(l);
+    return m.height;
+}
+void check_mark(float cx, float cy, float r, D2D1_COLOR_F col) {
+    S.br->SetColor(col);
+    S.rt->DrawLine(D2D1::Point2F(cx - r * 0.55f, cy + r * 0.02f), D2D1::Point2F(cx - r * 0.15f, cy + r * 0.45f), S.br, r * 0.32f);
+    S.rt->DrawLine(D2D1::Point2F(cx - r * 0.15f, cy + r * 0.45f), D2D1::Point2F(cx + r * 0.6f, cy - r * 0.45f), S.br, r * 0.32f);
+}
+/* a mode's 100 % tracker: ribbon, name + %, one bar per part */
+void draw_comp(const Comp &c, const char *name, Col rc, float x, float y, float w) {
+    ribbon(x + 20, y + 22, 18, rc, comp_full(c), !c.beaten);
+    char hd[64]; snprintf(hd, sizeof hd, "%s  %d%%", name, (int)(comp_frac(c) * 100));
+    otext(hd, x + 48, y - 6, w - 48, AL_L, true, 20, c4(rc));
+    const char *bt = c.beaten ? "beaten" : c.beaten_known ? "not beaten yet" : "beaten: not tracked yet (?)";
+    text(bt, x + 48, y + 20, w - 48, AL_L, false, 13, D2D1::ColorF(1, 1, 1, c.beaten ? 0.9f : 0.55f));
+    for (int i = 0; i < c.n; i++) {
+        float ry = y + 50 + i * 21, bx0 = x + w - 170, bx1 = x + w - 70;
+        text(c.lab[i], x + 6, ry - 10, bx0 - x - 10, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.8f));
+        S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.12f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, ry, bx1, ry + 8), 4, 4), S.br);
+        float f = c.known[i] && c.tot[i] ? (float)(c.done[i] < c.tot[i] ? c.done[i] : c.tot[i]) / c.tot[i] : 0;
+        if (f > 0) { S.br->SetColor(c4(f >= 1 ? YELLOW : rc)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, ry, bx0 + (bx1 - bx0) * f, ry + 8), 4, 4), S.br); }
+        char nv[24]; if (c.known[i]) snprintf(nv, sizeof nv, "%d/%d", c.done[i], c.tot[i]); else snprintf(nv, sizeof nv, "?/%d", c.tot[i]);
+        text(nv, bx1 + 8, ry - 10, 70, AL_L, true, 14, D2D1::ColorF(1, 1, 1, c.known[i] ? 1.0f : 0.5f));
+    }
+}
+const float TAB_Y = 26, TAB_H = 40, TAB0_X = 600, TAB_W = 280;
+int tab_at(float x, float y) { if (y < TAB_Y || y > TAB_Y + TAB_H) return -1; for (int t = 0; t < 2; t++) if (x >= TAB0_X + t * (TAB_W + 14) && x < TAB0_X + t * (TAB_W + 14) + TAB_W) return t; return -1; }
+/* HERO MODE tab: the records screen */
+void draw_hero_tab(const Slot &s) {
+    for (int sc = 0; sc < 5; sc++) {                     // sectors
+        float x0, y0, x1, y1; v_rect(sc, &x0, &y0, &x1, &y1);
+        bool reached = sec_reached(s, sc), on = S.hsec == sc, focus = S.menu_sel == sc;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), 23, 23);
+        S.br->SetColor(on ? c4(PINK) : reached ? D2D1::ColorF(0.06f, 0.05f, 0.08f, 1) : D2D1::ColorF(1, 1, 1, 0.1f)); S.rt->FillRoundedRectangle(rr, S.br);
+        if (focus) { S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(rr, S.br, 3); }
+        char nm[24]; snprintf(nm, sizeof nm, reached ? "Sector %d" : "?", sc + 1);
+        otext(nm, x0, y0 - 2, x1 - x0, AL_C, true, 22, D2D1::ColorF(1, 1, 1, reached ? 1.0f : 0.45f));
+        bool all = reached && s.lv_state[27 + sc] == 3; for (int k = 0; k < SEC_N[sc]; k++) if (s.lv_state[SEC_FIRST[sc] - 1 + k] != 3) all = false;
+        if (all) check_mark(x1 - 24, y0 + 23, 11, c4(YELLOW));
+    }
+    draw_comp(comp_hero(s), "HERO MODE", ORANGE, 60, 384, 300);
+    float ey = 540; float tx = 66;
+    tx = tracker(S.glyph[GL_EGG], s.stat[ST_EGGS], NULL, tx, ey, 1);
+    char sn[16] = ""; if (s.sard_now >= 0) snprintf(sn, sizeof sn, "%d", s.sard_now);
+    tracker(S.glyph[GL_SARDINIUM], sn, NULL, tx, ey, 1);
+    text("eggs and sardinium to spend", 66, ey + 18, 260, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.55f));
+    /* the table */
+    const float TX0 = 380, TX1 = VX + VW - 22, TY0 = 84, TY1 = 590;
+    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(TX0, TY0, TX1, TY1), 22, 22), S.br);
+    const float C_NUM = TX0 + 34, C_TITLE = TX0 + 64, C_GOT = TX0 + 312, C_W0 = TX0 + 362, C_WS = 34, C_BEST = TX1 - 164;
+    otext("Got it", C_GOT - 30, TY0 + 6, 110, AL_C, true, 20, D2D1::ColorF(1, 1, 1, 1));
+    otext("Weapon", C_W0, TY0 + 6, 9 * C_WS, AL_C, true, 20, D2D1::ColorF(1, 1, 1, 1));
+    otext("Best time", C_BEST - 10, TY0 + 6, 160, AL_C, true, 20, D2D1::ColorF(1, 1, 1, 1));
+    for (int w = 0; w < 9; w++) {                        // column heads: the hero weapon and its level
+        float cx = C_W0 + w * C_WS + C_WS / 2; bool un = s.wlv[w] >= 0;
+        icon_box(un ? S.weapon[w] : S.weapon_dim[w], cx, TY0 + 56, 30);
+        char lv[12]; snprintf(lv, sizeof lv, un ? "Lv%d" : "-", s.wlv[w] + 1);
+        text(lv, cx - 20, TY0 + 64, 40, AL_C, true, 12, D2D1::ColorF(1, 1, 1, un ? 0.85f : 0.35f));
+    }
+    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.25f));
+    int sc = S.hsec, nrow = SEC_N[sc] + 2;
+    const float RY0 = TY0 + 100, RH = (TY1 - 34 - RY0) / nrow < 50 ? (TY1 - 34 - RY0) / nrow : 50;
+    for (int r = 0; r < nrow; r++) {
+        float y = RY0 + r * RH, cy = y + RH / 2;
+        S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.18f));
+        for (float dx = TX0 + 24; dx < TX1 - 24; dx += 10) S.rt->DrawLine(D2D1::Point2F(dx, y + RH - 1), D2D1::Point2F(dx + 5, y + RH - 1), S.br, 1.5f);
+        S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(C_NUM, cy), 19, 19), S.br);
+        if (r == 0) {                                    // the hub: its scroll and sardinium
+            icon_box(S.glyph[GL_AGENT], C_NUM, cy, 30);
+            text("Hub", C_TITLE, cy - 20, 190, AL_L, true, 17, D2D1::ColorF(1, 1, 1, 0.9f));
+            if (s.hub_scroll[sc]) icon_box(S.glyph[GL_SCROLL], C_GOT - 18, cy, 32); else { S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(C_GOT - 18, cy), 14, 14), S.br); }
+            if (s.hub_sard[sc]) icon_box(S.glyph[GL_SARDINIUM], C_GOT + 20, cy, 32); else { S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(C_GOT + 20, cy), 14, 14), S.br); }
+            continue;
+        }
+        bool boss = r == nrow - 1; int k = boss ? 27 + sc : SEC_FIRST[sc] - 1 + (r - 1), id = lv_id(k), st = s.lv_state[k];
+        char num[8]; if (boss) snprintf(num, sizeof num, "B"); else snprintf(num, sizeof num, "%02d", id);
+        text(num, C_NUM - 19, cy - 20, 38, AL_C, true, 20, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
+        const LvTitle *t = lv_title(id);
+        char ti[96]; if (st <= 0) snprintf(ti, sizeof ti, "???"); else if (t) snprintf(ti, sizeof ti, "%s", t->title); else snprintf(ti, sizeof ti, boss ? "Boss %d" : "Level %d", boss ? sc + 1 : id);
+        text(ti, C_TITLE, cy - 19, 210, AL_L, true, 15, D2D1::ColorF(1, 1, 1, st > 0 ? 0.95f : 0.4f));
+        const char *sw = st == 3 ? "cleared" : st > 0 ? "reached" : "";
+        text(sw, C_TITLE, cy - 1, 196, AL_L, false, 12, st == 3 ? c4(YELLOW, 0.9f) : D2D1::ColorF(1, 1, 1, 0.55f));
+        if (!boss) { if (s.lv_pick[k] & 1) icon_box(S.glyph[GL_SCROLL], C_GOT - 18, cy, 32); else { S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(C_GOT - 18, cy), 14, 14), S.br); } }
+        if (s.lv_pick[k] & 2) icon_box(S.glyph[GL_SARDINIUM], C_GOT + 20, cy, 32); else { S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(C_GOT + 20, cy), 14, 14), S.br); }
+        int bw = -1, bt = -1;
+        for (int w = 0; w < 9; w++) {
+            float cx = C_W0 + w * C_WS + C_WS / 2; bool done = s.lv_best[k][w] >= 0;
+            S.br->SetColor(done ? D2D1::ColorF(0.12f, 0.10f, 0.16f, 0.9f) : D2D1::ColorF(0, 0, 0, 0.35f)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 16, 16), S.br);
+            if (done) { icon_box(S.weapon[w], cx, cy, 28); if (bt < 0 || s.lv_best[k][w] < bt) { bt = s.lv_best[k][w]; bw = w; } }
+        }
+        if (bt >= 0) {
+            char b[16]; fmt_best(bt, b, sizeof b);
+            S.br->SetColor(D2D1::ColorF(0.12f, 0.10f, 0.16f, 0.9f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(C_BEST, cy - 15, C_BEST + 88, cy + 15), 15, 15), S.br);
+            text(b, C_BEST, cy - 17, 88, AL_C, true, 20, D2D1::ColorF(1, 1, 1, 1));
+            S.br->SetColor(D2D1::ColorF(0.12f, 0.10f, 0.16f, 0.9f)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(C_BEST + 112, cy), 16, 16), S.br);
+            icon_box(S.weapon[bw], C_BEST + 112, cy, 28);
+        }
+    }
+    text("times in minutes:seconds, frames counted at 60 per second (?)", TX0 + 30, TY1 - 26, 520, AL_L, false, 12, D2D1::ColorF(1, 1, 1, 0.45f));
+}
+/* OCTO EXPANSION tab: the Deepsea Metro map */
+void draw_octo_tab(const Slot &s) {
+    load_octmap();
+    const float MX0 = 58, MX1 = 900, MY0 = 84, MY1 = 590;
+    S.br->SetColor(D2D1::ColorF(0.02f, 0.06f, 0.10f, 0.9f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(MX0, MY0, MX1, MY1), 22, 22), S.br);
+    if (!g_noln) { wtext("The metro map is not made yet: run  python -I tools\\58_octo_map.py  once (it reads your dump).", MX0 + 40, MY0 + 200, MX1 - MX0 - 80, true, 20, c4(YELLOW)); }
+    S.rt->PushAxisAlignedClip(D2D1::RectF(MX0, MY0, MX1, MY1), D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1StrokeStyle *round = NULL;
+    S.fac->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), NULL, 0, &round);
+    for (int l = 0; l < g_noln; l++) {                   // the lines: station to station, an elbow where they do not line up
+        const OLine &L = g_oln[l];
+        Col lc = {L.col.r * 0.75f + 0.25f * 0.3f, L.col.g * 0.75f + 0.25f * 0.3f, L.col.b * 0.75f + 0.25f * 0.3f};
+        S.br->SetColor(c4(lc));
+        for (int k = 0; k + 1 < L.n; k++) {
+            int a = L.ids[k], b = L.ids[k + 1];
+            if (a == 84 || b == 84 || a < 0 || b < 0 || a >= 85 || b >= 85 || !g_ost[a].ok || !g_ost[b].ok) continue;
+            float ax = om_x(g_ost[a].x), ay = om_y(g_ost[a].y), bx = om_x(g_ost[b].x), by = om_y(g_ost[b].y);
+            if (fabsf(ax - bx) < 1 || fabsf(ay - by) < 1) S.rt->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(bx, by), S.br, 8, round);
+            else { S.rt->DrawLine(D2D1::Point2F(ax, ay), D2D1::Point2F(bx, ay), S.br, 8, round); S.rt->DrawLine(D2D1::Point2F(bx, ay), D2D1::Point2F(bx, by), S.br, 8, round); }
+        }
+    }
+    rel(round);
+    float pulse = 0.5f + 0.5f * sinf((float)S.t * 4);
+    for (int u = 0; u < 85; u++) {                       // the stations
+        if (!g_ost[u].ok) continue;
+        const OSt &t = g_ost[u]; float x = om_x(t.x), y = om_y(t.y), r = (u == 84 ? 15.0f : 10.5f) * t.s;
+        Col lc = t.line >= 0 ? g_oln[t.line].col : Col{0.9f, 0.9f, 0.9f};
+        bool clr = s.oc_clear[u] > 0, open = s.oc_state[u] > 0, next = s.oc_state[u] == 3 && !clr && u != 84;
+        if (S.menu_sel == u) { S.br->SetColor(c4(YELLOW)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r + 6, r + 6), S.br, 3); }
+        if (next) { S.br->SetColor(c4(YELLOW, 0.4f + 0.6f * pulse)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r + 3, r + 3), S.br, 2.5f); }
+        if (u == 84) {
+            S.br->SetColor(D2D1::ColorF(1, 1, 1, 1)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - r, y - r, x + r, y + r), 6, 6), S.br);
+            otext("CS", x - r, y - r - 1, 2 * r, AL_C, true, 15, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
+            continue;
+        }
+        S.br->SetColor(clr ? c4(lc) : open ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(0.22f, 0.24f, 0.28f, 1)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r, r), S.br);
+        S.br->SetColor(open || clr ? c4(lc) : D2D1::ColorF(0.4f, 0.42f, 0.46f, 1)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), r, r), S.br, 3);
+        if (clr) check_mark(x, y, r * 0.9f, D2D1::ColorF(1, 1, 1, 1));
+        if (s.oc_cake[u] > 0) icon_box(S.cake, x + r * 0.9f, y - r * 0.9f, 15);
+    }
+    S.rt->PopAxisAlignedClip();
+    /* legend */
+    float lx = MX0 + 22, ly = MY1 - 22;
+    auto leg = [&](D2D1_COLOR_F fill, bool chk, const char *lab) {
+        S.br->SetColor(fill); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(lx + 8, ly), 8, 8), S.br);
+        if (chk) check_mark(lx + 8, ly, 7, D2D1::ColorF(1, 1, 1, 1));
+        text(lab, lx + 22, ly - 12, 140, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.75f)); lx += 30 + tw(lab, false, 13) + 18;
+    };
+    leg(c4(INKS[2]), true, "cleared"); leg(D2D1::ColorF(1, 1, 1, 1), false, "open"); leg(D2D1::ColorF(0.22f, 0.24f, 0.28f, 1), false, "locked");
+    S.br->SetColor(c4(YELLOW)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(lx + 8, ly), 8, 8), S.br, 2.5f); text("next to play", lx + 22, ly - 12, 140, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.75f)); lx += 30 + tw("next to play", false, 13) + 18;
+    icon_box(S.cake, lx + 8, ly, 22); text("mem cake", lx + 22, ly - 12, 140, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.75f));
+    /* right column: the chosen station, then the 100 % tracker */
+    const float RX = 918, RW = VX + VW - 22 - 918;
+    int u = S.menu_sel < 85 && g_noln > 0 && g_ost[S.menu_sel].ok ? S.menu_sel : -1;
+    if (u >= 0) {
+        const OSt &t = g_ost[u]; Col lc = t.line >= 0 ? g_oln[t.line].col : Col{1, 1, 1};
+        S.br->SetColor(c4(lc)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(RX, 88, RX + 70, 122), 10, 10), S.br);
+        otext(t.code, RX, 84, 70, AL_C, true, 22, D2D1::ColorF(1, 1, 1, 1));
+        float nh = wtext(t.name, RX + 80, 86, RW - 80, true, 19, D2D1::ColorF(1, 1, 1, 1));
+        float y = 86 + (nh > 40 ? nh : 40) + 8;
+        if (t.quote[0]) y += wtext(t.quote, RX, y, RW, false, 14, D2D1::ColorF(1, 1, 1, 0.65f)) + 4;
+        if (t.goal[0]) y += wtext(t.goal, RX, y, RW, false, 15, D2D1::ColorF(1, 1, 1, 0.9f)) + 10;
+        const char *st = s.oc_clear[u] > 0 ? "Cleared" : s.oc_state[u] == 3 ? "Open: next to play" : s.oc_state[u] > 0 ? "Open" : "Locked";
+        otext(st, RX, y, RW, AL_L, true, 18, s.oc_clear[u] > 0 ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.85f)); y += 28;
+        if (u != 84) { text(s.oc_cake[u] > 0 ? "Mem cake: got it" : "Mem cake: not yet", RX, y, RW, AL_L, false, 15, D2D1::ColorF(1, 1, 1, 0.8f)); if (s.oc_cake[u] > 0) icon_box(S.cake, RX + RW - 20, y + 10, 24); y += 26; }
+        int nw = 0; for (int k = 0; k < 3; k++) if (t.w[k][0] && strcmp(t.w[k], "none")) nw++;
+        if (nw) {
+            text(nw > 1 ? "Weapon choices:" : "Weapon:", RX, y, RW, AL_L, true, 15, D2D1::ColorF(1, 1, 1, 0.85f)); y += 22;
+            for (int k = 0; k < 3; k++) if (t.w[k][0] && strcmp(t.w[k], "none")) { text(t.w[k], RX + 14, y, RW - 14, AL_L, false, 15, D2D1::ColorF(1, 1, 1, 0.8f)); y += 20; }
+            if (nw > 1) { text("(which one cleared it: not in the save (?))", RX + 14, y, RW - 14, AL_L, false, 12, D2D1::ColorF(1, 1, 1, 0.45f)); y += 18; }
+        }
+    } else if (g_noln > 0) wtext("Point at a station for its name, goal and weapons.", RX, 96, RW, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
+    draw_comp(comp_octo(s), "OCTO EXPANSION", PURPLE, RX - 6, 452, RW + 6);
+}
 void draw_menu() {
     const Slot &s = g_slot[S.sel];
-    Col ink = card_col(s);
     S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.7f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(VX, VY, VX + VW, VY + VH), 20, 20);
     S.br->SetColor(c4(BG, 0.98f)); S.rt->FillRoundedRectangle(rr, S.br);
-    S.br->SetColor(c4(s.ink)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
-    /* header: the save book, name, level, last played */
-    bitmap(S.cover, VX + 46, VY + 38, 74, 74, -8);
-    otext(s.title, VX + 92, VY - 10, 520, AL_L, true, 38, D2D1::ColorF(1, 1, 1, 1));
-    char hd[128]; snprintf(hd, sizeof hd, "Lv. %s    %s", s.stat[ST_LEVEL][0] ? s.stat[ST_LEVEL] : "?", s.when);
-    text(hd, VX + VW - 640, VY + 14, 610, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.8f));
-    if (!s.prog) otext("No game data in this save yet (progress.bin): play it once.", T_X0, T_Y0 + 120, 760, AL_L, true, 22, c4(YELLOW));
-    /* Octo Canyon: levels and bosses */
-    otext("OCTO CANYON", T_X0, T_Y0 - 44, 300, AL_L, true, 22, D2D1::ColorF(1, 0.62f, 0.22f, 1));
-    int cleared = 0; for (int k = 0; k < 32; k++) if (s.lv_state[k] == 3) cleared++;
-    char ct[48]; snprintf(ct, sizeof ct, "%d / 32 cleared", cleared);
-    text(ct, T_X0 + 200, T_Y0 - 36, 300, AL_L, true, 17, D2D1::ColorF(1, 1, 1, 0.8f));
-    for (int i = 0; i < V_BTN0 && s.prog; i++) {
-        float x0, y0, x1, y1; v_rect(i, &x0, &y0, &x1, &y1);
-        int st = s.lv_state[i]; bool on = S.menu_sel == i, boss = i >= V_BOSS0;
-        D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), 10, 10);
-        if (st == 3) { S.br->SetColor(c4(ink)); S.rt->FillRoundedRectangle(tr, S.br); }
-        else if (st > 0) { S.br->SetColor(c4(ink, 0.25f)); S.rt->FillRoundedRectangle(tr, S.br); S.br->SetColor(c4(ink, 0.9f)); S.rt->DrawRoundedRectangle(tr, S.br, 2); }
-        else { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.05f)); S.rt->FillRoundedRectangle(tr, S.br); }
-        if (on) { S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(tr, S.br, 3.5f); }
-        float la = st > 0 ? 1.0f : 0.3f;
-        char num[16]; if (boss) snprintf(num, sizeof num, "BOSS %d", i - V_BOSS0 + 1); else snprintf(num, sizeof num, "%d", i + 1);
-        otext(num, x0 + 8, y0 - 6, x1 - x0 - 10, AL_L, true, boss ? 18 : 22, D2D1::ColorF(1, 1, 1, la));
-        if (s.lv_pick[i] & 1) icon_fit(S.glyph[GL_SCROLL], x1 - 24, y0 + 14, 20);       // sunken scroll
-        if (s.lv_pick[i] & 2) icon_fit(S.glyph[GL_SARDINIUM], x1 - (s.lv_pick[i] & 1 ? 46 : 24), y0 + 14, 20);
-        int nw = 0; float wx = x0 + 6;                    // weapons it was cleared with
-        for (int w = 0; w < 9; w++) if (s.lv_best[i][w] >= 0) { if (nw < (boss ? 5 : 3)) { icon_fit(S.weapon[w], wx, y1 - 18, 26); wx += 24; } nw++; }
-        if (nw > (boss ? 5 : 3)) { char pl[8]; snprintf(pl, sizeof pl, "+%d", nw - (boss ? 5 : 3)); otext(pl, wx, y1 - 36, 40, AL_L, true, 14, D2D1::ColorF(1, 1, 1, 1)); }
+    S.br->SetColor(c4(S.vtab ? PURPLE : ORANGE)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    /* header: the save book, name, last played; the two tabs */
+    bitmap(S.cover, VX + 50, VY + 42, 60, 60, -8);
+    otext(s.title, VX + 92, VY - 2, 440, AL_L, true, 28, D2D1::ColorF(1, 1, 1, 1));
+    text(s.when, VX + 94, VY + 38, 440, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.7f));
+    const char *tn[2] = {"HERO MODE", "OCTO EXPANSION"}; const Col tc[2] = {ORANGE, PURPLE};
+    for (int t = 0; t < 2; t++) {
+        float x0 = TAB0_X + t * (TAB_W + 14);
+        D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, TAB_Y, x0 + TAB_W, TAB_Y + TAB_H), 20, 20);
+        S.br->SetColor(S.vtab == t ? c4(tc[t]) : c4(tc[t], 0.2f)); S.rt->FillRoundedRectangle(tr, S.br);
+        Comp c = t ? comp_octo(s) : comp_hero(s);
+        if (c.beaten) ribbon(x0 + 22, TAB_Y + 18, 12, tc[t], comp_full(c), false);
+        otext(tn[t], x0 + 30, TAB_Y - 3, TAB_W - 40, AL_C, true, 22, D2D1::ColorF(1, 1, 1, S.vtab == t ? 1.0f : 0.6f));
     }
-    /* the chosen level: title and best time per weapon */
-    float dy = B_Y + T_H + 16;
-    if (S.menu_sel < V_BTN0 && s.prog) {
-        int k = S.menu_sel, id = lv_id(k); const LvTitle *t = lv_title(id);
-        char ti[96]; if (t) snprintf(ti, sizeof ti, "%s %s", k < V_BOSS0 ? "" : "Boss:", t->title); else snprintf(ti, sizeof ti, k < V_BOSS0 ? "Level %d" : "Boss %d", k < V_BOSS0 ? id : id - 100);
-        otext(ti[0] == ' ' ? ti + 1 : ti, T_X0, dy - 8, 760, AL_L, true, 24, D2D1::ColorF(1, 1, 1, 1));
-        if (t && t->sub[0]) text(t->sub, T_X0, dy + 24, 760, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.7f));
-        const char *stw = s.lv_state[k] == 3 ? "Cleared" : s.lv_state[k] > 0 ? "Reached, not cleared" : "Not reached";
-        text(stw, T_X0 + 520, dy - 2, 240, AL_R, true, 18, s.lv_state[k] == 3 ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.7f));
-        float bx = T_X0; int nb = 0;
-        for (int w = 0; w < 9; w++) if (s.lv_best[k][w] >= 0) {
-            char bt[24]; fmt_best(s.lv_best[k][w], bt, sizeof bt);
-            icon_fit(S.weapon[w], bx, dy + 70, 36); otext(bt, bx + 40, dy + 54, 120, AL_L, true, 18, D2D1::ColorF(1, 1, 1, 1));
-            bx += 40 + tw(bt, true, 18) + 22; nb++;
-        }
-        if (!nb) text(s.lv_state[k] == 3 ? "No best time stored" : "Best times show here once cleared", T_X0, dy + 56, 600, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
-        else text("best time per weapon (?)", T_X0 + 600, dy + 60, 170, AL_R, false, 13, D2D1::ColorF(1, 1, 1, 0.5f));
-    } else {                                             /* 100 % tracker for both modes (user 2026-12-10) */
-        Comp cm[2] = {comp_hero(s), comp_octo(s)};
-        const char *nm[2] = {"HERO MODE", "OCTO EXPANSION"}; const Col rc[2] = {ORANGE, PURPLE};
-        for (int m = 0; m < 2; m++) {
-            const Comp &c = cm[m]; float x = T_X0 + m * 390, y = dy - 6;
-            ribbon(x + 20, y + 22, 18, rc[m], comp_full(c), !c.beaten);
-            char hd2[64]; snprintf(hd2, sizeof hd2, "%s  %d%%", nm[m], (int)(comp_frac(c) * 100));
-            otext(hd2, x + 48, y - 6, 330, AL_L, true, 20, c4(rc[m]));
-            const char *bt = c.beaten ? "beaten" : c.beaten_known ? "not beaten yet" : "beaten: not tracked yet (?)";
-            text(bt, x + 48, y + 20, 330, AL_L, false, 13, D2D1::ColorF(1, 1, 1, c.beaten ? 0.9f : 0.55f));
-            for (int i = 0; i < c.n; i++) {
-                float ry = y + 46 + i * 20, bx0 = x + 200, bx1 = x + 300;
-                text(c.lab[i], x + 10, ry - 10, 190, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.8f));
-                S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.12f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, ry, bx1, ry + 8), 4, 4), S.br);
-                float f = c.known[i] && c.tot[i] ? (float)(c.done[i] < c.tot[i] ? c.done[i] : c.tot[i]) / c.tot[i] : 0;
-                if (f > 0) { S.br->SetColor(c4(f >= 1 ? YELLOW : rc[m])); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, ry, bx0 + (bx1 - bx0) * f, ry + 8), 4, 4), S.br); }
-                char nv[24]; if (c.known[i]) snprintf(nv, sizeof nv, "%d/%d", c.done[i], c.tot[i]); else snprintf(nv, sizeof nv, "?/%d", c.tot[i]);
-                text(nv, bx1 + 8, ry - 10, 80, AL_L, true, 14, D2D1::ColorF(1, 1, 1, c.known[i] ? 1.0f : 0.5f));
-            }
-        }
-    }
-    /* right column: hero weapons with their levels, counts, Octo Expansion */
-    const float RX = 880;
-    otext("HERO WEAPONS", RX, T_Y0 - 44, 300, AL_L, true, 22, D2D1::ColorF(1, 0.62f, 0.22f, 1));
-    for (int w = 0; w < 9; w++) {
-        float x = RX + (w % 3) * 110, y = T_Y0 + (w / 3) * 72;
-        bool un = s.prog ? s.wlv[w] >= 0 : (s.stat[ST_WEAPONS][0] && w < (int)strlen(s.stat[ST_WEAPONS]) && s.stat[ST_WEAPONS][w] == '1');
-        icon_fit(un ? S.weapon[w] : S.weapon_dim[w], x, y + 28, 54);
-        char lv[16]; if (un && s.prog) snprintf(lv, sizeof lv, "Lv %d", s.wlv[w] + 1); else snprintf(lv, sizeof lv, "%s", un ? "" : "locked");
-        otext(lv, x + 56, y + 10, 60, AL_L, true, 16, un ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(1, 1, 1, 0.4f));
-    }
-    float cy = T_Y0 + 3 * 72 + 26, tx = RX;
-    tx = tracker(S.glyph[GL_ZAPFISH], s.stat[ST_ZAPFISH], "32", tx, cy, 1);
-    tracker(S.glyph[GL_SCROLL], s.stat[ST_SCROLLS], "32", tx, cy, 1);
-    tx = RX; cy += 48;
-    tx = tracker(S.glyph[GL_EGG], s.stat[ST_EGGS], NULL, tx, cy, 1);
-    char sn[16] = ""; if (s.sard_now >= 0) snprintf(sn, sizeof sn, "%d", s.sard_now);
-    tx = tracker(S.glyph[GL_SARDINIUM], sn, NULL, tx, cy, 1);
-    text("to spend", tx - 18, cy - 9, 90, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.6f));
-    /* Octo Expansion */
-    float oy = cy + 52;
-    if (S.oct_logo) icon_fit(S.oct_logo, RX, oy + 16, 44); else otext("OCTO EXPANSION", RX, oy, 300, AL_L, true, 22, c4(INKS[1]));
-    oy += 62; tx = RX;
-    tx = tracker(S.tram, s.stat[ST_STATIONS], "80", tx, oy, 1);
-    tracker(S.cake, s.stat[ST_CAKES], "80", tx, oy, 1);
-    char o2[64]; snprintf(o2, sizeof o2, "%s stations open    CQ %s", s.stat[ST_OPEN][0] ? s.stat[ST_OPEN] : "0", s.stat[ST_CQ][0] ? s.stat[ST_CQ] : "0");
-    text(o2, RX, oy + 22, 330, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.8f));
+    text(S.pad ? "LB / RB" : "Q / E", TAB0_X - 90, TAB_Y + 9, 80, AL_R, false, 14, D2D1::ColorF(1, 1, 1, 0.5f));
+    if (!s.prog) otext("No game data in this save yet (progress.bin): play it once.", 80, 300, 800, AL_L, true, 22, c4(YELLOW));
+    else if (S.vtab == 0) draw_hero_tab(s); else draw_octo_tab(s);
     /* the start buttons */
-    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->DrawLine(D2D1::Point2F(VX + 30, BT_Y - 18), D2D1::Point2F(VX + VW - 30, BT_Y - 18), S.br, 2);
+    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->DrawLine(D2D1::Point2F(VX + 30, BT_Y - 12), D2D1::Point2F(VX + VW - 30, BT_Y - 12), S.br, 2);
     for (int i = 0; i < 3; i++) {
         float x0, y0, x1, y1; v_rect(V_BTN0 + i, &x0, &y0, &x1, &y1);
         bool on = S.menu_sel == V_BTN0 + i, ok = !start_block(s, i);
@@ -1302,6 +1478,7 @@ void poll_pad(double now) {
         if (dir && dir != pdir) v_move(dir == 3 ? -1 : dir == 4 ? 1 : 0, dir == 1 ? -1 : dir == 2 ? 1 : 0);
         pdir = dir;
         if (down & 0x1000) v_activate();
+        if (down & 0x0100) v_tab(0); else if (down & 0x0200) v_tab(1);       // LB / RB: the tabs
         if (down & (0x2000 | 0x4000)) S.menu = 0;
         prev = b; return;
     }
@@ -1350,6 +1527,9 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (w == VK_LEFT || w == 'A') v_move(-1, 0);
             else if (w == VK_RIGHT || w == 'D') v_move(1, 0);
             else if (w == VK_RETURN || w == VK_SPACE) v_activate();
+            else if (w == 'Q') v_tab(0);
+            else if (w == 'E') v_tab(1);
+            else if (w == VK_TAB) v_tab(!S.vtab);
             else if (w >= '1' && w <= '3') menu_choose((int)(w - '1'));
             else if (w == VK_ESCAPE || w == 'K') S.menu = 0;
             return 0;
@@ -1366,7 +1546,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) G.sel = r; S.pad = false; return 0; }
         if (S.panel) return 0;
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) S.main_sel = r; S.pad = false; return 0; }
-        if (S.menu) { int r = v_at(x, y); if (r >= 0) S.menu_sel = r; S.pad = false; return 0; }
+        if (S.menu) { int r = v_at(x, y); if (r >= 0) { S.menu_sel = r; if (!S.vtab && r < 5) S.hsec = r; } S.pad = false; return 0; }
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) S.sel = c; S.pad = false; return 0; }
     case WM_LBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) return 0;
@@ -1374,7 +1554,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (S.panel) { S.panel = 0; return 0; }
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) mm_choose(r); return 0; }
         if (y > 60 && y < 108 && x > W - 420 && !S.naming && !S.menu && S.chosen_at < 0) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; return 0; }      // the status at the top right
-        if (S.menu) { int r = v_at(x, y); if (r >= V_BTN0) menu_choose(r - V_BTN0); else if (x < VX || x > VX + VW || y < VY || y > VY + VH) S.menu = 0; return 0; }
+        if (S.menu) { int r = v_at(x, y), tb = tab_at(x, y); if (tb >= 0) v_tab(tb); else if (r >= V_BTN0) menu_choose(r - V_BTN0); else if (r >= 0) { S.menu_sel = r; if (!S.vtab) S.hsec = r; } else if (x < VX || x > VX + VW || y < VY || y > VY + VH) S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
     case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.open) { G.open = 0; return 0; }
@@ -1413,7 +1593,7 @@ int shot(const char *path) {                             // test aid: render off
         e = getenv("SPLAT_PICKER_OPT"); S.panel = e ? atoi(e) : 0;      // 1 Options, 2 Mods
         e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? atoi(e) % (g_nslot ? g_nslot : 1) : 0;
         e = getenv("SPLAT_PICKER_NAME"); if (e && g_slot[S.sel].is_new) { S.naming = 1; snprintf(S.newname, sizeof S.newname, "%s", e); }
-        e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.screen = 1; S.menu = 1; S.menu_sel = atoi(e) - 1; }      /* the visualizer open, item n-1 lit (33..35 = the start buttons) */
+        e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.screen = 1; kettle_start(); int n = atoi(e); if (n >= 200) { v_tab(1); n -= 200; } if (n > 0) { S.menu_sel = n - 1; if (!S.vtab && n - 1 < 5) S.hsec = n - 1; } }      /* the visualizer open: n = item+1 (101..103 the start buttons), +200 = the Octo tab; 0 = as opened */
         e = getenv("SPLAT_PICKER_TIME"); double tt = e ? atof(e) : 1.2;
         for (S.t = 0; S.t < tt; S.t += 1 / 60.0) update(1 / 60.0);
         draw();
