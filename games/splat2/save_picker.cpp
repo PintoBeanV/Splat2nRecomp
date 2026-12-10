@@ -519,6 +519,65 @@ void mode_row(const Slot &s, bool metro, float x, float cy, float a) {
     }
 }
 
+/* ------------------------------------------------------------------ completion (user 2026-12-10)
+ * Ribbons on the save card: orange = Hero Mode beaten, purple = Octo Expansion beaten; a star in the middle = that mode at
+ * 100 % (every weapon used, every collectible). The visualizer lists the parts. Hero Mode beaten = the last boss (105)
+ * cleared. 100 %: all 32 levels + bosses cleared with each of the 9 weapons (best time per weapon set), 32 scrolls,
+ * 41 sardinium (totals from the maps; ?). Octo Expansion: the escape's clear is NOT mapped yet (beaten unknown: no
+ * ribbon until a clear shows the field); thangs only from summary.txt (no save field yet). */
+const Col ORANGE = {1.00f, 0.55f, 0.08f}, PURPLE = {0.62f, 0.22f, 0.95f};
+struct Comp { const char *lab[4]; int done[4], tot[4]; bool known[4]; int n; bool beaten, beaten_known; };
+int g_fake_ribbons;                                      // test aid SPLAT_PICKER_RIBBONS=1 (shots): both modes beaten, 2 = and at 100 %
+void comp_fake(Comp &c) { if (!g_fake_ribbons) return; c.beaten = c.beaten_known = true; if (g_fake_ribbons == 2) for (int i = 0; i < c.n; i++) { c.known[i] = true; c.done[i] = c.tot[i]; } }
+Comp comp_hero(const Slot &s) {
+    Comp c = {}; c.n = 4;
+    int lv = 0, wc = 0; for (int k = 0; k < 32; k++) { if (s.lv_state[k] == 3) lv++; for (int w = 0; w < 9; w++) if (s.lv_best[k][w] >= 0) wc++; }
+    c.lab[0] = "Levels + bosses"; c.done[0] = lv; c.tot[0] = 32; c.known[0] = s.prog;
+    c.lab[1] = "Cleared with every weapon"; c.done[1] = wc; c.tot[1] = 32 * 9; c.known[1] = s.prog;
+    c.lab[2] = "Sunken scrolls"; c.done[2] = atoi(s.stat[ST_SCROLLS]); c.tot[2] = 32; c.known[2] = s.stat[ST_SCROLLS][0] != 0;
+    c.lab[3] = "Sardinium"; c.done[3] = atoi(s.stat[ST_SARDINIUM]); c.tot[3] = 41; c.known[3] = s.stat[ST_SARDINIUM][0] != 0;
+    c.beaten_known = s.prog; c.beaten = s.prog && s.lv_state[31] == 3;
+    comp_fake(c); return c;
+}
+Comp comp_octo(const Slot &s) {
+    Comp c = {}; c.n = 3;
+    c.lab[0] = "Stations cleared"; c.done[0] = atoi(s.stat[ST_STATIONS]); c.tot[0] = 80; c.known[0] = s.stat[ST_STATIONS][0] != 0;
+    c.lab[1] = "Mem cakes"; c.done[1] = atoi(s.stat[ST_CAKES]); c.tot[1] = 80; c.known[1] = s.stat[ST_CAKES][0] != 0;
+    c.lab[2] = "Thangs"; c.done[2] = atoi(s.stat[ST_THANGS]); c.tot[2] = 4; c.known[2] = s.stat[ST_THANGS][0] != 0;
+    c.beaten_known = false; c.beaten = false;           // the escape's clear: not mapped yet
+    comp_fake(c); return c;
+}
+float comp_frac(const Comp &c) { int d = 0, t = 0; for (int i = 0; i < c.n; i++) { t += c.tot[i]; d += c.known[i] ? (c.done[i] < c.tot[i] ? c.done[i] : c.tot[i]) : 0; } return t ? (float)d / t : 0; }
+bool comp_full(const Comp &c) { for (int i = 0; i < c.n; i++) if (!c.known[i] || c.done[i] < c.tot[i]) return false; return true; }
+/* a rosette: two tails, a scalloped disc, an inner disc; a star in the middle at 100 %; dim = not earned yet */
+void ribbon(float cx, float cy, float r, Col col, bool star, bool dim) {
+    float a = dim ? 0.22f : 1.0f;
+    ID2D1PathGeometry *g = NULL; ID2D1GeometrySink *k = NULL;
+    for (int side = -1; side <= 1; side += 2) {          // the tails
+        if (FAILED(S.fac->CreatePathGeometry(&g)) || FAILED(g->Open(&k))) { rel(g); return; }
+        float x0 = cx + side * r * 0.15f, x1 = cx + side * r * 0.85f;
+        k->BeginFigure(D2D1::Point2F(x0 - side * r * 0.25f, cy), D2D1_FIGURE_BEGIN_FILLED);
+        k->AddLine(D2D1::Point2F(x0 + side * r * 0.35f, cy));
+        k->AddLine(D2D1::Point2F(x1, cy + r * 1.75f)); k->AddLine(D2D1::Point2F((x0 + x1) / 2, cy + r * 1.45f)); k->AddLine(D2D1::Point2F(x0 - side * r * 0.1f, cy + r * 1.75f));
+        k->EndFigure(D2D1_FIGURE_END_CLOSED); k->Close();
+        S.br->SetColor(c4(dark(col, 0.72f), a)); S.rt->FillGeometry(g, S.br);
+        rel(k); rel(g);
+    }
+    S.br->SetColor(D2D1::ColorF(0.05f, 0.02f, 0.08f, 0.8f * a)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 1.5f, cy + 2.5f), r * 1.02f, r * 1.02f), S.br);
+    S.br->SetColor(c4(col, a));
+    for (int i = 0; i < 12; i++) { float t = i * 0.5236f; S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + r * 0.82f * cosf(t), cy + r * 0.82f * sinf(t)), r * 0.24f, r * 0.24f), S.br); }
+    S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.86f, r * 0.86f), S.br);
+    S.br->SetColor(c4({col.r * 0.6f + 0.4f, col.g * 0.6f + 0.4f, col.b * 0.6f + 0.4f}, a)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.6f, r * 0.6f), S.br);
+    S.br->SetColor(c4(col, a)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.5f, r * 0.5f), S.br);
+    if (star && !dim && SUCCEEDED(S.fac->CreatePathGeometry(&g)) && SUCCEEDED(g->Open(&k))) {      // a 5-point star
+        for (int i = 0; i < 10; i++) { float t = -1.5708f + i * 0.6283f, rr = (i & 1) ? r * 0.2f : r * 0.47f; D2D1_POINT_2F p = D2D1::Point2F(cx + rr * cosf(t), cy + rr * sinf(t)); if (!i) k->BeginFigure(p, D2D1_FIGURE_BEGIN_FILLED); else k->AddLine(p); }
+        k->EndFigure(D2D1_FIGURE_END_CLOSED); k->Close();
+        S.br->SetColor(c4(YELLOW)); S.rt->FillGeometry(g, S.br);
+        S.br->SetColor(D2D1::ColorF(0.10f, 0.05f, 0.15f, 1)); S.rt->DrawGeometry(g, S.br, 1.5f);
+    }
+    rel(k); rel(g);
+}
+
 void draw_card(int i) {
     Slot &s = g_slot[i];
     float x = LIST_X, y = card_y(i), h = card_h(i), sel = S.sel_anim[i];
@@ -563,6 +622,11 @@ void draw_card(int i) {
             bool on = wf[0] ? (k < (int)strlen(wf) && wf[k] == '1') : (k == 0 && s.has_save);
             ID2D1Bitmap *b = on ? S.weapon[k] : S.weapon_off[k];
             if (b) S.rt->DrawBitmap(b, D2D1::RectF(wx0 + k * (ws + 2), y + 12, wx0 + k * (ws + 2) + ws, y + 12 + ws), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+        {   /* the completion ribbons: only those earned (orange Hero Mode, purple Octo Expansion; star = 100 %) */
+            Comp ch = comp_hero(s), co = comp_octo(s); float rx = x + 14, ry = y + 98 + bob;      // pinned to the save book like medals
+            if (ch.beaten) { ribbon(rx, ry, 17, ORANGE, comp_full(ch), false); rx += 38; }
+            if (co.beaten) ribbon(rx, ry + 3, 17, PURPLE, comp_full(co), false);
         }
         char lv[48]; snprintf(lv, sizeof lv, "Lv. %s", s.stat[ST_LEVEL][0] ? s.stat[ST_LEVEL] : "?");
         otext(lv, tx, y + 44, 200, AL_L, true, 24, D2D1::ColorF(1, 1, 1, 1));
@@ -1127,7 +1191,27 @@ void draw_menu() {
         }
         if (!nb) text(s.lv_state[k] == 3 ? "No best time stored" : "Best times show here once cleared", T_X0, dy + 56, 600, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
         else text("best time per weapon (?)", T_X0 + 600, dy + 60, 170, AL_R, false, 13, D2D1::ColorF(1, 1, 1, 0.5f));
-    } else if (s.prog) text("Point at a level for its name and best times.", T_X0, dy, 700, AL_L, false, 17, D2D1::ColorF(1, 1, 1, 0.6f));
+    } else {                                             /* 100 % tracker for both modes (user 2026-12-10) */
+        Comp cm[2] = {comp_hero(s), comp_octo(s)};
+        const char *nm[2] = {"HERO MODE", "OCTO EXPANSION"}; const Col rc[2] = {ORANGE, PURPLE};
+        for (int m = 0; m < 2; m++) {
+            const Comp &c = cm[m]; float x = T_X0 + m * 390, y = dy - 6;
+            ribbon(x + 20, y + 22, 18, rc[m], comp_full(c), !c.beaten);
+            char hd2[64]; snprintf(hd2, sizeof hd2, "%s  %d%%", nm[m], (int)(comp_frac(c) * 100));
+            otext(hd2, x + 48, y - 6, 330, AL_L, true, 20, c4(rc[m]));
+            const char *bt = c.beaten ? "beaten" : c.beaten_known ? "not beaten yet" : "beaten: not tracked yet (?)";
+            text(bt, x + 48, y + 20, 330, AL_L, false, 13, D2D1::ColorF(1, 1, 1, c.beaten ? 0.9f : 0.55f));
+            for (int i = 0; i < c.n; i++) {
+                float ry = y + 46 + i * 20, bx0 = x + 200, bx1 = x + 300;
+                text(c.lab[i], x + 10, ry - 10, 190, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.8f));
+                S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.12f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, ry, bx1, ry + 8), 4, 4), S.br);
+                float f = c.known[i] && c.tot[i] ? (float)(c.done[i] < c.tot[i] ? c.done[i] : c.tot[i]) / c.tot[i] : 0;
+                if (f > 0) { S.br->SetColor(c4(f >= 1 ? YELLOW : rc[m])); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx0, ry, bx0 + (bx1 - bx0) * f, ry + 8), 4, 4), S.br); }
+                char nv[24]; if (c.known[i]) snprintf(nv, sizeof nv, "%d/%d", c.done[i], c.tot[i]); else snprintf(nv, sizeof nv, "?/%d", c.tot[i]);
+                text(nv, bx1 + 8, ry - 10, 80, AL_L, true, 14, D2D1::ColorF(1, 1, 1, c.known[i] ? 1.0f : 0.5f));
+            }
+        }
+    }
     /* right column: hero weapons with their levels, counts, Octo Expansion */
     const float RX = 880;
     otext("HERO WEAPONS", RX, T_Y0 - 44, 300, AL_L, true, 22, D2D1::ColorF(1, 0.62f, 0.22f, 1));
@@ -1323,7 +1407,8 @@ int shot(const char *path) {                             // test aid: render off
     wic->CreateBitmap((UINT)W, (UINT)H, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp);
     if (bmp && SUCCEEDED(S.fac->CreateWicBitmapRenderTarget(bmp, D2D1::RenderTargetProperties(), &S.rt))) {
         make_resources(); fit((int)W, (int)H);
-        const char *e = getenv("SPLAT_PICKER_SCREEN"); S.screen = e ? atoi(e) : 0;      // 0 main menu, 1 save cards
+        const char *e = getenv("SPLAT_PICKER_RIBBONS"); g_fake_ribbons = e ? atoi(e) : 0;
+        e = getenv("SPLAT_PICKER_SCREEN"); S.screen = e ? atoi(e) : 0;      // 0 main menu, 1 save cards
         e = getenv("SPLAT_PICKER_MAIN"); S.main_sel = e ? atoi(e) % MM_N : 0; if (!mm_live(S.main_sel)) mm_move(1);
         e = getenv("SPLAT_PICKER_OPT"); S.panel = e ? atoi(e) : 0;      // 1 Options, 2 Mods
         e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? atoi(e) % (g_nslot ? g_nslot : 1) : 0;
