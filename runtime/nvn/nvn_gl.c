@@ -4033,7 +4033,7 @@ static void render_loop(void) {
 }
 
 static DWORD WINAPI render_thread(LPVOID arg) {
-    (void)arg;
+    (void)arg; { ULONG g = 64 << 10; SetThreadStackGuarantee(&g); }      /* room for the crash report after a stack overflow */
     pf_job_submit = g_rb->submit; pf_job_present = g_rb->present;
     g_joblog_frame = getenv("SSBU_JOBLOG") ? atoi(getenv("SSBU_JOBLOG")) : 0;
 #ifdef _WIN32

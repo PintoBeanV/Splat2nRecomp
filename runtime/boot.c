@@ -23,7 +23,7 @@ Ctx *g_main_ctx;
 static DWORD WINAPI guest_main(LPVOID arg) {
     (void)arg;
     static Ctx c;
-    { extern DWORD g_guest_main_tid; g_guest_main_tid = GetCurrentThreadId(); }      /* thread names for reports (os_threads.c guest_thread_name_of) */
+    { extern DWORD g_guest_main_tid; g_guest_main_tid = GetCurrentThreadId(); } { ULONG g = 64 << 10; SetThreadStackGuarantee(&g); }      /* thread names for reports (os_threads.c guest_thread_name_of) */
     g_main_ctx = &c;                                     /* E018: hang/crash reports dump its registers */
     size_t size = (size_t)g_cfg.main_stack_size;
     uint8_t *res = VirtualAlloc(NULL, size + 0x20000, MEM_RESERVE, PAGE_NOACCESS);

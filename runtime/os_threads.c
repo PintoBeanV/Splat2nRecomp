@@ -107,6 +107,7 @@ static volatile LONG g_nthreads;
 static DWORD WINAPI thread_main(LPVOID arg) {
     Obj *o = arg;
     t_thread = o->key;
+    { ULONG g = 64 << 10; SetThreadStackGuarantee(&g); }      /* 2026-12-09: room for the crash report after a stack overflow (a silent exit in an Octo mission) */
     Ctx *c = _aligned_malloc(sizeof *c, 16);
     memset(c, 0, sizeof *c);
     c->x[31] = (o->stack + o->stack_size) & ~15ULL;
