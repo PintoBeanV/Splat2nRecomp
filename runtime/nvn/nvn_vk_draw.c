@@ -3052,6 +3052,33 @@ static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
     { static int lg; if (lg++ < 8) printf("nvn_vk_cbkeep: frame %lld: range %llx+%llu put together on the GPU from %d compute buffer(s) (first %llx+%llu) and guest memory, no landing\n", (long long)g_cur_frame, (unsigned long long)addr, (unsigned long long)size, n, (unsigned long long)g_cb[idx[0]].addr, (unsigned long long)g_cb[idx[0]].size); }
     return 1;
 }
+/* Ranges larger than a quarter of the stream ring (seen: 128 MB in Octo station A04): up to 4 buffers of their own, kept
+ * across batches. A slot used by the current batch is never overwritten; another slot is overwritten only after every
+ * submitted batch has finished (rare). A range whose heap pages were not written since its copy is bound again without a copy. */
+static struct { VkBuffer buf; VMem mem; uint64_t cap, addr, size, stamp; uint32_t batch; int used; } g_big[4];
+static VkBuffer big_ref(uint64_t addr, uint64_t size, int rk) {
+    static const char *const kn[] = {"ubo", "ssbo", "vertex", "index", "const", "other"};
+    { static int nl; if (nl++ < 6) { printf("nvn_vk_big: frame %lld: a %s range %llx+%llu MB is bound: a buffer of its own (the stream ring takes up to %llu MB)\n", (long long)g_cur_frame, rk >= 0 && rk < 6 ? kn[rk] : "?", (unsigned long long)addr, (unsigned long long)(size >> 20), (unsigned long long)(R.ring_size >> 22)); fflush(stdout); } }
+    uint64_t st = g_rww_ok ? nvn_front_mem_stamp(P(addr), (size_t)size) : 0;
+    for (int i = 0; i < 4; i++) if (g_big[i].used && g_big[i].addr == addr && g_big[i].size == size) {
+        if (g_big[i].batch == g_cb_batch || (st && g_big[i].stamp && st <= g_big[i].stamp)) { g_big[i].batch = g_cb_batch; return g_big[i].buf; }      /* this batch has it, or nothing changed */
+    }
+    int s = -1;
+    for (int i = 0; i < 4 && s < 0; i++) if (g_big[i].used && g_big[i].addr == addr && g_big[i].size == size && g_big[i].batch != g_cb_batch) s = i;
+    for (int i = 0; i < 4 && s < 0; i++) if (!g_big[i].used) s = i;
+    for (int i = 0; i < 4 && s < 0; i++) if (g_big[i].batch != g_cb_batch) s = i;
+    if (s < 0) vkd_fail("more than 4 ranges over %llu MB in one batch", (unsigned long long)(R.ring_size >> 22));
+    if (g_big[s].used) cmd_wait_all();             /* the GPU may still read it for an earlier batch */
+    if (g_big[s].cap < size) {
+        if (g_big[s].buf) { vkDestroyBuffer(V.device, g_big[s].buf, NULL); vmem_free(g_big[s].mem); }
+        g_big[s].cap = (size + (16u << 20) - 1) & ~(uint64_t)((16u << 20) - 1);
+        g_big[s].buf = vbuf_new(g_big[s].cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_big[s].mem);
+    }
+    memcpy(g_big[s].mem.map, P(addr), (size_t)size);
+    g_big[s].addr = addr; g_big[s].size = size; g_big[s].stamp = g_rww_ok ? nvn_front_mem_stamp_now() : 0; g_big[s].batch = g_cb_batch; g_big[s].used = 1;
+    g_rk_bytes[rk >= 0 && rk < RK_N ? rk : RK_OTHER] += (LONG64)size;
+    return g_big[s].buf;
+}
 /* Where a command reads the guest range from: a CB of this batch that contains it, else the stream ring. align: the offset
  * alignment the use needs (storage descriptors), 1 = none. Returns 1 when a CB is bound. */
 static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
@@ -3083,6 +3110,10 @@ static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
         }
         if (on && cb_assemble(addr, size, b)) return 1;
         cb_kept_range(addr, size, 1);
+    }
+    if (size > R.ring_size / 4) {      /* 2026-12-09 (Octo station A04 quit with "a range of 128 MB does not fit the stream ring"): an oversized range gets a buffer of its own */
+        b->off = 0; b->buf = big_ref(addr, size, rk);
+        return 0;
     }
     g_rk = rk; b->off = ring_put(addr, size); b->buf = R.ring;      /* in this order: a ring wrap submits */
     return 0;
