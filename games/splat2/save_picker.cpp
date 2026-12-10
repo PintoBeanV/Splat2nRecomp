@@ -219,10 +219,12 @@ void read_progress(Slot &s) {
     if (!s.stat[ST_SCROLLS][0]) snprintf(s.stat[ST_SCROLLS], sizeof s.stat[ST_SCROLLS], "%d", scr);
     if (!s.stat[ST_SARDINIUM][0]) snprintf(s.stat[ST_SARDINIUM], sizeof s.stat[ST_SARDINIUM], "%d", sar);
     if (!s.stat[ST_EGGS][0]) snprintf(s.stat[ST_EGGS], sizeof s.stat[ST_EGGS], "%d", u32(0x3cbb4));
-    /* Octo Expansion (mapped 2026-12-09 from one clear, save 0183 -> 0184, station record 44; marked (?) until a 2nd clear
-     * confirms): station records from 0x86808, 85 x 20 bytes: +0 mem cake (? -1 none, 1 after the clear), +4 cleared (?),
-     * +8 state (0 locked, 2/3 open: the neighbours 42 and 43 opened). u32 0x87c14 = CQ points (1000 -> 1520),
-     * u32 0x87d48 = the station cleared last, u32 0x87bfc = the station being played (-1 none). */
+    /* Octo Expansion (mapped 2026-12-09 from a clear, save 0183 -> 0184, station record 44; CONFIRMED by a second clear,
+     * A04 = record 43, save 0203 -> 0206, mem cake taken, one station unlocked): station records from 0x86808, 85 x 20
+     * bytes: +0 mem cake (-1 none; 1 after the first clear with a cake, 2 after the second: the cake's number), +4 cleared
+     * (0/1), +8 state (0 locked, 2 unlocked, 3 the stations around the line's current one), +12 -1 once state 3 (?).
+     * u32 0x87c14 = CQ points (+520, +580 per clear), u32 0x87d48 = the station cleared last, u32 0x87bfc = the station
+     * being played (-1 none). */
     int st_clear = 0, st_open = 0, cakes = 0;
     for (int r = 0; r < 85; r++) {
         size_t o = 0x86808 + (size_t)r * 20;
