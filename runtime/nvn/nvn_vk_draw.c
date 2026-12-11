@@ -391,6 +391,8 @@ static int wb_on(void) { if (g_wb_on < 0) { const char *e = getenv("SPLAT_RTWB")
 static void pass_end(void) { if (R.in_pass) { oq_end(); vkCmdEndRendering(R.cmd); R.in_pass = 0; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); blk_flush(); wb_record(); } }
 static LONG64 g_tm[12];                          /* ticks: 0 wait for a submission, 1 copy-back, 2 dispatch, 3 batch replay, 4 present, 5 pipelines, 6 modules, 7 copy-back wait at batch start, 8 draw preparation */
 static LONG64 tk(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+static double tkf_uc(void) { static double f; if (!f) { LARGE_INTEGER q; QueryPerformanceFrequency(&q); f = (double)q.QuadPart; } return f; }
+const char *nvn_label_get(uint64_t obj);       /* nvn_gl.c (the SPLAT_UNCOMPLOG line) */
 /* Session 5, SSBU_VK_GPUTIME=1: two timestamp queries per command buffer (written at its first and after its last command),
  * read when the buffer has finished; "nvn_vk_gpu:" line every 300 frames. The span of a buffer includes the time the GPU
  * gave to other processes while it ran. */
@@ -1130,6 +1132,10 @@ static struct { int n; LONG64 tk, bytes, age_min, age_max; } g_uc[UC_N];
 static int g_ta_npend;                             /* tex_ahead's pending list length after its last run */
 static struct { int n; LONG64 tk, bytes, age_min, age_max; } g_uc_dip[UC_N];      /* g_uc of the frame just ended (the dip report) */
 static const char *const k_uc_name[UC_N] = {"new", "pending", "not-compressed", "other-rule", "re-read"};
+static long long uc_nonzero(Tex *t) {      /* SPLAT_UNCOMPLOG: 8-byte words of the texture's memory that are not zero */
+    if (!t->mem) return -1; const uint64_t *w = (const uint64_t *)t->mem; long long n = 0; size_t k = t->data_size / 8;
+    for (size_t i = 0; i < k; i++) n += w[i] != 0; return n;
+}
 static void uc_note(Tex *t, int created, long long as0, LONG64 d, LONG64 bytes) {
     int c; Fmt f;
     if (!created) c = UC_REREAD;
@@ -1137,6 +1143,9 @@ static void uc_note(Tex *t, int created, long long as0, LONG64 d, LONG64 bytes) 
     else if (as0 > 0) c = UC_PEND;
     else c = nvn_front_fmt(t->b.format, &f) && f.kind == 4 ? UC_OTHER : UC_UNCOMP;
     LONG64 age = t->ta_born ? g_cur_frame + 1 - t->ta_born : 0;
+    {   static int ul = -1; if (ul < 0) ul = getenv("SPLAT_UNCOMPLOG") != NULL;      /* 2026-12-10 perf: which big uncompressed textures a frame reads at their use */
+        if (ul && c != UC_NEW && c != UC_PEND && bytes >= (1 << 20)) { static int nl; if (nl++ < 300) printf("splat_uncomp: frame %lld %s %dx%dx%d lv%d fmt 0x%x flags 0x%x %.1f MB %.1f ms age %lld gpuw %d '%s' nonzero %lld of %lld words\n",
+            (long long)g_cur_frame, k_uc_name[c], t->b.width, t->b.height, t->b.depth, t->b.levels, t->b.format, t->b.flags, bytes / 1048576.0, d * 1000.0 / tkf_uc(), (long long)age, t->gpu_written, nvn_label_get(t->guest), uc_nonzero(t), t->mem ? (long long)(t->data_size / 8) : -1LL); } }
     if (!g_uc[c].n || age < g_uc[c].age_min) g_uc[c].age_min = age;
     if (!g_uc[c].n || age > g_uc[c].age_max) g_uc[c].age_max = age;
     g_uc[c].n++; g_uc[c].tk += d; g_uc[c].bytes += bytes;
@@ -1144,11 +1153,19 @@ static void uc_note(Tex *t, int created, long long as0, LONG64 d, LONG64 bytes) 
 static volatile LONG g_in_fight;                   /* nvn_vk_m4.c (included further down) */
 static int g_psplit = -1;      /* SPLAT_PREPSPLIT=1: the texture-part timers below (off: ~18k clock reads per frame saved) */
 #define STK() (g_psplit > 0 ? tk() : 0)
+static LONG64 g_zero_skip_n, g_zero_skip_bytes;      /* uploads left out: all-zero memory over a freshly cleared image */
+static int mem_all_zero(const uint8_t *p, size_t n) {
+    const uint64_t *w = (const uint64_t *)p; size_t k = n / 8, i = 0;
+    for (; i + 8 <= k; i += 8) if (w[i] | w[i + 1] | w[i + 2] | w[i + 3] | w[i + 4] | w[i + 5] | w[i + 6] | w[i + 7]) return 0;
+    for (; i < k; i++) if (w[i]) return 0;
+    for (size_t j = k * 8; j < n; j++) if (p[j]) return 0;
+    return 1;
+}
 static LONG64 g_vtc[4];      /* 2026-12-02: vt_get split: change check ticks, upload ticks, checks, uploads */
 static VTex *vt_get2(Tex *t, int sync) {
     VTex *vt = t->vk;
     LONG64 tu0 = 0, ub0 = R.upload_bytes;
-    long long as0 = t->ahead_seen; int created = 0;      /* SPLAT_SPIKELOG classes (uc_note) */
+    long long as0 = t->ahead_seen; int created = 0, zeroed = 0;      /* SPLAT_SPIKELOG classes (uc_note); zeroed: cleared to 0 just now */
     if (!vt && !t->vk_dropped && (vt = vsh_find(t)) != NULL) {      /* Splat2PC (E016): the image of this memory already exists */
         vt->refs++; t->vk = vt; t->gpu_written = 1; t->uploaded = 1; g_vsh_shared++;
         e035_note(t, "shares the image of another texture at this memory", vt->w, vt->h, vt->fmt, 0);
@@ -1212,6 +1229,7 @@ static VTex *vt_get2(Tex *t, int sync) {
                 CKPT_OP("clear of a new image (image, w, h, levels)", vt->img, vt->w, vt->h, vt->levels);
                 if (can_color) { VkClearColorValue z; memset(&z, 0, sizeof z); vkCmdClearColorImage(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &sr); }
                 else { VkClearDepthStencilValue z = {0.0f, 0}; vkCmdClearDepthStencilImage(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &sr); }
+                zeroed = !vt->expand && !vt->decode;
             }
         }
     }
@@ -1242,6 +1260,13 @@ static VTex *vt_get2(Tex *t, int sync) {
                 FILE *fp = fopen(path, "wb"); if (fp) { fwrite(t->mem, 1, t->data_size, fp); fclose(fp); }
             }
         }
+        /* 2026-12-10 perf pass: a new image is cleared to 0 above; when the guest memory is all zero as well (the game's
+         * fresh render targets, cube maps and paint maps: 32 + 28 + 4 MB at the Plaza arrival, 50-90 ms of deswizzle and
+         * copy), the read adds nothing. The hash nvn_front_tex_changed just stored is that of the zeros, so a later CPU
+         * write is still seen and uploaded. SPLAT_ZERO_SKIP=0: off. */
+        static int zs = -1; if (zs < 0) zs = !(getenv("SPLAT_ZERO_SKIP") && !atoi(getenv("SPLAT_ZERO_SKIP")));
+        if (zs && zeroed && t->mem && !t->b.packaged && t->data_size >= (64u << 10) && mem_all_zero(t->mem, t->data_size)) { g_zero_skip_n++; g_zero_skip_bytes += (LONG64)t->data_size; }
+        else
         if (!nvn_front_tex_read(t, vt->decode, vt_put)) { static int n; if (n++ < 20) printf("nvn_vk: texture %dx%d format 0x%x: its memory is not readable; not uploaded\n", t->b.width, t->b.height, t->b.format); }
         R.uploads++;
         g_vtc[1] += STK() - tc0; g_vtc[3]++;
@@ -6053,5 +6078,6 @@ static void vkd_shutdown(void) {
     vkDestroyBuffer(V.device, R.ring, NULL); vkDestroyBuffer(V.device, R.zero, NULL);
     for (int b = 0; b < g_nblk; b++) if (g_blk[b]) { vkFreeMemory(V.device, g_blk[b]->mem, NULL); free(g_blk[b]); g_blk[b] = NULL; }
     R.ring = NULL;
+    printf("nvn_vk: %lld uploads left out (all-zero memory over a freshly cleared image, %.1f MB; SPLAT_ZERO_SKIP=0 = off)\n", (long long)g_zero_skip_n, g_zero_skip_bytes / 1048576.0);
     printf("nvn_vk: drawing part shut down: %lld images, %lld pipelines, %lld shader modules, %d samplers destroyed; %lld bytes of block space lost to fragmentation records\n", (long long)R.images, (long long)R.pipelines, (long long)R.modules, g_nsmp, (long long)g_mem_leak);
 }
