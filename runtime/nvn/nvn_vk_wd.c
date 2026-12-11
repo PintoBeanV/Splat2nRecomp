@@ -555,6 +555,13 @@ static void cp_start(void) {
 typedef struct { LONG64 t; uint64_t leaf, guest, guest2; uint32_t cyc; uint16_t thr; uint8_t kind; } DpSmp;      /* cyc: the thread's CPU cycles since its previous sample / 1024 */      /* kind 0 game code, 1 our code, 2 waiting */
 #define DP_RING (1 << 18)
 static DpSmp *g_dps; static volatile LONG64 g_dps_n;
+/* 2026-12-11 (hub dips): SPLAT_DIPSTACKS=<ms>: each running sample also keeps its whole chain of game functions (from the
+ * host stack: lifted functions call each other directly), and every frame whose game part is over <ms> writes its samples
+ * to logs/play/dipstacks.txt ("# dip" line, then "thread<TAB>f_inner f_caller ..."). tools/60_dipstacks.py sums them. */
+#define DPST_DEPTH 24
+#define DPST_RING (1 << 15)
+typedef struct { LONG64 t; uint16_t thr; uint8_t kind, n; uint64_t g[DPST_DEPTH]; } DpSt;
+static DpSt *g_dpst; static volatile LONG64 g_dpst_n; static double g_dpst_ms; static FILE *g_dpst_f;
 static struct { DWORD tid; HANDLE h; ULONG64 cyc; } g_dp_thr[CP_THR]; static int g_dp_nthr;
 typedef struct { uint64_t addr; char *name; int ord; } DpName;
 static DpName *g_dp_names; static int g_dp_nnames; static volatile LONG g_dp_names_ready;
@@ -635,6 +642,11 @@ static DWORD WINAPI dp_main(void *arg) {
             s.leaf = g0 ? g0 | 1ULL << 63 : k < n ? pcs[k] : 0;
             for (int q = k + (g0 ? 1 : 0); q < n; q++) { uint64_t g = cp_guest(pcs[q]); if (g && g != g0) { if (!s.guest) s.guest = g; else if (g != s.guest) { s.guest2 = g; break; } } }      /* the game functions it is working for (two callers) */
             LONG64 i = g_dps_n; g_dps[i & (DP_RING - 1)] = s; g_dps_n = i + 1;
+            if (g_dpst) {      /* SPLAT_DIPSTACKS: the whole chain of game functions (innermost first), waits included (kind 2) */
+                DpSt st; memset(&st, 0, sizeof st); st.t = s.t; st.thr = s.thr; st.kind = s.kind;
+                for (int q = k; q < n && st.n < DPST_DEPTH; q++) { uint64_t g = cp_guest(pcs[q]); if (g && (!st.n || st.g[st.n - 1] != g)) st.g[st.n++] = g; }
+                if (st.n) { LONG64 j = g_dpst_n; g_dpst[j & (DPST_RING - 1)] = st; g_dpst_n = j + 1; }
+            }
         }
         Sleep(1);
     }
@@ -645,6 +657,7 @@ static void dp_start(void) {
     const char *e = getenv("SPLAT_DIPPROF"); if (e && !atoi(e)) return;
     const char *d = getenv("SPLAT_DIP_MS"); if (d && atof(d) <= 0) return;      /* the dip report is off */
     g_dps = calloc(DP_RING, sizeof *g_dps); if (!g_dps) return;
+    { const char *st = getenv("SPLAT_DIPSTACKS"); if (st && atof(st) > 0) { g_dpst_ms = atof(st); g_dpst = calloc(DPST_RING, sizeof *g_dpst); } }
     if (!g_cp_fn) {
         g_cp_fn = malloc(sizeof *g_cp_fn * (size_t)fn_table_count);
         for (int i = 0; i < fn_table_count; i++) { g_cp_fn[i].fn = (void *)fn_table[i].fn; g_cp_fn[i].addr = fn_table[i].addr; }
@@ -669,6 +682,25 @@ int nvn_dip_prof(LONG64 t0, LONG64 t1, char *out, int cap) {
     if (!g_dps || cap < 64 || t1 <= t0) return 0;
     LONG64 end = g_dps_n, beg = end - DP_RING; if (beg < 0) beg = 0;
     DWORD main_tid = (DWORD)nvn_front_present_tid();
+    if (g_dpst) {      /* SPLAT_DIPSTACKS: this frame's chains */
+        static double qf; if (!qf) { LARGE_INTEGER q; QueryPerformanceFrequency(&q); qf = (double)q.QuadPart; }
+        double ms = (double)(t1 - t0) * 1000.0 / qf;
+        if (ms >= g_dpst_ms) {
+            if (!g_dpst_f) g_dpst_f = fopen("logs/play/dipstacks.txt", "w");
+            if (g_dpst_f) {
+                fprintf(g_dpst_f, "# dip %.1f ms frame %lld\n", ms, (long long)nvn_front_frame_next());
+                LONG64 e2 = g_dpst_n, b2 = e2 - DPST_RING; if (b2 < 0) b2 = 0;
+                for (LONG64 i = b2; i < e2; i++) {
+                    const DpSt *s = &g_dpst[i & (DPST_RING - 1)];
+                    if (s->t < t0 || s->t > t1) continue;
+                    char tb[64]; fprintf(g_dpst_f, "%s%s%s\t", wd_tname(g_dp_thr[s->thr].tid, tb, sizeof tb), g_dp_thr[s->thr].tid == main_tid ? " (presents)" : "", s->kind == 2 ? " WAIT" : "");
+                    for (int q = 0; q < s->n; q++) fprintf(g_dpst_f, "%s%llx", q ? " " : "", (unsigned long long)s->g[q]);
+                    fputc('\n', g_dpst_f);
+                }
+                fflush(g_dpst_f);
+            }
+        }
+    }
     static double cpu[CP_THR]; static int waits[CP_THR]; memset(cpu, 0, sizeof cpu); memset(waits, 0, sizeof waits);
     double span = (double)(t1 - t0) * g_dp_cyc_per_qpc / 1024.0;      /* the frame in cycles/1024 */
     int any = 0;

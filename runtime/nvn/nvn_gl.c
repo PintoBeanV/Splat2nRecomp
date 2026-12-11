@@ -347,6 +347,7 @@ static void gw_report(double frames, double tick_ms) {
         if (n) printf(" [barrier at nvn_gl.c:%d %.2f (%.1f)]", g_gb[i].line, (double)tk * tick_ms / frames, (double)n / frames);
     }
     { extern volatile LONG64 g_sync_fast_n; LONG64 f = InterlockedExchange64(&g_sync_fast_n, 0); if (f) printf(" | SyncWaits answered without the queue %.1f/frame", (double)f / frames); }
+    { extern volatile LONG64 g_retire_skip_n; LONG64 f = InterlockedExchange64(&g_retire_skip_n, 0); if (f) printf(" | memory retires without a wait %.1f/frame", (double)f / frames); }
     printf("%c", 10);
 }
   /* everything queued so far has run when this returns */
@@ -5974,7 +5975,7 @@ static void dev_finalize_command_handle(Ctx *c) {       /* (device, handle): the
 void nvn_render_run(void (*fn)(void *), void *arg) { gl_run(fn, arg); }
 /* PR #41: pool / buffer finalization may be followed at once by a decommit or reuse of the guest's storage. A queue barrier
  * alone is not enough on Vulkan: kept compute buffers and asynchronous landings outlive the jobs that used them. */
-static volatile LONG64 g_retire_async, g_retire_sync;
+static volatile LONG64 g_retire_async, g_retire_sync; volatile LONG64 g_retire_skip_n;      /* g_retire_skip: no compute buffer overlapped: no wait (2026-12-11) */
 void nvn_front_memory_retire(uint64_t addr, uint64_t size) {
     if (!addr || !size || !g_render_tid) return;
     if (g_rb == &rb_vk) {
@@ -5987,6 +5988,15 @@ void nvn_front_memory_retire(uint64_t addr, uint64_t size) {
          * (the game waits for the render thread + GPU either way): no gain, so sync stays the safe default (E032). */
         if (sync < 0) sync = !(getenv("SPLAT_RETIRE_SYNC") && !atoi(getenv("SPLAT_RETIRE_SYNC")));      /* E032 root cause: =0 posts, and the posted write can hit memory the game has reused; keep sync */
         Range range = {addr, size};
+        /* 2026-12-11 hub perf: the retire job (nvn_vk_memory_retire) only lands or drops compute buffers of ours that overlap
+         * the range; with none overlapping it does nothing, yet the game thread waited for the render thread to drain
+         * everything queued before it, once per freed pool or buffer: 69 per frame in hub teardowns, the biggest part of
+         * the 0.4 s arrival dip. A buffer for this range can only appear from a dispatch into it that is still queued,
+         * and the game frees memory only after waiting for the GPU work that uses it (as on the Switch). Nothing is
+         * posted, so no late job can touch memory the game reuses (E032). SPLAT_RETIRE_SKIP=0: always wait, as before. */
+        static int skip = -1;
+        if (skip < 0) skip = !(getenv("SPLAT_RETIRE_SKIP") && !atoi(getenv("SPLAT_RETIRE_SKIP")));
+        if (skip && !nvn_vk_cb_overlaps(addr, size)) { InterlockedIncrement64(&g_retire_skip_n); return; }
         if (!sync && gl_async_on() && g_async_pending && !nvn_vk_cb_overlaps(addr, size)) { InterlockedIncrement64(&g_retire_async); gl_post(nvn_vk_memory_retire, &range, sizeof range); return; }
         InterlockedIncrement64(&g_retire_sync);
         gl_run(nvn_vk_memory_retire, &range);

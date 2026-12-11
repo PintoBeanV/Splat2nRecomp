@@ -110,6 +110,22 @@ void (*rt_hook_indirect(uint64_t addr, void (*fn)(Ctx *)))(Ctx *) {
     return old && rt_replace_indirect(addr, fn) ? old : NULL;
 }
 void (*rt_guest_fn(uint64_t addr))(Ctx *) { return lookup_guest(addr); }
+/* rt_replace_direct(addr, fn) (2026-12-11): every call of the lifted function at addr runs fn instead, direct calls
+ * from other lifted code included: its first bytes become "mov rax, fn; jmp rax". The original can no longer be called,
+ * so fn must do all of its work. Call it at start-up, before game threads run. Returns 0 when addr is not a known function. */
+int rt_replace_direct(uint64_t addr, void (*fn)(Ctx *)) {
+    void (*orig)(Ctx *) = lookup_guest(addr);
+    if (!orig || !fn) return 0;
+    uint8_t code[12] = {0x48, 0xB8}; uint64_t imm = (uint64_t)(uintptr_t)fn;
+    memcpy(code + 2, &imm, 8); code[10] = 0xFF; code[11] = 0xE0;
+    DWORD old;
+    if (!VirtualProtect((void *)orig, sizeof code, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    memcpy((void *)orig, code, sizeof code);
+    VirtualProtect((void *)orig, sizeof code, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)orig, sizeof code);
+    rt_replace_indirect(addr, fn);
+    return 1;
+}
 int rt_replace_indirect(uint64_t addr, void (*fn)(Ctx *)) {
     for (unsigned h = fn_hash(addr) & g_fn_mask;; h = (h + 1) & g_fn_mask) {
         if (g_fn_hash[h].addr == addr) { g_fn_hash[h].fn = fn; return 1; }
