@@ -527,6 +527,11 @@ static void cmd_begin(void) {
     if (g_ar_on) {
         if (g_ar_cur < 0 || g_ar[g_ar_cur].frame != g_cur_frame || g_ar[g_ar_cur].ipool >= ARENA_POOLS / 4) arena_next();
         g_ar_touched = 1u << g_ar_cur;
+        /* the texture-set CACHE still starts empty in every command buffer (only the pools live the frame): kept across
+         * buffers it made A04 over-bright without the split (2026-12-12, user + replay A/B; cause not found yet).
+         * SPLAT_TSET_FRAME=1: keep it the whole frame (test only) */
+        { static int keep = -1; if (keep < 0) { const char *e = getenv("SPLAT_TSET_FRAME"); keep = e && *e == '1'; }
+          if (!keep) { g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0; } }
     } else {
         g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0;
         for (int i = 0; i < s->npool; i++) VKC(vkResetDescriptorPool(V.device, s->pool[i], 0));
