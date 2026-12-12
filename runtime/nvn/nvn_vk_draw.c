@@ -1297,7 +1297,8 @@ static VTex *vt_get2(Tex *t, int sync) {
                     if (g->mem < hi && g->mem + g->size > lo) { printf("splat_alias:   a GPU-written %dx%d f0x%x levels %d target %d image at %p..+%zu was DESTROYED at frame %lld (now %lld)\n", g->w, g->h, g->fmt, g->levels, g->target, (void *)g->mem, g->size, g->frame, (long long)g_rframe); if (++na > 12) break; } }
                 if (!na) printf("splat_alias: %dx%d f0x%x mem %p: no GPU-written image overlaps it\n", t->b.width, t->b.height, t->b.format, (void *)t->mem);
             }
-            if (getenv("SPLAT_UPL_DUMP") && t->mem && !t->b.packaged && t->data_size <= (16u << 20)) {      /* E037: the guest bytes as uploaded, to check them offline */
+            static int upl_dump = -1; if (upl_dump < 0) upl_dump = getenv("SPLAT_UPL_DUMP") != NULL;
+            if (upl_dump && t->mem && !t->b.packaged && t->data_size <= (16u << 20)) {      /* E037: the guest bytes as uploaded, to check them offline */
                 char path[300]; const char *dir = getenv("SSBU_SHOT_DIR"); snprintf(path, sizeof path, "%s%supl_%lld_%p_%dx%d_f%x.bin", dir ? dir : "", dir ? "/" : "", (long long)g_rframe, (void *)t->mem, t->b.width, t->b.height, t->b.format);
                 FILE *fp = fopen(path, "wb"); if (fp) { fwrite(t->mem, 1, t->data_size, fp); fclose(fp); }
             }
@@ -1371,7 +1372,14 @@ static void tex_ahead(LONG64 frame) {
         if (t->vk || t->dead) { t->ahead_seen = -1; continue; }
         if (!t->ahead_seen) { t->ahead_seen = frame + 1; TA_KEEP }
         if (frame + 1 - t->ahead_seen < 2) TA_KEEP
-        if (t->gpu_written || (!t->mem && !t->b.packaged) || t->b.samples > 1 || t->b.width <= 0 || t->b.height <= 0 || !nvn_front_fmt(t->b.format, &f) || f.kind != 4) { t->ahead_seen = -1; continue; }
+        /* 2026-12-12 (A04's worst frame, 347 ms: a 4096x4096 8-byte texture, 128 MB, CPU-filled during the loading, read at
+         * its first draw): while a LOADING screen shows, uncompressed textures are taken too when they cannot be render
+         * targets (NVN flags without display 0x1, image 0x4, compressible 0x8, linear render target 0x40, zcull 0x80).
+         * A later CPU write is still seen at the draw (nvn_front_tex_changed) and read again. SPLAT_TEXAHEAD_UNCOMP=0: off */
+        static int uc_on = -1; if (uc_on < 0) { const char *e = getenv("SPLAT_TEXAHEAD_UNCOMP"); uc_on = !(e && *e == '0'); }
+        int uc_ok = uc_on && loading && !(t->b.flags & 0xCD) && t->b.target != 2;
+        if (t->gpu_written || (!t->mem && !t->b.packaged) || t->b.samples > 1 || t->b.width <= 0 || t->b.height <= 0 || !nvn_front_fmt(t->b.format, &f)) { t->ahead_seen = -1; continue; }
+        if (f.kind != 4) { if (!uc_ok) { if (!uc_on || (t->b.flags & 0xCD)) t->ahead_seen = -1; else TA_KEEP } }
         if (taken && tk() - t0 > budget) TA_KEEP
         if (fr && !loading) {          /* 2026-11-29: a loading screen takes anything */
             /* in and around a fight (a frame of the last 600 had fighters) only what is certainly cheap: at most 512 KB, no
@@ -3692,7 +3700,8 @@ static int draw_prepare(unsigned prim) {
             printf("splat_ubo: draw %lld %s ubo%d %llx size %llu:", (long long)R.frame_draws, st ? "fragment" : "vertex", b, (unsigned long long)R.ubo[st][b].addr, (unsigned long long)R.ubo[st][b].size);
             for (int q = 0; q < nf; q++) printf(" %g", u[q]); printf("\n"); }
         {   /* Splat2PC, SPLAT_WATCH_DRAW=<draw>[,<byte off>[,<len>]]: write watch on that draw's vertex ubo0 (rt.log "watch") */
-            const char *wd = getenv("SPLAT_WATCH_DRAW");
+            static const char *wd; static int wd_read;      /* (read once: getenv per draw was 16% of the render thread's samples, 2026-12-12) */
+            if (!wd_read) { wd = getenv("SPLAT_WATCH_DRAW"); wd_read = 1; }
             if (wd && atoll(wd) == R.frame_draws && R.ubo[0][0].addr) {
                 const char *c1 = strchr(wd, ','), *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
                 uint64_t off = c1 ? strtoull(c1 + 1, NULL, 0) : 64, len = c2 ? strtoull(c2 + 1, NULL, 0) : 48;
@@ -4371,7 +4380,7 @@ typedef struct { double ms; long long frame; int cause; char line[1400]; } DipWo
 static DipWorst g_dip_worst[15]; static FILE *g_dip_f; static LONG64 g_dip_t0;
 void nvn_dip_summary(void);
 static void dip_frame(long long frame) {
-    static int on = -1; static double lim; static LONG64 last, l_tm[12], l_hold, l_op[OP_COUNT]; static LARGE_INTEGER fq;
+    static int on = -1; static double lim; static LONG64 last, l_tm[12], l_hold, l_op[OP_COUNT], l_dp[5], l_dpn; static LARGE_INTEGER fq;
     if (on < 0) { const char *e = getenv("SPLAT_DIP_MS"); lim = e ? atof(e) : 25.0; on = lim > 0; QueryPerformanceFrequency(&fq); }
     if (!on) return;
     LONG64 now = tk(); double k = 1000.0 / (double)fq.QuadPart;
@@ -4401,7 +4410,10 @@ static void dip_frame(long long frame) {
                 for (int q = 0; q < UC_N; q++) if (g_uc_dip[q].n && lo < (int)sizeof line - 80)
                     lo += snprintf(line + lo, sizeof line - (size_t)lo, " %s %d (%.1f MB, %.0f ms)", k_uc_name[q], g_uc_dip[q].n, (double)g_uc_dip[q].bytes / 1048576.0, (double)g_uc_dip[q].tk * k);
             }
-            if (p[DC_GAME] >= 12.0 && lo < (int)sizeof line - 300) {      /* 2026-12-09: what the game's threads did (nvn_vk_wd.c sampler) */
+            if (p[DC_CMD] >= 20.0 && g_dp_n >= l_dpn && lo < (int)sizeof line - 200)      /* (the 300-frame report clears g_dp: that frame is left out) */      /* 2026-12-12: the draws' preparation by part (draw_prepare) */
+                lo += snprintf(line + lo, sizeof line - (size_t)lo, " || draws %lld: textures %.1f buffers %.1f pass+pipeline %.1f vertex input %.1f descriptors %.1f",
+                               (long long)(g_dp_n - l_dpn), (double)(g_dp[0] - l_dp[0]) * k, (double)(g_dp[1] - l_dp[1]) * k, (double)(g_dp[2] - l_dp[2]) * k, (double)(g_dp[3] - l_dp[3]) * k, (double)(g_dp[4] - l_dp[4]) * k);
+            if ((p[DC_GAME] >= 12.0 || p[DC_CMD] >= 40.0) && lo < (int)sizeof line - 300) {      /* 2026-12-09: what the game's threads did (nvn_vk_wd.c sampler); 2026-12-12 also for long command replays (the render thread) */
                 int nvn_dip_prof(LONG64 t0, LONG64 t1, char *out, int cap);
                 lo += nvn_dip_prof(last, now, line + lo, (int)sizeof line - lo);
             }
@@ -4413,7 +4425,7 @@ static void dip_frame(long long frame) {
         }
     } else if (!g_dip_t0) g_dip_t0 = now;
     if (frame % 1800 == 0) nvn_dip_summary();
-    last = now; memcpy(l_tm, g_tm, sizeof l_tm); l_hold = hold; memcpy(l_op, g_op_tk, sizeof l_op);
+    last = now; memcpy(l_tm, g_tm, sizeof l_tm); l_hold = hold; memcpy(l_op, g_op_tk, sizeof l_op); memcpy(l_dp, g_dp, sizeof l_dp); l_dpn = g_dp_n;
 }
 void nvn_dip_summary(void) {
     if (!g_dip_frames) return;
