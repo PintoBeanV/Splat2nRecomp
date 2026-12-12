@@ -1,7 +1,10 @@
 {
-  "_comment": "Splat2PC lifter config for Splatoon 2 v5.5.2 main (build ID 592C7051A4E620563D0296096D8F0AC5). Paths are relative to the repo root.",
-  "name": "splat2",
-  "elf": "dump/elf/main.elf",
-  "base": "0x7100000000",
-  "extra_roots": ["analysis/ghidra_main_functions.tsv"]
+    "_comment":  "Splat2PC lifter config for Splatoon 2 v5.5.2 main (build ID 592C7051A4E620563D0296096D8F0AC5). Paths are relative to the repo root.",
+    "name":  "splat2",
+    "elf":  "dump/elf/main.elf",
+    "base":  "0x7100000000",
+    "extra_roots":  [
+                        "analysis/ghidra_main_functions.tsv"
+                    ],
+    "local_flags":  true
 }
