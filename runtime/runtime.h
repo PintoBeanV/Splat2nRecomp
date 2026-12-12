@@ -139,6 +139,42 @@ static inline void fcmp(Ctx *c, double a, double b) {
     else if (a < b) set_nzcv(c, 8);
     else set_nzcv(c, 2);
 }
+/* 2026-12-11, lifter option local_flags (recomp.py): the same helpers on a function's local copy of the flags (Fl fl),
+ * which the compiler keeps in registers; c->N..V are written only at calls and returns. */
+typedef struct { uint32_t N, Z, C, V; } Fl;
+static inline uint64_t adds64_f(Fl *f, uint64_t a, uint64_t b, uint32_t cin) {
+    uint64_t r = a + b + cin;
+    f->N = (uint32_t)(r >> 63); f->Z = r == 0; f->C = (r < a) || (cin && r == a); f->V = (uint32_t)(((a ^ r) & (b ^ r)) >> 63);
+    return r;
+}
+static inline uint32_t adds32_f(Fl *f, uint32_t a, uint32_t b, uint32_t cin) {
+    uint64_t wide = (uint64_t)a + b + cin; uint32_t r = (uint32_t)wide;
+    f->N = r >> 31; f->Z = r == 0; f->C = (uint32_t)(wide >> 32); f->V = ((a ^ r) & (b ^ r)) >> 31;
+    return r;
+}
+static inline uint64_t logic64_f(Fl *f, uint64_t r) { f->N = (uint32_t)(r >> 63); f->Z = r == 0; f->C = 0; f->V = 0; return r; }
+static inline uint32_t logic32_f(Fl *f, uint32_t r) { f->N = r >> 31; f->Z = r == 0; f->C = 0; f->V = 0; return r; }
+static inline void set_nzcv_f(Fl *f, int v) { f->N = (v >> 3) & 1; f->Z = (v >> 2) & 1; f->C = (v >> 1) & 1; f->V = v & 1; }
+static inline int cond_f(const Fl *f, int cc) {
+    int r;
+    switch (cc >> 1) {
+    case 0: r = f->Z; break;
+    case 1: r = f->C; break;
+    case 2: r = f->N; break;
+    case 3: r = f->V; break;
+    case 4: r = f->C && !f->Z; break;
+    case 5: r = f->N == f->V; break;
+    case 6: r = f->N == f->V && !f->Z; break;
+    default: return 1;
+    }
+    return (cc & 1) ? !r : r;
+}
+static inline void fcmp_f(Fl *f, double a, double b) {
+    if (a != a || b != b) set_nzcv_f(f, 3);
+    else if (a == b) set_nzcv_f(f, 6);
+    else if (a < b) set_nzcv_f(f, 8);
+    else set_nzcv_f(f, 2);
+}
 
 static inline uint32_t ror32(uint32_t v, unsigned n) { n &= 31; return n ? (v >> n) | (v << (32 - n)) : v; }
 static inline uint64_t ror64(uint64_t v, unsigned n) { n &= 63; return n ? (v >> n) | (v << (64 - n)) : v; }

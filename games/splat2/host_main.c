@@ -165,7 +165,8 @@ int main(int argc, char **argv) {
     }
     { void splat2_diag_models_init(void); splat2_diag_models_init(); }   /* SPLAT_MODELDUMP=1 (test only, diag_models.c) */
     { void splat2_scene_jump_init(void); splat2_scene_jump_init(); }
-    { void splat2_heap_fast_init(void); splat2_heap_fast_init(); }      /* the heap search behind every free, native (heap_fast.c, hub perf) */
+    { void splat2_heap_fast_init(void); splat2_heap_fast_init(); }
+    { void splat2_lookup_fast_init(void); splat2_lookup_fast_init(); }      /* a name lookup by list, native (lookup_fast.c, hub perf) */      /* the heap search behind every free, native (heap_fast.c, hub perf) */
     { void splat2_campaign_init(void); splat2_campaign_init(); }        /* campaign kettle card (campaign.c) */
     { void splat2_ink_scan_init(void); splat2_ink_scan_init(); }
     { void splat2_prompt_font_init(void); splat2_prompt_font_init(); }   /* M003: the game's button prompts in the player's device (prompt_font.c) */

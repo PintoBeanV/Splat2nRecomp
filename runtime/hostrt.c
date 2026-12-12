@@ -113,6 +113,29 @@ void (*rt_guest_fn(uint64_t addr))(Ctx *) { return lookup_guest(addr); }
 /* rt_replace_direct(addr, fn) (2026-12-11): every call of the lifted function at addr runs fn instead, direct calls
  * from other lifted code included: its first bytes become "mov rax, fn; jmp rax". The original can no longer be called,
  * so fn must do all of its work. Call it at start-up, before game threads run. Returns 0 when addr is not a known function. */
+/* rt_hook_direct(addr, fn) (2026-12-11): as rt_replace_direct, but returns a callable copy of the original (NULL when its
+ * start is not a plain prologue: only push reg / push r8-r15 / sub rsp,imm are moved into the copy, until 12 bytes are
+ * covered, then a jump to the rest of the original). For check modes that run the game's function and compare. */
+void (*rt_hook_direct(uint64_t addr, void (*fn)(Ctx *)))(Ctx *) {
+    void (*orig)(Ctx *) = lookup_guest(addr);
+    if (!orig || !fn) return NULL;
+    const uint8_t *p = (const uint8_t *)orig; int n = 0;
+    while (n < 12) {
+        if (p[n] >= 0x50 && p[n] <= 0x57) n += 1;
+        else if (p[n] == 0x41 && p[n + 1] >= 0x50 && p[n + 1] <= 0x57) n += 2;
+        else if (p[n] == 0x48 && p[n + 1] == 0x83 && p[n + 2] == 0xec) n += 4;
+        else if (p[n] == 0x48 && p[n + 1] == 0x81 && p[n + 2] == 0xec) n += 7;
+        else return NULL;
+    }
+    uint8_t *t = VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!t) return NULL;
+    memcpy(t, p, (size_t)n);
+    uint64_t back = (uint64_t)(uintptr_t)(p + n);
+    t[n] = 0xFF; t[n + 1] = 0x25; memset(t + n + 2, 0, 4); memcpy(t + n + 6, &back, 8);      /* jmp [rip+0] -> back */
+    FlushInstructionCache(GetCurrentProcess(), t, 64);
+    if (!rt_replace_direct(addr, fn)) return NULL;
+    return (void (*)(Ctx *))(void *)t;
+}
 int rt_replace_direct(uint64_t addr, void (*fn)(Ctx *)) {
     void (*orig)(Ctx *) = lookup_guest(addr);
     if (!orig || !fn) return 0;

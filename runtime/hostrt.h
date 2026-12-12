@@ -68,6 +68,7 @@ void rt_set_call_probe(uint64_t lr, void (*fn)(Ctx *c, uint64_t target));
 int rt_replace_indirect(uint64_t addr, void (*fn)(Ctx *c));    /* indirect calls to addr run fn instead; 0 = unknown function */
 void (*rt_hook_indirect(uint64_t addr, void (*fn)(Ctx *c)))(Ctx *c);   /* as above; returns the previous function (NULL = unknown) */
 int rt_replace_direct(uint64_t addr, void (*fn)(Ctx *c));      /* ALL calls to addr (direct ones too) run fn; the original is gone; 0 = unknown */
+void (*rt_hook_direct(uint64_t addr, void (*fn)(Ctx *c)))(Ctx *c);   /* as above, returns a callable copy of the original (NULL: not hookable) */
 void (*rt_guest_fn(uint64_t addr))(Ctx *c);                         /* the lifted function at addr, NULL = unknown */
 void os_dump_regs(FILE *f);                                 /* os_threads.c: E018 registers + list probe */
 void os_dump_threads(FILE *f);                              /* os_threads.c */

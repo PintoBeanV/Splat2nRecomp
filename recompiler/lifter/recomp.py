@@ -1008,6 +1008,32 @@ def mangle(name):
     return ''.join(ch if ch.isalnum() else '_' for ch in name)
 
 
+# ---------------------------------------------------------------- local flags (2026-12-11)
+# With "local_flags": true in the game config (or RECOMP_LOCAL_FLAGS=1), each lifted function keeps N/Z/C/V in a local Fl
+# (runtime.h) instead of writing c->N..V at every flag-setting instruction. The compiler then keeps them in registers and
+# drops the ones nothing reads (cmp + b.cond becomes one compare). Exact behaviour is kept at every boundary: the locals are
+# loaded from the Ctx on entry, written back before every call that gets c and before every return, and loaded again after
+# each such call. So lifted code built with and without this option can be mixed freely.
+import re as _re
+LOCAL_FLAGS = bool(CFG.get('local_flags')) or os.environ.get('RECOMP_LOCAL_FLAGS', '') not in ('', '0')
+_FLAG_HELPERS = _re.compile(r'\b(cond|adds32|adds64|logic32|logic64|set_nzcv|fcmp)\(c,')
+_FLAG_FIELDS = _re.compile(r'\bc->([NZCV])\b')
+_C_CALL = _re.compile(r'\b([A-Za-z_][A-Za-z_0-9]*)\(c[,)]')
+_C_SAFE = {'stx8', 'stx16', 'stx32', 'stx64', 'stxp32', 'stxp64', 'v_tbl', 'v_ldn', 'v_stn'}      # inline, take c, never touch the flags
+_FL_OUT = 'c->N = fl.N; c->Z = fl.Z; c->C = fl.C; c->V = fl.V;'
+_FL_IN = 'fl.N = c->N; fl.Z = c->Z; fl.C = c->C; fl.V = c->V;'
+
+
+def _local_flags_stmt(stmt):
+    s = _FLAG_HELPERS.sub(lambda m: m.group(1) + '_f(&fl,', stmt)
+    s = _FLAG_FIELDS.sub(lambda m: 'fl.' + m.group(1), s)
+    if any(m.group(1) not in _C_SAFE and not m.group(1).endswith('_f') for m in _C_CALL.finditer(s)):
+        return '{ %s %s %s }' % (_FL_OUT, s, _FL_IN)
+    if 'return;' in s:
+        return '{ %s %s }' % (_FL_OUT, s)
+    return s
+
+
 def lift_function(env, entry):
     if env.full:
         plt = env.plt_entry(entry)
@@ -1033,13 +1059,16 @@ def lift_function(env, entry):
     out = ['void f_%x(Ctx *c) {' % entry, '  c->fn = 0x%xULL;' % entry]   # for crash reports
     if fn.has_br:
         out.append('  uint64_t jt = 0;')
+    lf = _local_flags_stmt if LOCAL_FLAGS else (lambda x: x)
+    if LOCAL_FLAGS:
+        out.append('  Fl fl; %s' % _FL_IN)
     for pc, stmt in lines:
-        out.append('L_%x: %s' % (pc, stmt))
-    out.append('  f_%x(c); return;' % end if end < BASE + TEXT_SIZE and not lines[-1][1].startswith(('return;', 'goto', '{ jt', '{ f_', '{ imp_', '{ h_')) else '  return;')
+        out.append('L_%x: %s' % (pc, lf(stmt)))
+    out.append('  ' + lf('f_%x(c); return;' % end) if end < BASE + TEXT_SIZE and not lines[-1][1].startswith(('return;', 'goto', '{ jt', '{ f_', '{ imp_', '{ h_')) else '  ' + lf('return;'))
     if fn.has_br:
         out.append('L_dispatch: switch (jt) {')
         out.extend('  case 0x%xULL: goto L_%x;' % (pc, pc) for pc, _ in lines)
-        out.append('  default: call_indirect(c, jt); return; }')
+        out.append('  default: %s }' % lf('call_indirect(c, jt); return;'))
     out.append('}')
     if lines and not lines[-1][1].startswith(('return;', 'goto', '{ jt', '{ f_', '{ imp_', '{ h_')) and end < BASE + TEXT_SIZE:
         env.wanted.setdefault(end, None)
