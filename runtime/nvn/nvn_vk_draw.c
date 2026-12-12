@@ -412,7 +412,7 @@ static LONG64 g_cur_frame, g_battle_frames;
  *   Summed per kind of pass over the frames with fighters: "nvn_vk_pass:" lines at exit.
  * SSBU_VK_SPLIT=<n>: the command buffer is given to the GPU at the first pass change after n draws instead of once per
  *   batch (the whole frame), so the GPU works on the frame's first passes while the render thread still records the rest.
- *   0 = one submission per batch as before.
+ *   0 = one submission per batch as before. Default 150 since 2026-12-12 (needs the descriptor arenas, SPLAT_SET_ARENA).
  * "nvn_vk_timeline:" line (every 300 frames, frames with fighters): when, after the start of the batch replay, the first
  *   and the last submission of the frame were made, when the present job began, and the game's waits for a fence. */
 #define PT_MAX 96
@@ -430,7 +430,7 @@ static struct { int n, fight, last_what; uint8_t kind[PT_MAX]; LONG64 d0; } g_pt
  * libraries; made = compiled at the draw or waited for; newsig = the pass signature (render-target formats) was new. */
 static LONG64 g_fu_fr_n, g_fu_fr_linked, g_fu_fr_made, g_fu_fr_tk, g_fu_fr_newsig;
 static LONG64 g_fu_frames, g_fu_total, g_fu_linked, g_fu_made, g_fu_newsig, g_fu_tk, g_fu_slow, g_fu_fight_frames, g_fu_fight_slow, g_fu_slow_tex;
-#define VK_SPLIT_DEFAULT 0
+#define VK_SPLIT_DEFAULT 150      /* 2026-12-12: on (Octo station 40.5 -> 52.9 fps with the descriptor arenas; Hero mission + Plaza unchanged) */
 static LONG64 g_tl_t0, g_tl_first, g_tl_last, g_tl_sum[8], g_tl_n;      /* sums: 0 first submission, 1 last submission, 2 present job, 3 fence waits (count), 4 fence wait ticks, 5 end of a fence wait after the batch start */
 static void oq_collect_upto(uint64_t serial) {   /* the fence of every submitted buffer up to serial has signalled */
     if (g_oq_on <= 0) return;
@@ -488,16 +488,50 @@ static void slot_wait_(Slot *s, int line) {
 }
 #define slot_wait(s) slot_wait_((s), __LINE__)
 static void garbage_collect(void);
-static uint32_t g_tset_gen = 1;                   /* texture descriptor sets live as long as the command buffer whose pools they come from */
+static uint32_t g_tset_gen = 1;                   /* the texture-set cache's generation: cached sets are reused while it stays */
 static int g_tset_used, g_tset_list_used;
+/* 2026-12-12 (Octo A04 frame rate): descriptor sets come from ARENAS that live a whole frame (not one command buffer), so
+ * a frame split into several submissions (SSBU_VK_SPLIT: the GPU starts while the rest is still recorded) keeps its
+ * cached texture sets. An arena is left at the first command buffer of a new frame (or when it grows big) and reset only
+ * when every command buffer that used it has finished on the GPU (last_serial). The cache is also dropped whenever an
+ * image is destroyed (vt_destroy: a new view may get the old handle). SPLAT_SET_ARENA=0: the old per-buffer pools. */
+#define NARENA 4
+#define ARENA_POOLS 64
+typedef struct { VkDescriptorPool pool[ARENA_POOLS]; int npool, ipool; uint64_t last_serial; LONG64 frame; } Arena;
+static Arena g_ar[NARENA]; static int g_ar_cur = -1, g_ar_on = -1; static unsigned g_ar_touched;
+static LONG64 g_ar_waits, g_ar_advances, g_ar_vtdrop, g_ar_full, g_tset_miss_kind[4];
+static void arena_wait_serial(uint64_t serial) {      /* every slot whose buffer is at or before serial has finished */
+    for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && R.slot[i].serial <= serial) { slot_wait(&R.slot[i]); g_ar_waits++; }
+}
+static void arena_next(void) {
+    g_ar_cur = (g_ar_cur + 1) % NARENA;
+    Arena *a = &g_ar[g_ar_cur];
+    if (a->last_serial) arena_wait_serial(a->last_serial);
+    for (int i = 0; i < a->npool; i++) VKC(vkResetDescriptorPool(V.device, a->pool[i], 0));
+    a->ipool = 0; a->frame = g_cur_frame; a->last_serial = 0;
+    g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0; g_ar_advances++;
+}
+static void cmd_begin(void);
+/* 2026-12-12: a barrier with no command buffer open (seen once with SSBU_VK_SPLIT in a Hero mission: the loader's
+ * "vkCmdPipelineBarrier: Invalid commandBuffer", then the process ended): opens one and says where */
+static VkCommandBuffer cmd_live(int line) {
+    if (!R.recording) { static int n; if (n++ < 20) { printf("nvn_vk_split: barrier at line %d with no command buffer open (opened one)\n", line); fflush(stdout); } cmd_begin(); }
+    return R.cmd;
+}
 static void cmd_begin(void) {
     if (R.recording) return;
-    g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0;
+    if (g_ar_on < 0) { const char *e = getenv("SPLAT_SET_ARENA"); g_ar_on = !(e && *e == '0'); }
     R.cur = (R.cur + 1) % NSLOT;
     Slot *s = &R.slot[R.cur];
     slot_wait(s);
-    for (int i = 0; i < s->npool; i++) VKC(vkResetDescriptorPool(V.device, s->pool[i], 0));
-    s->ipool = 0;
+    if (g_ar_on) {
+        if (g_ar_cur < 0 || g_ar[g_ar_cur].frame != g_cur_frame || g_ar[g_ar_cur].ipool >= ARENA_POOLS / 4) arena_next();
+        g_ar_touched = 1u << g_ar_cur;
+    } else {
+        g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0;
+        for (int i = 0; i < s->npool; i++) VKC(vkResetDescriptorPool(V.device, s->pool[i], 0));
+        s->ipool = 0;
+    }
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKC(vkResetCommandBuffer(s->cmd, 0));
@@ -626,6 +660,8 @@ static uint64_t cmd_submit(VkSemaphore wait, VkSemaphore signal) {
     sb.commandBufferCount = 1; sb.pCommandBuffers = &s->cmd;
     { LONG64 tq = tk(); VKC(vkQueueSubmit(V.queue, 1, &sb, s->fence)); g_rw[RW_QSUBMIT] += tk() - tq; }
     s->pending = 1; s->serial = ++R.serial;
+    if (g_ar_on > 0) for (int i = 0; i < NARENA; i++) if (g_ar_touched >> i & 1) g_ar[i].last_serial = R.serial;
+    g_ar_touched = 0;
     g_sub_frame[R.serial & 255] = nvn_front_frame_next();
     R.recording = 0; R.cmd = NULL; R.flushes++;
     return R.serial;
@@ -868,7 +904,7 @@ static void image_barrier(VkImage img, VkFlags aspect, VkImageLayout from, VkIma
     b.subresourceRange.aspectMask = aspect; b.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS; b.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
     b.srcAccessMask = layout_access(from); b.dstAccessMask = layout_access(to); b.oldLayout = from; b.newLayout = to;
     CKPT_OP("layout change (image, from, to)", img, from, to, aspect);
-    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
 static void vt_layout(VTex *vt, VkImageLayout to) {
     if (vt->layout == to) return;
@@ -912,6 +948,7 @@ static void blk_free(VTex *vt) {      /* E022/E024: the block image and its view
 typedef struct { const uint8_t *mem; size_t size; int w, h, fmt, levels, target; long long frame; } Gone;
 static Gone g_gone[4096]; static unsigned g_ngone;
 static void vt_destroy(VTex *vt) {
+    g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0; g_ar_vtdrop++;      /* (cached texture sets may name this image's views) */
     if (vt->t && nvn_front_tex_alive(vt->t) && vt->t->gpu_written && vt->t->mem) { Gone *g = &g_gone[g_ngone++ & 4095]; g->mem = vt->t->mem; g->size = vt->t->data_size; g->w = vt->t->b.width; g->h = vt->t->b.height;
         g->fmt = vt->t->b.format; g->levels = vt->t->b.levels; g->target = vt->t->b.target; g->frame = g_rframe; }
     vsh_remove(vt);
@@ -1938,7 +1975,7 @@ static VkImageView blk_target(const TargetRef *r, VTex *vt) {
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = vt->blk; b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.subresourceRange.levelCount = (uint32_t)nlvl; b.subresourceRange.layerCount = (uint32_t)nlay;
         b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         static int nl; if (nl++ < 6) printf("nvn_vk: rendering into a %dx%d compressed texture (format %d, %d layers, %d levels) through a format-%d view: block image %ux%u (E022/E024)\n",
                                             vt->w, vt->h, (int)vt->fmt, nlay, nlvl, (int)f, ci.extent.width, ci.extent.height);
     }
@@ -1963,7 +2000,7 @@ static void blk_flush(void) {
         b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.subresourceRange.baseMipLevel = (uint32_t)lvl; b.subresourceRange.levelCount = 1;
         b.subresourceRange.baseArrayLayer = (uint32_t)lay; b.subresourceRange.layerCount = 1;
         b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageCopy rg; memset(&rg, 0, sizeof rg);
         rg.srcSubresource.aspectMask = rg.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; rg.srcSubresource.layerCount = rg.dstSubresource.layerCount = 1;
@@ -1971,7 +2008,7 @@ static void blk_flush(void) {
         rg.extent.width = blk_dim(vt->w, lvl); rg.extent.height = blk_dim(vt->h, lvl); rg.extent.depth = 1;      /* in texels of the source (blocks of the destination) */
         vkCmdCopyImage(R.cmd, vt->blk, VK_IMAGE_LAYOUT_GENERAL, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
         b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         g_blk_copies++;
     }
     g_nblkp = 0;
@@ -2100,6 +2137,27 @@ static int pass_begin(void) {
 static VkDescriptorSet set_alloc(VkDescriptorSetLayout layout) {
     Slot *s = &R.slot[R.cur];
     VkDescriptorSet set;
+    if (g_ar_on > 0) for (;;) {
+        Arena *a = &g_ar[g_ar_cur];
+        if (a->ipool < a->npool) {
+            VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = a->pool[a->ipool]; ai.descriptorSetCount = 1; ai.pSetLayouts = &layout;
+            VkResult r = vkAllocateDescriptorSets(V.device, &ai, &set);
+            if (r == VK_SUCCESS) { R.sets++; return set; }
+            if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) vk_fatal("vkAllocateDescriptorSets", r);
+            a->ipool++;
+            continue;
+        }
+        if (a->npool == ARENA_POOLS) {      /* full inside one command buffer: go on in the next arena (both stay with this buffer) */
+            arena_next(); g_ar_touched |= 1u << g_ar_cur;
+            if (g_ar[g_ar_cur].npool == ARENA_POOLS && g_ar[g_ar_cur].ipool >= ARENA_POOLS) vkd_fail("descriptor arenas exhausted");
+            continue;
+        }
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768}};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 8192; pi.poolSizeCount = 2; pi.pPoolSizes = ps;
+        VKC(vkCreateDescriptorPool(V.device, &pi, NULL, &a->pool[a->npool++]));
+    }
     for (;;) {
         if (s->ipool < s->npool) {
             VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -2354,7 +2412,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
                 if (R.depth.tex != t && (g_fb_barrier || g_pass_no + (R.in_pass ? 0 : 1) != g_fb_at_pass)) {
                     pass_end(); g_fb_at_pass = g_pass_no + 1;
                     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT };
-                    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+                    vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
                     g_fb_barriers++;
                 } }
             else vt_layout(vt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2858,7 +2916,7 @@ static void cb_sync(void) {                        /* guest memory must hold wha
             pass_end(); cmd_begin();
             VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
             for (int i = 0; i < g_cb_hi; i++) {
                 CB *c = &g_cb[i];
                 if (c->state != 1) continue;
@@ -2868,7 +2926,7 @@ static void cb_sync(void) {                        /* guest memory must hold wha
                 c->mid_stg = 1; g_ck_mid_gpu++;
             }
             mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-            vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
         }
         g_cb_serial = cmd_submit(NULL, NULL); R.cb_syncs++;
     }
@@ -3076,7 +3134,7 @@ static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
     pass_end(); cmd_begin();
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     for (int k = 0; k < n; k++) {
         CB *c = &g_cb[idx[k]];
         uint64_t lo = addr > c->addr ? addr : c->addr, hi = addr + size < c->addr + c->size ? addr + size : c->addr + c->size;
@@ -3087,7 +3145,7 @@ static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
     }
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     g_ck_asm++;
     { static int lg; if (lg++ < 8) printf("nvn_vk_cbkeep: frame %lld: range %llx+%llu put together on the GPU from %d compute buffer(s) (first %llx+%llu) and guest memory, no landing\n", (long long)g_cur_frame, (unsigned long long)addr, (unsigned long long)size, n, (unsigned long long)g_cb[idx[0]].addr, (unsigned long long)g_cb[idx[0]].size); }
     return 1;
@@ -3285,7 +3343,7 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
     if (v->ssbo_w) {                               /* what the dispatch wrote is read by later dispatches and draws of this command buffer */
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
         CDisp *d = &g_cdisp[g_ncdisp++];
         d->wm_off = wm_off; d->written = v->ssbo_w; memcpy(d->cb, wcb, sizeof wcb);
     }
@@ -3567,7 +3625,6 @@ static int draw_prepare(unsigned prim) {
          * textures of a draw repeat: one set per distinct list (layout, views, samplers, image layouts) per command buffer */
         VkDescriptorSet sets[2] = {NULL, NULL};
         int nw = 0, ib = 0, it = 0;
-        if (!p->push0 && p->nb[0]) sets[0] = set_alloc(p->dl[0]);
         memset(w, 0, sizeof w[0] * (size_t)(p->nb[0] + p->nb[1]));
         for (int s = 0; s < (fs ? 2 : 1); s++) {
             VStage *v = s ? fs : vs;
@@ -3581,7 +3638,11 @@ static int draw_prepare(unsigned prim) {
             }
         }
         if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); }
-        else if (sets[0]) { vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL); }
+        else if (p->nb[0]) {
+            sets[0] = set_alloc(p->dl[0]); g_tset_miss_kind[2]++;
+            for (int i = 0; i < nw; i++) w[i].dstSet = sets[0];      /* (the writes are made before the set) */
+            vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
+        }
         if (p->nb[1]) {
             uint64_t key = fnv(0xcbf29ce484222325ULL, &p->dl[1], sizeof p->dl[1]);
             unsigned slot;
@@ -3596,6 +3657,8 @@ static int draw_prepare(unsigned prim) {
             if (hit) { sets[1] = g_tset[slot].set; R.sets_reused++; }
             else {
                 int n1 = 0;
+                g_tset_miss_kind[slot == 4096 ? 1 : 0]++;
+                if (slot < 4096 && g_tset_used >= 3000) g_ar_full++;
                 sets[1] = set_alloc(p->dl[1]);
                 for (int s = 0; s < (fs ? 2 : 1); s++) {
                     VStage *v = s ? fs : vs;
@@ -3933,7 +3996,7 @@ static void wb_record(void) {
     if (any) {                                     /* the copies are visible to the host once the fence has signalled */
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     }
 }
 static void wb_collect_slot(int si) {             /* the fence of slot si has signalled */
@@ -5497,7 +5560,7 @@ swap: ;
                 ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER; ib.srcAccessMask = ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 ib.image = V.images[index]; ib.subresourceRange = sr;
-                vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+                vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
             }
             b.dstOffsets[0].x = d4[0]; b.dstOffsets[0].y = d4[1]; b.dstOffsets[1].x = d4[0] + d4[2]; b.dstOffsets[1].y = d4[1] + d4[3]; b.dstOffsets[1].z = 1;
             if (g_pt_on > 0) pt_mark((int)V.extent.width, (int)V.extent.height, 0, 0, 0, 1, 2);
@@ -5682,6 +5745,7 @@ swap: ;
         RPT_CK(4788);
         if (g_tl_n) {
             double q = 1000.0 / (double)fq.QuadPart / (double)g_tl_n;
+            printf("nvn_vk_arena: descriptor arenas: %lld advances, %lld waits for the GPU so far; sets made %lld, reused %lld; cache dropped by image destroys %lld, cache full %lld; texture-set misses: new %lld, collision %lld; buffer sets %lld\n", (long long)g_ar_advances, (long long)g_ar_waits, (long long)R.sets, (long long)R.sets_reused, (long long)g_ar_vtdrop, (long long)g_ar_full, (long long)g_tset_miss_kind[0], (long long)g_tset_miss_kind[1], (long long)g_tset_miss_kind[2]);
             printf("nvn_vk_timeline: frames %lld..%lld, %lld frames with fighters, ms after the start of the batch replay: first submission to the GPU %.2f, last (the frame is complete on the GPU's queue) %.2f, present job begins %.2f | per frame %.2f submissions between passes (SSBU_VK_SPLIT=%d) | the game's fence waits that had to wait: %.2f per frame, %.2f ms each, ending %.2f ms after the batch start\n",
                    (long long)frame - 300, (long long)frame, (long long)g_tl_n, (double)g_tl_sum[0] * q, (double)g_tl_sum[1] * q, (double)g_tl_sum[2] * q, (double)g_splits / (double)g_tl_n, g_split,
                    (double)g_tl_sum[3] / (double)g_tl_n, g_tl_sum[3] ? (double)g_tl_sum[4] * 1000.0 / (double)fq.QuadPart / (double)g_tl_sum[3] : 0.0, g_tl_sum[3] ? (double)g_tl_sum[5] * 1000.0 / (double)fq.QuadPart / (double)g_tl_sum[3] : 0.0);
@@ -6074,6 +6138,7 @@ static void vkd_shutdown(void) {
     for (int i = 0; i < g_nsmp; i++) vkDestroySampler(V.device, g_smp[i].s, NULL);
     vkDestroySampler(V.device, g_smp_default, NULL);
     if (g_ts_pool) { vkDestroyQueryPool(V.device, g_ts_pool, NULL); g_ts_pool = NULL; g_ts_on = 0; }
+    for (int i = 0; i < NARENA; i++) for (int k = 0; k < g_ar[i].npool; k++) vkDestroyDescriptorPool(V.device, g_ar[i].pool[k], NULL);
     for (int i = 0; i < NSLOT; i++) { for (int k = 0; k < R.slot[i].npool; k++) vkDestroyDescriptorPool(V.device, R.slot[i].pool[k], NULL); vkDestroyFence(V.device, R.slot[i].fence, NULL); }
     vkDestroyBuffer(V.device, R.ring, NULL); vkDestroyBuffer(V.device, R.zero, NULL);
     for (int b = 0; b < g_nblk; b++) if (g_blk[b]) { vkFreeMemory(V.device, g_blk[b]->mem, NULL); free(g_blk[b]); g_blk[b] = NULL; }
