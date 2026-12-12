@@ -56,3 +56,7 @@ saves_old/
 
 # The double-click launcher (tools/59 builds it)
 /Splat2PC.exe
+
+# Scenery piece library (cut from the user's game files: never commit)
+pieces/
+tools/piece_cut/obj/
