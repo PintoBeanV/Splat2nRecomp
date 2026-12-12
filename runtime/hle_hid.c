@@ -114,7 +114,14 @@ static void rec_init(void) {
     const char *r = getenv("SPLAT_INPUT_RECORD"), *p = getenv("SPLAT_INPUT_REPLAY");
     g_rec_mode = 0;
     if (r && *r && !(p && *p)) { g_rec_f = fopen(r, "w"); if (g_rec_f) { g_rec_mode = 1; g_anchor2 = 1; fprintf(g_rec_f, "# Splat2PC input recording: buttons lx ly rx ry gyro_yaw gyro_pitch per game frame%c#anchor 2%c", 10, 10);
-        fprintf(g_rec_f, "#start scene=%s save=%s%c", getenv("SPLAT_SCENE") ? getenv("SPLAT_SCENE") : "", getenv("SPLAT_SAVE") ? getenv("SPLAT_SAVE") : "", 10); fflush(g_rec_f); } }
+        fprintf(g_rec_f, "#start scene=%s save=%s%c", getenv("SPLAT_SCENE") ? getenv("SPLAT_SCENE") : "", getenv("SPLAT_SAVE") ? getenv("SPLAT_SAVE") : "", 10); fflush(g_rec_f);
+            /* 2026-12-12 (octo_a06 replay loaded the wrong station: the user played on the save it was recorded from, so the
+             * save had moved on): the start save is kept next to the recording, <name>.save.dat; tools/36 replays on it */
+            {   char src[MAX_PATH], dst[MAX_PATH]; const char *sv = getenv("SPLAT_SAVE");
+                snprintf(src, sizeof src, "saves\\%s\\save.dat", sv && *sv ? sv : "splat2");
+                snprintf(dst, sizeof dst, "%s", r); char *dot = strrchr(dst, '.'); if (dot && !strchr(dot, '\\')) *dot = 0;
+                strncat(dst, ".save.dat", sizeof dst - strlen(dst) - 1);
+                if (!CopyFileA(src, dst, FALSE)) rt_warn("hid", "input record: could not keep the start save %s", src); } } }
     else if (p && *p) {
         FILE *f = fopen(p, "r"); char ln[256], start[256] = "#start scene= save=\n";
         if (!f) { rt_warn("hid", "input replay: cannot open %s", p); return; }

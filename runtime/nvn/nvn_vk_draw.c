@@ -1186,7 +1186,7 @@ static void uc_note(Tex *t, int created, long long as0, LONG64 d, LONG64 bytes) 
     else c = nvn_front_fmt(t->b.format, &f) && f.kind == 4 ? UC_OTHER : UC_UNCOMP;
     LONG64 age = t->ta_born ? g_cur_frame + 1 - t->ta_born : 0;
     {   static int ul = -1; if (ul < 0) ul = getenv("SPLAT_UNCOMPLOG") != NULL;      /* 2026-12-10 perf: which big uncompressed textures a frame reads at their use */
-        if (ul && c != UC_NEW && c != UC_PEND && bytes >= (1 << 20)) { static int nl; if (nl++ < 300) printf("splat_uncomp: frame %lld %s %dx%dx%d lv%d fmt 0x%x flags 0x%x %.1f MB %.1f ms age %lld gpuw %d '%s' nonzero %lld of %lld words\n",
+        if (ul && ((c != UC_NEW && c != UC_PEND && bytes >= (1 << 20)) || d * 1000 >= 5 * tkf_uc())) { static int nl; if (nl++ < 300) printf("splat_uncomp: frame %lld %s %dx%dx%d lv%d fmt 0x%x flags 0x%x %.1f MB %.1f ms age %lld gpuw %d '%s' nonzero %lld of %lld words\n",
             (long long)g_cur_frame, k_uc_name[c], t->b.width, t->b.height, t->b.depth, t->b.levels, t->b.format, t->b.flags, bytes / 1048576.0, d * 1000.0 / tkf_uc(), (long long)age, t->gpu_written, nvn_label_get(t->guest), uc_nonzero(t), t->mem ? (long long)(t->data_size / 8) : -1LL); } }
     if (!g_uc[c].n || age < g_uc[c].age_min) g_uc[c].age_min = age;
     if (!g_uc[c].n || age > g_uc[c].age_max) g_uc[c].age_max = age;
