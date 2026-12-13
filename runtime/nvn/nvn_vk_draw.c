@@ -196,7 +196,9 @@ static void vmem_report(void) {
         printf("nvn_vk_mem: texture images made by NVN format (MB, count):");
         for (int k = 0; k < 6; k++) if (top[k] >= 0 && g_fmt_bytes[top[k]]) printf(" 0x%x %lld MB (%lld)", top[k], (long long)(g_fmt_bytes[top[k]] >> 20), (long long)g_fmt_n[top[k]]);
         printf("\n"); }
-    printf("nvn_vk_mem: total %lld MB, lost to full free lists %lld MB\n", (long long)(g_mem_total >> 20), (long long)(g_mem_leak >> 20));
+    {   extern LONG64 g_bigk_hit_x, g_bigk_miss_x; extern uint64_t g_bigk_bytes_x;
+        printf("nvn_vk_mem: total %lld MB, lost to full free lists %lld MB; big blocks reused %lld, newly allocated %lld, kept now %lld MB\n", (long long)(g_mem_total >> 20), (long long)(g_mem_leak >> 20),
+               g_bigk_hit_x, g_bigk_miss_x, (long long)(g_bigk_bytes_x >> 20)); }
     fflush(stdout);
 }
 static int g_e035_blk = -1; static uint64_t g_e035_off, g_e035_size;      /* E035: the wall-ink table image's memory (overlap check) */
@@ -206,6 +208,16 @@ static void e035_overlap(const char *what, int b, uint64_t off, uint64_t size) {
     printf("splat_e035m: %s block %d +0x%llx size 0x%llx OVERLAPS the wall table image (+0x%llx size 0x%llx)%c", what, b, (unsigned long long)off, (unsigned long long)size,
            (unsigned long long)g_e035_off, (unsigned long long)g_e035_size, 10); fflush(stdout);
 }
+/* 2026-12-12 (A06: a 4096x4096 render target made at its use spent 59 ms in vkAllocateMemory; every big image has a block
+ * of its own, freed with the image, so each station load paid again): freed big blocks are kept, up to 256 MB, and given
+ * to the next big image of the same memory type that fits (up to 1.5x its size). SPLAT_BIGKEEP_MB=0: off. */
+typedef struct { VkDeviceMemory mem; uint64_t size; uint32_t type; void *map; } BigKept;
+static BigKept g_bigk[16]; static int g_nbigk;
+#define g_bigk_hit g_bigk_hit_x
+#define g_bigk_miss g_bigk_miss_x
+#define g_bigk_bytes g_bigk_bytes_x
+LONG64 g_bigk_hit_x, g_bigk_miss_x; uint64_t g_bigk_bytes_x;
+static uint64_t bigkeep_cap(void) { static int64_t c = -1; if (c < 0) { const char *e = getenv("SPLAT_BIGKEEP_MB"); c = (int64_t)(e ? atoi(e) : 256) << 20; } return (uint64_t)c; }
 static VMem vmem_alloc(VkMemoryRequirements rq, VkFlags want, int cls) {
     VMem m = {-1, 0, 0, NULL, NULL};
     uint32_t type = 32;
@@ -238,10 +250,15 @@ static VMem vmem_alloc(VkMemoryRequirements rq, VkFlags want, int cls) {
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         k->size = rq.size > (16u << 20) ? rq.size : (64u << 20); k->type = type; k->cls = rq.size > (16u << 20) ? 100 + b : cls;      /* large: a block of its own */
         ai.allocationSize = k->size; ai.memoryTypeIndex = type;
-        VkResult r = vkAllocateMemory(V.device, &ai, NULL, &k->mem);
+        int kept = -1;
+        if (k->cls >= 100) { for (int q = 0; q < g_nbigk; q++) if (g_bigk[q].type == type && g_bigk[q].size >= rq.size && g_bigk[q].size <= rq.size + rq.size / 2 && (kept < 0 || g_bigk[q].size < g_bigk[kept].size)) kept = q;
+                             if (kept >= 0) g_bigk_hit++; else g_bigk_miss++; }
+        VkResult r = VK_SUCCESS;
+        if (kept >= 0) { k->mem = g_bigk[kept].mem; k->size = ai.allocationSize = g_bigk[kept].size; k->map = g_bigk[kept].map; g_bigk_bytes -= k->size; g_bigk[kept] = g_bigk[--g_nbigk]; g_mem_total -= (LONG64)k->size; }
+        else r = vkAllocateMemory(V.device, &ai, NULL, &k->mem);
         if (r != VK_SUCCESS) vmem_report();
         if (r != VK_SUCCESS) vkd_fail("vkAllocateMemory of %llu MB (type %u): %s; %lld MB allocated so far", (unsigned long long)(k->size >> 20), type, vk_result_name(r), (long long)(g_mem_total >> 20));
-        if (D.mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) VKC(vkMapMemory(V.device, k->mem, 0, VK_WHOLE_SIZE, 0, &k->map));
+        if (kept < 0 && (D.mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) VKC(vkMapMemory(V.device, k->mem, 0, VK_WHOLE_SIZE, 0, &k->map));
         k->nfree = 1; k->fr[0].off = 0; k->fr[0].size = k->size;
         g_blk[b] = k; if (b == g_nblk) g_nblk++;
         g_mem_total += (LONG64)k->size;
@@ -260,7 +277,10 @@ static void vmem_free(VMem m) {
             (unsigned long long)k->fr[j].off, (unsigned long long)k->fr[j].size, 10); fflush(stdout); }
         return; }
     g_cls_live[cls_ix(k->cls)] -= (LONG64)m.size; g_cls_n[cls_ix(k->cls)]--;
-    if (--k->used == 0 && k->cls >= 100) { vkFreeMemory(V.device, k->mem, NULL); g_mem_total -= (LONG64)k->size; free(k); g_blk[m.block] = NULL; return; }
+    if (--k->used == 0 && k->cls >= 100) {
+        if (g_nbigk < 16 && g_bigk_bytes + k->size <= bigkeep_cap()) { BigKept *bk = &g_bigk[g_nbigk++]; bk->mem = k->mem; bk->size = k->size; bk->type = k->type; bk->map = k->map; g_bigk_bytes += k->size; }      /* kept: still counted in g_mem_total */
+        else { vkFreeMemory(V.device, k->mem, NULL); g_mem_total -= (LONG64)k->size; }
+        free(k); g_blk[m.block] = NULL; return; }
     int i = 0;
     while (i < k->nfree && k->fr[i].off < m.off) i++;
     if (i > 0 && k->fr[i - 1].off + k->fr[i - 1].size == m.off) { k->fr[i - 1].size += m.size; if (i < k->nfree && k->fr[i].off == m.off + m.size) { k->fr[i - 1].size += k->fr[i].size; memmove(&k->fr[i], &k->fr[i + 1], sizeof k->fr[0] * (size_t)(k->nfree - i - 1)); k->nfree--; } return; }
@@ -1166,6 +1186,7 @@ static void vt_put(Tex *t, int level, int layer, int w, int h, int d, const void
 /* Session 8: textures made and read AHEAD of their first draw (tex_ahead, below), and what is still made at a draw. */
 static LONG64 g_ta_n, g_ta_bytes, g_ta_tk, g_ta_max_tk, g_late_n, g_late_tk, g_late_fight_n, g_late_fight_tk, g_up_fr_tk, g_up_fr_bytes;
 static int g_up_fr_n, g_ta_inside;
+static LONG64 g_bi[5]; static int g_bi_on;         /* splat_bigtime (SPLAT_UNCOMPLOG) */
 /* 2026-11-29 (SPLAT_SPIKELOG): why the textures a frame made at their use were not made ahead (tex_ahead), by class:
  * 0 new (tex_ahead had not seen the record yet), 1 pending (seen, waiting for its turn: budget / fight rule / 2-frame delay),
  * 2 skipped: not block-compressed, 3 skipped: other rule (GPU-written, no memory, multisample), 4 read again (memory changed) */
@@ -1247,6 +1268,7 @@ static VTex *vt_get2(Tex *t, int sync) {
         if (vt->is3d && can_color) ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;      /* E016 (2026-11-26): slices of a 3D image as render targets (the tone map's 8x8x8 grading cube) */
         if (ci.imageType == VK_IMAGE_TYPE_2D && vt->w == vt->h && vt->layers >= 6 && vt->samples == 1) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        g_bi[0] = tk(); g_bi_on = 0;
         VkResult r = vkCreateImage(V.device, &ci, NULL, &vt->img);
         if (r != VK_SUCCESS) vkd_fail("vkCreateImage (NVN format 0x%x -> %d, target %d, %dx%dx%d, %d levels, %d layers, %d samples): %s", b->format, (int)vt->fmt, b->target, vt->w, vt->h, vt->d, vt->levels, vt->layers, vt->samples, vk_result_name(r));
         VkMemoryRequirements rq;
@@ -1254,8 +1276,10 @@ static VTex *vt_get2(Tex *t, int sync) {
         g_fmt_bytes[b->format & 255] += (LONG64)rq.size; g_fmt_n[b->format & 255]++;
         if (getenv("SPLAT_BIGIMG") && rq.size > (8u << 20)) { static LONG n; if (InterlockedIncrement(&n) <= 60) printf("splat_bigimg: %llu MB: format 0x%x -> vk %d%s, %dx%dx%d, %d levels, %d layers, target %d\n", (unsigned long long)(rq.size >> 20), b->format, (int)vt->fmt, vt->decode ? " (decoded)" : "", vt->w, vt->h, vt->d, vt->levels, vt->layers, b->target); }
         if (vt->rs) g_rs_bytes += (LONG64)rq.size;      /* PR #8 review: what the scaled images take (0 at scale 1.0: vt->rs is never set) */
+        g_bi[1] = tk();
         vt->mem = vmem_alloc(rq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
         VKC(vkBindImageMemory(V.device, vt->img, vt->mem.mem, vt->mem.off));
+        g_bi[2] = tk(); g_bi_on = rq.size > (16u << 20);
         vt->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         vt->next = g_vtex_all; if (g_vtex_all) g_vtex_all->prev = vt; g_vtex_all = vt;
         t->vk = vt; vt->refs = 1; vsh_add(vt, t);
@@ -1276,7 +1300,9 @@ static VTex *vt_get2(Tex *t, int sync) {
         }
     }
     vt_check(vt);
+    if (g_bi_on) g_bi[3] = tk();
     LONG64 tc0 = STK(); int tch = sync && nvn_front_tex_changed(t); g_vtc[0] += STK() - tc0; g_vtc[2]++;
+    if (g_bi_on) g_bi[4] = tk();
     if (tch) {
         tc0 = STK();
         if (!tu0) tu0 = tk();
@@ -1313,6 +1339,12 @@ static VTex *vt_get2(Tex *t, int sync) {
         if (!nvn_front_tex_read(t, vt->decode, vt_put)) { static int n; if (n++ < 20) printf("nvn_vk: texture %dx%d format 0x%x: its memory is not readable; not uploaded\n", t->b.width, t->b.height, t->b.format); }
         R.uploads++;
         g_vtc[1] += STK() - tc0; g_vtc[3]++;
+    }
+    if (g_bi_on) {      /* 2026-12-12 (A06: a 64 MB render target made at its use took 68 ms): where the time of a big new image goes */
+        g_bi_on = 0; LONG64 e = tk(); double kq = 1000.0 / tkf_uc();
+        static int bl = -1; if (bl < 0) bl = getenv("SPLAT_UNCOMPLOG") != NULL;
+        if (bl) printf("splat_bigtime: frame %lld %dx%d fmt 0x%x: create %.1f alloc+bind %.1f clear+layout %.1f changed-check %.1f read %.1f ms\n", (long long)g_cur_frame, t->b.width, t->b.height, t->b.format,
+                       (g_bi[1] - g_bi[0]) * kq, (g_bi[2] - g_bi[1]) * kq, (g_bi[3] - g_bi[2]) * kq, (g_bi[4] - g_bi[3]) * kq, (e - g_bi[4]) * kq);
     }
     if (tu0 && !g_ta_inside) {                     /* made or read again at its use (a draw, a copy, a target): the frame pays */
         LONG64 d = tk() - tu0;
