@@ -170,6 +170,13 @@ void hid_input_anchor(void) {
     if (g_rec_live || g_rec_mode <= 0 || (g_anchor2 && !g_anchor_ok)) return;
     AcquireSRWLockExclusive(&g_rec_lock);
     if (!g_rec_live) { g_rec_live = 1; g_rec_gyro[0] = g_rec_gyro[1] = 0;
+        /* 2026-12-14 (octo_a04b stuck on the Octo train): the train repeats its scene mark, as often as its talk takes
+         * (58 in the recording, 38 in a replay); the player acting in an EMPTY segment means it is one of those: go on to
+         * the next segment of the same scene that has frames */
+        if (g_rec_mode == 2 && g_cur_seg >= 0 && g_cur_seg < g_nseg && g_seg[g_cur_seg].n == 0) {
+            int k = g_cur_seg + 1; while (k < g_nseg && !_stricmp(g_seg[k].name, g_seg[g_cur_seg].name) && g_seg[k].n == 0) k++;
+            if (k < g_nseg && !_stricmp(g_seg[k].name, g_seg[g_cur_seg].name)) { printf("input_replay: segment %d is empty: on to segment %d (%d frames)%c", g_cur_seg, k, g_seg[k].n, 10); g_cur_seg = k; g_rep_pos = 0; g_rep_ck = 0; }
+        }
         if (g_rec_mode == 2) { g_autopress_stop = 1; printf("input_replay: player active: segment %d starts%c", g_cur_seg, 10); fflush(stdout); }
         else rt_log("hid", "input record: player active, frames count from here"); }
     ReleaseSRWLockExclusive(&g_rec_lock);
