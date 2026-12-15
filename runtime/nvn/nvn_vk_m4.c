@@ -23,6 +23,7 @@ typedef struct VStage {
     VSmp smp[64];
     VkShaderModule mod; struct VStage *next, *next_h;
     uint64_t spvh;                                 /* Splat2PC: hash of its SPIR-V = name of the GLSL dump / spv file */
+    uint32_t cbneed[18]; int cbneed_ok;            /* 2026-12-15 (ubo trim): bytes of uniform buffer n the stage can read (0xffffffff: all); in memory only */
     VkPipeline lib, lib2; volatile LONG lib_state, lib2_state;      /* session 9 (SSBU_VK_GPL=2): the stage's pipeline library; lib2: a vertex stage with the empty fragment shader state */
 } VStage;
 #define MX_VK_VERSION 6u                        /* part of every hash: change it when mx_translate's Vulkan text or these records change */

@@ -2580,6 +2580,63 @@ static void resolve_sampler(int s, VStage *v, int i) {
     g_ndtex++;
 }
 static int have_targets_live(void);
+/* 2026-12-15 (PERF_PLAN step 2, A07: the stream ring copied 23.6 MB of uniform buffers a frame, ~1,200 ranges of ~20 KB,
+ * and wrapped 4 times a second, each wrap a wait for the GPU): a draw copied and bound the WHOLE range the game bound to a
+ * uniform buffer slot, though most stages read a few dozen words of it. The stage's SPIR-V (spv/<spvh>.spv, read once at
+ * the stage's first draw) says what it can read: each slot is a storage buffer (binding 40 * stage + n) of uint words,
+ * read as OpAccessChain(buffer, 0, index). All indices constant: the stage reads words 0..max, so (max + 1) * 4 bytes
+ * (rounded up to 16) are copied and bound; any other use (a computed index, the array itself): the whole range as before.
+ * Nothing is stored on disk. SPLAT_UBO_TRIM=0: off. */
+static int g_ubo_trim = -1;
+static LONG64 g_cbn_scans, g_cbn_tk, g_ubo_trim_n, g_ubo_trim_saved;
+static void cbneed_scan(VStage *v, int s) {
+    for (int n = 0; n < 18; n++) v->cbneed[n] = 0xffffffffu;
+    v->cbneed_ok = 1;
+    if (!v->spvh) return;
+    LONG64 t0 = tk();
+    char path[200]; snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)v->spvh);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    fseek(fp, 0, SEEK_END); long nb = ftell(fp); fseek(fp, 0, SEEK_SET);
+    uint32_t *w = nb > 20 && nb % 4 == 0 ? malloc((size_t)nb) : NULL;
+    size_t nw = w && fread(w, 1, (size_t)nb, fp) == (size_t)nb ? (size_t)nb / 4 : 0;
+    fclose(fp);
+    if (nw < 5 || w[0] != 0x07230203 || w[3] > (1u << 22)) { free(w); return; }
+    uint32_t bound = w[3];
+    int32_t *cval = malloc(sizeof *cval * bound); uint8_t *isc = calloc(bound, 1); int8_t *slot = malloc(bound);      /* constant values; buffer variable id -> slot n */
+    int32_t maxi[18]; uint8_t full[18] = {0}, any[18] = {0};
+    if (!cval || !isc || !slot) { free(w); free(cval); free(isc); free(slot); return; }
+    memset(slot, -1, bound);
+    for (int n = 0; n < 18; n++) maxi[n] = -1;
+    for (size_t i = 5; i < nw;) {      /* pass 1: integer constants, bindings of our buffers */
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) break;
+        if (op == 43 && len == 4 && w[i + 2] < bound) { cval[w[i + 2]] = (int32_t)w[i + 3]; isc[w[i + 2]] = 1; }      /* OpConstant (32-bit) */
+        if (op == 71 && len == 4 && w[i + 2] == 33 && w[i + 1] < bound) {      /* OpDecorate id Binding b */
+            uint32_t b = w[i + 3];
+            if (b > 40u * (unsigned)s && b < 40u * (unsigned)s + 18) slot[w[i + 1]] = (int8_t)(b - 40u * (unsigned)s);
+        }
+        i += len;
+    }
+    for (size_t i = 5; i < nw;) {      /* pass 2: every use of those buffers */
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) break;
+        if (op == 5 || op == 6 || op == 15 || op == 59 || op == 71 || op == 72 || op == 332 || op == 5632 || op == 5633) { i += len; continue; }      /* names, entry point, the variable itself, decorations */
+        if ((op == 65 || op == 66) && len >= 4 && w[i + 3] < bound && slot[w[i + 3]] >= 0) {      /* OpAccessChain / InBounds: type, result, base, indices */
+            int n = slot[w[i + 3]];
+            any[n] = 1;
+            if (len == 6 && w[i + 4] < bound && w[i + 5] < bound && isc[w[i + 4]] && cval[w[i + 4]] == 0 && isc[w[i + 5]] && cval[w[i + 5]] >= 0) { if (cval[w[i + 5]] > maxi[n]) maxi[n] = cval[w[i + 5]]; }
+            else full[n] = 1;
+            for (uint32_t k = 4; k < len; k++) if (w[i + k] < bound && slot[w[i + k]] >= 0) full[slot[w[i + k]]] = 1;
+            i += len; continue;
+        }
+        for (uint32_t k = 1; k < len; k++) if (w[i + k] < bound && slot[w[i + k]] >= 0) { full[slot[w[i + k]]] = 1; any[slot[w[i + k]]] = 1; }      /* any other use: all of it */
+        i += len;
+    }
+    for (int n = 1; n < 18; n++) if (!full[n]) v->cbneed[n] = !any[n] ? 16u : ((uint32_t)(maxi[n] + 1) * 4u + 15u) & ~15u;
+    free(w); free(cval); free(isc); free(slot);
+    g_cbn_scans++; g_cbn_tk += tk() - t0;
+}
 /* Track O: a rectangle of the game's pixels (scissor, clear) on the scaled images of the pass: every image pixel the
  * rectangle touches (floor of the first edge, ceiling of the last). */
 static void rs_rect(int *x, int *y, int *w, int *h) {
@@ -3694,16 +3751,20 @@ static int draw_prepare(unsigned prim) {
     static BufRef bufs[80];
     int nbuf = 0;
     uint64_t sal = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 1;
+    if (g_ubo_trim < 0) g_ubo_trim = !(getenv("SPLAT_UBO_TRIM") && *getenv("SPLAT_UBO_TRIM") == '0');
     for (int s = 0; s < (fs ? 2 : 1); s++) {
         VStage *v = s ? fs : vs;
         Stage *st = &R.prog[s]->st[s];
+        if (g_ubo_trim && !v->cbneed_ok) cbneed_scan(v, s);
         for (unsigned n = 1; n < 18; n++) {
             if (!(v->cbufs >> n & 1)) continue;
             BufRef *b = &bufs[nbuf++];
             b->zero = 0; b->buf = R.ring;
             if (n == 2) { b->off = ring_raw(R.c2[s], sizeof R.c2[s]); b->size = sizeof R.c2[s]; }
             else if (n == 1 && st->ctl[3] && st->ctl[4]) { b->size = st->ctl[3]; g_rk = RK_CONST; b->off = ring_put((uint64_t)(uintptr_t)(st->code - 0x30 + st->ctl[4]), b->size); }
-            else if (n >= 3 && R.ubo[s][n - 3].addr && R.ubo[s][n - 3].size) { g_rk = RK_UBO; buf_ref(R.ubo[s][n - 3].addr, R.ubo[s][n - 3].size, sal, b); ubo_rt_check(R.ubo[s][n - 3].addr, R.ubo[s][n - 3].size, s, n, v->spvh); }
+            else if (n >= 3 && R.ubo[s][n - 3].addr && R.ubo[s][n - 3].size) { uint64_t usz = R.ubo[s][n - 3].size;
+                if (g_ubo_trim && v->cbneed_ok && v->cbneed[n] < usz) { g_ubo_trim_n++; g_ubo_trim_saved += (LONG64)(usz - v->cbneed[n]); usz = v->cbneed[n]; }      /* only what the stage can read */
+                g_rk = RK_UBO; buf_ref(R.ubo[s][n - 3].addr, usz, sal, b); ubo_rt_check(R.ubo[s][n - 3].addr, R.ubo[s][n - 3].size, s, n, v->spvh); }
             else b->zero = 1;
         }
         for (unsigned k = 0; k < 16; k++) {
@@ -5933,6 +5994,8 @@ swap: ;
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
             if (g_rsm_hit + g_rsm_miss) printf("nvn_vk_rsm: frames %lld..%lld: sampler memo %.0f hits + %.0f misses per frame (%.0f %%)%c", (long long)frame - 300, (long long)frame, g_rsm_hit / 300.0, g_rsm_miss / 300.0, 100.0 * (double)g_rsm_hit / (double)(g_rsm_hit + g_rsm_miss), 10);
             g_rsm_hit = g_rsm_miss = 0;
+            if (g_ubo_trim > 0) printf("nvn_vk_ubo: frames %lld..%lld: uniform ranges trimmed to what the stage reads: %.0f per frame, %.2f MB per frame not copied; stage scans so far %lld (%.0f ms)%c", (long long)frame - 300, (long long)frame, g_ubo_trim_n / 300.0, (double)g_ubo_trim_saved / 300.0 / 1048576.0, (long long)g_cbn_scans, (double)g_cbn_tk * 1000.0 / tkf_uc(), 10);
+            g_ubo_trim_n = 0; g_ubo_trim_saved = 0;
             memset(g_dp, 0, sizeof g_dp); memset(g_rsx, 0, sizeof g_rsx); memset(g_vtc, 0, sizeof g_vtc); { void nvn_front_texprot_report(void); nvn_front_texprot_report(); } g_dp_n = 0;
         }
         RPT_CK(4783);
