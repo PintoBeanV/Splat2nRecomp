@@ -792,15 +792,40 @@ void os_heap_range(uint64_t *base, uint64_t *size);            /* hle_os.c */
 #define WW_BLK_SHIFT 18                                         /* 256 KB = 64 pages */
 static uint64_t *g_ww_blk, g_ww_blk_lo, g_ww_blk_n;
 static int g_ww_blk_on = -1;
+/* 2026-12-15 (PERF_PLAN step 3, A07: write-watch refresh 2.4 ms + stamp lookups 0.6 ms a frame): the game's heap pages
+ * get a direct table (one stamp per 4 KB page, indexed by page number: 3.2 GB heap = 6.6 MB) instead of the hash table
+ * (1M slots, linear probing, emptied when half full = every range copied again). The game rewrites its uniform data every
+ * frame: thousands of page stamps a frame went through ww_slot. Pages outside the heap: the hash table as before.
+ * SPLAT_WW_DIRECT=0: off. */
+static uint64_t *g_ww_dir, g_ww_dir_lo, g_ww_dir_n;             /* first page, page count */
+static void ww_dir_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *e = getenv("SPLAT_WW_DIRECT"); if (e && *e == '0') return;
+    uint64_t hb = 0, hs = 0; os_heap_range(&hb, &hs);
+    if (!hb || !hs) { done = 0; return; }                         /* the heap is not there yet: ask again later */
+    g_ww_dir_lo = hb >> 12; g_ww_dir_n = ((hb + hs - 1) >> 12) - g_ww_dir_lo + 1;
+    g_ww_dir = calloc((size_t)g_ww_dir_n, sizeof *g_ww_dir);
+    if (!g_ww_dir) g_ww_dir_n = 0;
+    else g_ww_floor = ++g_ww_stamp;                             /* stamps given before it are in the hash table: everything counts as written once */
+    printf("nvn_tex: write-watch stamps of the game's heap in a direct table (%llu pages, %llu MB; SPLAT_WW_DIRECT=0 = hash table)%c", (unsigned long long)g_ww_dir_n, (unsigned long long)(g_ww_dir_n * 8 >> 20), 10);
+}
 static void ww_stamp_page(uint64_t pg, uint64_t stamp) {
-    *ww_slot(pg, 1) = stamp;
+    if (g_ww_dir && pg - g_ww_dir_lo < g_ww_dir_n) g_ww_dir[pg - g_ww_dir_lo] = stamp;
+    else *ww_slot(pg, 1) = stamp;
     if (g_ww_blk) { uint64_t a = pg << 12; if (a >= g_ww_blk_lo) { uint64_t b = (a - g_ww_blk_lo) >> WW_BLK_SHIFT; if (b < g_ww_blk_n && g_ww_blk[b] < stamp) g_ww_blk[b] = stamp; } }
 }
 static LONG64 g_ww_lookups;                   /* page lookups (test aid: work independent of the CPU clock) */
 static int g_ww_ab;                           /* SPLAT_WW_BLOCKS=ab: blocks on in odd 300-frame windows only (A/B in one run) */
 static uint64_t ww_pages_newest(uint64_t first, uint64_t last, uint64_t newest) {
     g_ww_lookups += (LONG64)(last - first + 1);
-    for (uint64_t pg = first; pg <= last; pg++) { uint64_t *s = ww_slot(pg, 0); if (s && *s > newest) newest = *s; }
+    if (g_ww_dir && first - g_ww_dir_lo < g_ww_dir_n && last - g_ww_dir_lo < g_ww_dir_n) {      /* all inside the heap: the direct table */
+        const uint64_t *d = g_ww_dir + (first - g_ww_dir_lo);
+        for (uint64_t i = 0, k = last - first + 1; i < k; i++) if (d[i] > newest) newest = d[i];
+        return newest;
+    }
+    for (uint64_t pg = first; pg <= last; pg++) { uint64_t *s = g_ww_dir && pg - g_ww_dir_lo < g_ww_dir_n ? &g_ww_dir[pg - g_ww_dir_lo] : ww_slot(pg, 0); if (s && *s > newest) newest = *s; }
     return newest;
 }
 /* Newest write stamp of the pages of [p, p+n), or 0 when the memory is not write-watched. Never returns less than 1 otherwise. */
@@ -810,6 +835,7 @@ static uint64_t ww_newest(const uint8_t *p, size_t n) {
     DWORD gran = 0;
     if (g_ww_off < 0) { g_ww_off = getenv("SSBU_NO_WRITEWATCH") != NULL; g_ww_tab = calloc(WW_SLOTS, sizeof *g_ww_tab); g_ww_stamp = 1; }
     if (g_ww_off || !n || GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)p, n, pages, &count, &gran)) return 0;
+    if (!g_ww_dir) ww_dir_init();
     if (g_ww_blk_on < 0) {
         uint64_t hb = 0, hs = 0;
         g_ww_blk_on = !(getenv("SPLAT_WW_BLOCKS") && !atoi(getenv("SPLAT_WW_BLOCKS")));
@@ -821,6 +847,7 @@ static uint64_t ww_newest(const uint8_t *p, size_t n) {
     if (g_ww_used > WW_SLOTS / 2) {                /* forget: everything counts as written once */
         memset(g_ww_tab, 0, WW_SLOTS * sizeof *g_ww_tab); g_ww_used = 0; g_ww_floor = ++g_ww_stamp; newest = g_ww_floor;
         if (g_ww_blk) memset(g_ww_blk, 0, (size_t)g_ww_blk_n * sizeof *g_ww_blk);
+        if (g_ww_dir) memset(g_ww_dir, 0, (size_t)g_ww_dir_n * sizeof *g_ww_dir);
     }
     if (count) {
         uint64_t stamp = ++g_ww_stamp;
@@ -878,6 +905,7 @@ flood:
     ResetWriteWatch((void *)(uintptr_t)hb, (SIZE_T)hs);
     memset(g_ww_tab, 0, WW_SLOTS * sizeof *g_ww_tab); g_ww_used = 0; g_ww_floor = ++g_ww_stamp;
     if (g_ww_blk) memset(g_ww_blk, 0, (size_t)g_ww_blk_n * sizeof *g_ww_blk);
+    if (g_ww_dir) memset(g_ww_dir, 0, (size_t)g_ww_dir_n * sizeof *g_ww_dir);
     return 0;
 }
 /* The newest stamp of [p, p+n) from the table only (no system call; valid after nvn_front_mem_refresh), 0 = not in the
