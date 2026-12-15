@@ -3690,7 +3690,15 @@ static int draw_prepare(unsigned prim) {
             for (uint32_t i = 0; i < nb; i++) vst[i] = bd[i].stride;
             if (nb) vkCmdBindVertexBuffers2(R.cmd, 0, nb, vb, vo, NULL, vst);
         } else {
-        vkCmdSetVertexInputEXT(R.cmd, nb, bd, na, ad);
+        {   /* 2026-12-14 (PERF_PLAN 2c): the vertex input layout is sent only when it differs from the one the command buffer
+             * holds (bit 30 of the dynamic-state shadow); the buffers and their offsets still go with every draw */
+            static uint32_t l_nb, l_na; static VkVertexInputBindingDescription2EXT l_bd[17]; static VkVertexInputAttributeDescription2EXT l_ad[32];
+            static int vi_sh = -1; if (vi_sh < 0) { const char *e = getenv("SPLAT_VI_SHADOW"); vi_sh = !(e && *e == '0'); }      /* SPLAT_VI_SHADOW=0: sent every draw */
+            if (!dsh_on() || !vi_sh || !(g_dsh.have >> 30 & 1) || nb != l_nb || na != l_na || memcmp(l_bd, bd, sizeof bd[0] * nb) || memcmp(l_ad, ad, sizeof ad[0] * na)) {
+                vkCmdSetVertexInputEXT(R.cmd, nb, bd, na, ad);
+                l_nb = nb; l_na = na; memcpy(l_bd, bd, sizeof bd[0] * nb); memcpy(l_ad, ad, sizeof ad[0] * na); g_dsh.have |= 1ull << 30; g_dsh_sent++;
+            } else g_dsh_kept++;
+        }
         if (nb) vkCmdBindVertexBuffers(R.cmd, 0, nb, vb, vo);
         }
     }
