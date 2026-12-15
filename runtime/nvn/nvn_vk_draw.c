@@ -743,8 +743,13 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
         if (R.acache[i].gen != R.gen) { h = i; break; }
     }
     unsigned wi = 0; uint64_t ws = 0;
-    LONG64 tsx = g_rww_ok ? tk() : 0;
-    if (g_rww_ok) { ws = nvn_front_mem_stamp(P(addr), (size_t)size); g_rww_stamp_tk += tk() - tsx; }
+    /* 2026-12-15 (PERF_PLAN step 3b): uniform ranges change nearly every frame; out of the cross-batch cache they also never
+     * mark their 2 MB chunks for the write-watch refresh (whose cost grows with the chunks it asks). A07 A/B, 2 pairs: replay
+     * -0.5..0.7 ms, refresh 2.6 -> 2.2, lookups 0.47 -> 0.25 ms/frame, for 2 MB/frame more uniform copies. SPLAT_RWW_UBO=1: watched as before. */
+    static int rww_ubo = -1; if (rww_ubo < 0) rww_ubo = getenv("SPLAT_RWW_UBO") && *getenv("SPLAT_RWW_UBO") == '1';
+    int use_ww = g_rww_ok && (rww_ubo || g_rk != RK_UBO);
+    LONG64 tsx = use_ww ? tk() : 0;
+    if (use_ww) { ws = nvn_front_mem_stamp(P(addr), (size_t)size); g_rww_stamp_tk += tk() - tsx; }
     if (ws) {
         wi = (unsigned)(((addr >> 4) * 0x9E3779B97F4A7C15ULL ^ size * 0xC2B2AE3D27D4EB4FULL) >> 49) & (WC_N - 1);
         if (g_wc[wi].addr == addr && g_wc[wi].size == size && g_wc[wi].wrap == R.ring_wraps && ws <= g_wc[wi].stamp) {

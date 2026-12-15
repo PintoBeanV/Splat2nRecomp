@@ -886,6 +886,7 @@ int nvn_front_mem_refresh(void) {
     if (g_ww_off) return 0;
     if (!g_rww_mark) { g_rww_nchunk = (hs >> RWW_CHUNK) + 1; g_rww_mark = calloc((size_t)g_rww_nchunk, 1); if (!g_rww_mark) return 0; }
     uint64_t stamp = ++g_ww_stamp;
+    { static LONG64 nr; uint64_t nm = 0; for (uint64_t c = 0; c < g_rww_nchunk; c++) nm += g_rww_mark[c]; if (++nr % 3000 == 0) printf("splat_rww: %llu of %llu 2 MB chunks of the heap are asked at each refresh%c", (unsigned long long)nm, (unsigned long long)g_rww_nchunk, 10); }
     for (uint64_t c = 0; c < g_rww_nchunk; c++) {
         if (!g_rww_mark[c]) continue;
         uint64_t c1 = c; while (c1 + 1 < g_rww_nchunk && g_rww_mark[c1 + 1]) c1++;
