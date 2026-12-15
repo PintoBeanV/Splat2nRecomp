@@ -217,6 +217,8 @@ static BigKept g_bigk[16]; static int g_nbigk;
 #define g_bigk_miss g_bigk_miss_x
 #define g_bigk_bytes g_bigk_bytes_x
 LONG64 g_bigk_hit_x, g_bigk_miss_x; uint64_t g_bigk_bytes_x;
+static int g_vm_loading = 1;                       /* the last frame was a loading frame (tex_ahead sets it): big blocks made then are not noted */
+static void bh_note(uint32_t type, uint64_t size);
 static uint64_t bigkeep_cap(void) { static int64_t c = -1; if (c < 0) { const char *e = getenv("SPLAT_BIGKEEP_MB"); c = (int64_t)(e ? atoi(e) : 256) << 20; } return (uint64_t)c; }
 static VMem vmem_alloc(VkMemoryRequirements rq, VkFlags want, int cls) {
     VMem m = {-1, 0, 0, NULL, NULL};
@@ -255,7 +257,7 @@ static VMem vmem_alloc(VkMemoryRequirements rq, VkFlags want, int cls) {
                              if (kept >= 0) g_bigk_hit++; else g_bigk_miss++; }
         VkResult r = VK_SUCCESS;
         if (kept >= 0) { k->mem = g_bigk[kept].mem; k->size = ai.allocationSize = g_bigk[kept].size; k->map = g_bigk[kept].map; g_bigk_bytes -= k->size; g_bigk[kept] = g_bigk[--g_nbigk]; g_mem_total -= (LONG64)k->size; }
-        else r = vkAllocateMemory(V.device, &ai, NULL, &k->mem);
+        else { r = vkAllocateMemory(V.device, &ai, NULL, &k->mem); if (r == VK_SUCCESS && k->cls >= 100 && !g_vm_loading) bh_note(type, k->size); }
         if (r != VK_SUCCESS) vmem_report();
         if (r != VK_SUCCESS) vkd_fail("vkAllocateMemory of %llu MB (type %u): %s; %lld MB allocated so far", (unsigned long long)(k->size >> 20), type, vk_result_name(r), (long long)(g_mem_total >> 20));
         if (kept < 0 && (D.mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) VKC(vkMapMemory(V.device, k->mem, 0, VK_WHOLE_SIZE, 0, &k->map));
@@ -1373,6 +1375,66 @@ static int fight_recent(void);                     /* nvn_vk_m4.c */
 static void present_progress(float frac);          /* session 11: the held loading screen presented again with the progress bar (defined above vk_present) */
 static LONG64 g_ovl_presents, g_ovl_frames;        /* extra presents of a held loading screen; normal frames drawn with the thin bar */
 static int holdlog_on(void);
+/* 2026-12-15 (A07 mission start: a 64 MB 4096x4096 render target made at its first use spent 75 ms in vkAllocateMemory; the
+ * game makes it AFTER its loading screen, so it cannot be made earlier): the sizes of big blocks that had to be allocated
+ * in gameplay frames are remembered (cache/vk/big_blocks.txt, across runs), and while a game holds its loading screen
+ * (nvn_vk_load_hold) blocks of those sizes are allocated into the kept list (g_bigk, bigkeep_cap), one per frame. The image
+ * made later takes one (vmem_alloc: same memory type, 1 to 1.5 times its size). The hold waits for them (nvn_vk_load_work).
+ * SPLAT_BIGRESERVE=0: off. */
+static const char *vkc_file(const char *name);
+static struct { uint32_t type; uint64_t size; } g_bh[24];
+static int g_nbh, g_bh_loaded, g_bh_pending, g_bh_on = -1;
+static LONG64 g_bh_made, g_bh_tk;
+static void bh_save(void) {
+    FILE *f = fopen(vkc_file("big_blocks.txt"), "w");
+    if (!f) return;
+    fprintf(f, "# memory type, block size: big blocks allocated in gameplay frames (reserved during held loading screens)\n");
+    for (int i = 0; i < g_nbh; i++) fprintf(f, "%u %llu\n", g_bh[i].type, (unsigned long long)g_bh[i].size);
+    fclose(f);
+}
+static void bh_load(void) {
+    if (g_bh_loaded) return;
+    g_bh_loaded = 1;
+    FILE *f = fopen(vkc_file("big_blocks.txt"), "r");
+    char ln[128];
+    while (f && fgets(ln, sizeof ln, f) && g_nbh < 24) { unsigned t; unsigned long long z; if (ln[0] != '#' && sscanf(ln, "%u %llu", &t, &z) == 2 && t < 32 && z) { g_bh[g_nbh].type = t; g_bh[g_nbh].size = z; g_nbh++; } }
+    if (f) fclose(f);
+}
+static void bh_note(uint32_t type, uint64_t size) {
+    if (g_bh_on < 0) g_bh_on = !(getenv("SPLAT_BIGRESERVE") && *getenv("SPLAT_BIGRESERVE") == '0');
+    if (!g_bh_on) return;
+    bh_load();
+    for (int i = 0; i < g_nbh; i++) if (g_bh[i].type == type && g_bh[i].size == size) return;
+    if (g_nbh == 24) { memmove(&g_bh[0], &g_bh[1], sizeof g_bh[0] * 23); g_nbh--; }      /* the oldest goes */
+    g_bh[g_nbh].type = type; g_bh[g_nbh].size = size; g_nbh++;
+    printf("nvn_vk_mem: a %llu MB block (type %u) was allocated in a gameplay frame: reserved during later held loading screens\n", (unsigned long long)(size >> 20), type);
+    bh_save();
+}
+static void bh_reserve(void) {      /* render thread, each frame of a held loading screen: at most one block per frame */
+    if (g_bh_on < 0) g_bh_on = !(getenv("SPLAT_BIGRESERVE") && *getenv("SPLAT_BIGRESERVE") == '0');
+    g_bh_pending = 0;
+    if (!g_bh_on || !g_load_hold) return;
+    bh_load();
+    int claimed[16] = {0}, made = 0;
+    for (int i = g_nbh - 1; i >= 0; i--) {      /* the newest first */
+        int q, best = -1;
+        for (q = 0; q < g_nbigk; q++) if (!claimed[q] && g_bigk[q].type == g_bh[i].type && g_bigk[q].size >= g_bh[i].size && g_bigk[q].size <= g_bh[i].size + g_bh[i].size / 2 && (best < 0 || g_bigk[q].size < g_bigk[best].size)) best = q;
+        if (best >= 0) { claimed[best] = 1; continue; }      /* a kept block already fits */
+        if (g_nbigk == 16 || g_bigk_bytes + g_bh[i].size > bigkeep_cap() || g_bh[i].type >= D.mp.memoryTypeCount) continue;      /* no room: not waited for */
+        if (made) { g_bh_pending++; continue; }
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = g_bh[i].size; ai.memoryTypeIndex = g_bh[i].type;
+        BigKept *bk = &g_bigk[g_nbigk];
+        LONG64 t0 = tk();
+        if (vkAllocateMemory(V.device, &ai, NULL, &bk->mem) != VK_SUCCESS) { g_bh_on = 0; printf("nvn_vk_mem: reserving a %llu MB block failed: reservations off\n", (unsigned long long)(g_bh[i].size >> 20)); return; }
+        bk->map = NULL;
+        if (D.mp.memoryTypes[g_bh[i].type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) VKC(vkMapMemory(V.device, bk->mem, 0, VK_WHOLE_SIZE, 0, &bk->map));
+        bk->size = g_bh[i].size; bk->type = g_bh[i].type;
+        claimed[g_nbigk] = 1; g_nbigk++; g_bigk_bytes += bk->size; g_mem_total += (LONG64)bk->size;
+        g_bh_made++; g_bh_tk += tk() - t0; made = 1;
+        printf("nvn_vk_mem: reserved a %llu MB block (type %u) during the held loading screen in %.1f ms\n", (unsigned long long)(bk->size >> 20), bk->type, (double)(tk() - t0) * 1000.0 / (double)tkf_uc());
+    }
+}
 static void tex_ahead(LONG64 frame) {
     static int on = -1;
     static Tex *seen_head, **pend;                  /* 2026-11-28 (perf): only NEW records and the still-pending ones are looked at;
@@ -1381,6 +1443,8 @@ static void tex_ahead(LONG64 frame) {
     static int npend, cap;
     static LONG64 fq;
     if (on < 0) { const char *e = getenv("SSBU_VK_TEXAHEAD"); LARGE_INTEGER f; QueryPerformanceFrequency(&f); fq = f.QuadPart; on = !(e && !atoi(e)); }
+    bh_reserve();
+    g_vm_loading = R.frame_draws <= 60 || g_load_hold;
     if (!on) return;
     Tex *head = nvn_front_tex_first();
     for (Tex *t = head; t && t != seen_head; t = t->all_next) {
@@ -6289,9 +6353,9 @@ static void vkd_shutdown(void) {
  * (made during loading frames, tex_ahead) and stage / pipeline jobs the shader workers still have (handed over by the
  * game, not done). Read from any thread (counters only). */
 void nvn_vk_load_hold(int on) { InterlockedExchange(&g_load_hold, on ? 1 : 0); }      /* the game's loading screen is held: tex_ahead takes everything, 25 ms a frame */
-long long nvn_vk_load_taken(void) { return (long long)g_ta_n; }      /* textures tex_ahead has made so far (progress of a hold) */
+long long nvn_vk_load_taken(void) { return (long long)(g_ta_n + g_bh_made); }      /* textures tex_ahead has made so far (progress of a hold) */
 int nvn_vk_load_work(int *tex, int *jobs) {
-    int t = g_ta_ready > 0 ? g_ta_ready : 0;      /* only what tex_ahead will take (not kinds it keeps for later rules) */
+    int t = (g_ta_ready > 0 ? g_ta_ready : 0) + g_bh_pending;      /* only what tex_ahead will take (not kinds it keeps for later rules) + big blocks still to reserve */
     LONG64 j = (g_jq_queued - g_jq_done) + (g_bq_queued - g_bq_done);
     if (j < 0) j = 0;
     if (tex) *tex = t;
