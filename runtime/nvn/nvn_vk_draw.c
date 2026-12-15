@@ -2592,6 +2592,10 @@ static int have_targets_live(void);
  * read as OpAccessChain(buffer, 0, index). All indices constant: the stage reads words 0..max, so (max + 1) * 4 bytes
  * (rounded up to 16) are copied and bound; any other use (a computed index, the array itself): the whole range as before.
  * Nothing is stored on disk. SPLAT_UBO_TRIM=0: off. */
+/* 2026-12-15 (PERF_PLAN step 4, measured): time of the two descriptor sets per draw (nvn_vk_push line). A07 1200..1800:
+ * set 0 (buffers, ~6 writes a draw, new set each draw) ~0.55 ms/frame, set 1 (textures, cached per command buffer) ~0.9.
+ * Reusing set 0 when the buffer list equals the previous draw's: 1-2 % of draws (ring offsets move): dropped. */
+static LONG64 g_pd_tk0, g_pd_tk1, g_pd_writes;
 static int g_ubo_trim = -1;
 static LONG64 g_cbn_scans, g_cbn_tk, g_ubo_trim_n, g_ubo_trim_saved;
 static void cbneed_scan(VStage *v, int s) {
@@ -3896,12 +3900,15 @@ static int draw_prepare(unsigned prim) {
                 w[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[nw].pBufferInfo = &bi[ib]; nw++; ib++;
             }
         }
+        LONG64 pd_t0 = tk();
         if (p->push0) { if (nw) vkCmdPushDescriptorSetKHR(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, (uint32_t)nw, w); }
         else if (p->nb[0]) {
             sets[0] = set_alloc(p->dl[0]); g_tset_miss_kind[2]++;
             for (int i = 0; i < nw; i++) w[i].dstSet = sets[0];      /* (the writes are made before the set) */
             vkUpdateDescriptorSets(V.device, (uint32_t)nw, w, 0, NULL); vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &sets[0], 0, NULL);
         }
+        g_pd_writes += nw;
+        LONG64 pd_t1 = tk(); g_pd_tk0 += pd_t1 - pd_t0;
         if (p->nb[1]) {
             uint64_t key = fnv(0xcbf29ce484222325ULL, &p->dl[1], sizeof p->dl[1]);
             unsigned slot;
@@ -3937,6 +3944,7 @@ static int draw_prepare(unsigned prim) {
             }
             vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &sets[1], 0, NULL);
         }
+        g_pd_tk1 += tk() - pd_t1;
     }
     g_dtm_vs = vs ? vs->spvh : 0; g_dtm_fs = fs ? fs->spvh : 0;      /* SPLAT_DRAWTIME */
     if (splat_passlog_full()) printf("splat_stages: draw %lld vertex spv %016llx fragment spv %016llx (SPLAT_GLSL_DUMP file names)\n", (long long)R.frame_draws, (unsigned long long)(vs ? vs->spvh : 0), (unsigned long long)(fs ? fs->spvh : 0));
@@ -6001,6 +6009,8 @@ swap: ;
             g_rsm_hit = g_rsm_miss = 0;
             if (g_ubo_trim > 0) printf("nvn_vk_ubo: frames %lld..%lld: uniform ranges trimmed to what the stage reads: %.0f per frame, %.2f MB per frame not copied; stage scans so far %lld (%.0f ms)%c", (long long)frame - 300, (long long)frame, g_ubo_trim_n / 300.0, (double)g_ubo_trim_saved / 300.0 / 1048576.0, (long long)g_cbn_scans, (double)g_cbn_tk * 1000.0 / tkf_uc(), 10);
             g_ubo_trim_n = 0; g_ubo_trim_saved = 0;
+            printf("nvn_vk_push: frames %lld..%lld: set-0 writes %.0f per frame; set 0 %.2f ms, set 1 %.2f ms per frame%c", (long long)frame - 300, (long long)frame, g_pd_writes / 300.0, (double)g_pd_tk0 * 1000.0 / tkf_uc() / 300.0, (double)g_pd_tk1 * 1000.0 / tkf_uc() / 300.0, 10);
+            g_pd_writes = 0; g_pd_tk0 = g_pd_tk1 = 0;
             memset(g_dp, 0, sizeof g_dp); memset(g_rsx, 0, sizeof g_rsx); memset(g_vtc, 0, sizeof g_vtc); { void nvn_front_texprot_report(void); nvn_front_texprot_report(); } g_dp_n = 0;
         }
         RPT_CK(4783);
