@@ -402,6 +402,7 @@ static int oq_event(int kind, uint64_t addr, uint64_t ts) {      /* 0 = not take
     OqEv *e = &g_oq[si].ev[g_oq[si].nev++]; e->kind = (uint8_t)kind; e->q = 0; e->addr = addr; e->ts = ts;
     return 1;
 }
+static void dsh_reset(void);                       /* the dynamic-state shadow (set_dynamic_state) */
 static void wb_record(void); static void wb_collect_slot(int si);      /* E026: linear render targets written back to guest memory */
 static Tex *g_wb_tgt[8]; static int g_wb_ntgt, g_wb_on = -1; static LONG64 g_wb_n, g_wb_bytes, g_wb_skip;
 static int g_wb_split; static LONG64 g_wb_splits;      /* E055 (SPLAT_SYNC_LAG bit 32): a pass with write-backs ended: submit before the next pass */
@@ -561,6 +562,7 @@ static void cmd_begin(void) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKC(vkResetCommandBuffer(s->cmd, 0));
     VKC(vkBeginCommandBuffer(s->cmd, &bi));
+    dsh_reset();
     R.cmd = s->cmd; R.recording = 1; R.in_pass = 0; R.pipe_bound = NULL; R.dyn_dirty = R.vi_dirty = 1;
     if (g_ts_on < 0) {
         g_ts_on = getenv("SSBU_VK_GPUTIME") && atoi(getenv("SSBU_VK_GPUTIME")) && V.props.limits.timestampComputeAndGraphics;
@@ -2479,6 +2481,26 @@ static void rs_rect(int *x, int *y, int *w, int *h) {
     int x1 = (int)ceilf((float)(*x + *w) * R.pass_sx - 0.001f), y1 = (int)ceilf((float)(*y + *h) * R.pass_sy - 0.001f);
     *x = x0; *y = y0; *w = x1 > x0 ? x1 - x0 : 0; *h = y1 > y0 ? y1 - y0 : 0;
 }
+/* 2026-12-14 (PERF_PLAN step 2c, AMD integrated GPU draw-bound at ~9 us of GPU per draw): the dynamic state is sent only
+ * when its value differs from what this command buffer already holds. Before, any change of the game's state re-sent the
+ * whole group (~22 calls; 8 more for the blend group) and topology + primitive restart went out with every draw; AMD turns
+ * redundant state writes into register writes / context rolls. The shadow is forgotten (dsh_reset) wherever something else
+ * could have changed the GPU state: a new command buffer, our own pipelines with static state (utility draw, menu).
+ * SPLAT_DYN_SHADOW=0: every value sent as before. */
+static struct {
+    uint64_t have;                                  /* bit per field: its value below is what the command buffer holds */
+    VkViewport vp; VkRect2D sc; float lw, db[3], bc[4]; uint32_t scm[2], swm[2], sref[2], cull, ff, dte, dwe, dco, ste, sop[2][4], dbe, rd, topo, pre;
+    VkBool32 en[8]; VkColorBlendEquationEXT eq[8]; VkColorComponentFlags wm[8]; uint32_t pm, a2c, smask[2], dclamp;
+} g_dsh;
+static int g_dsh_on = -1; static LONG64 g_dsh_sent, g_dsh_kept;
+static void dsh_reset(void) { g_dsh.have = 0; }
+static int dsh_on(void) { if (g_dsh_on < 0) { const char *e = getenv("SPLAT_DYN_SHADOW"); g_dsh_on = !(e && *e == '0'); } return g_dsh_on; }
+/* DSH(bit, field, value, call): the call is made when the field is unknown or holds another value */
+#define DSH(bit, field, val, call) do { __typeof__(g_dsh.field) v_ = (val); \
+        if (!dsh_on() || !(g_dsh.have >> (bit) & 1) || memcmp(&g_dsh.field, &v_, sizeof v_)) { call; memcpy(&g_dsh.field, &v_, sizeof v_); g_dsh.have |= 1ull << (bit); g_dsh_sent++; } else g_dsh_kept++; } while (0)
+/* DSHA: the same for an array field; ptr points to as many bytes as the field has */
+#define DSHA(bit, field, ptr, call) do { \
+        if (!dsh_on() || !(g_dsh.have >> (bit) & 1) || memcmp(&g_dsh.field, (ptr), sizeof g_dsh.field)) { call; memcpy(&g_dsh.field, (ptr), sizeof g_dsh.field); g_dsh.have |= 1ull << (bit); g_dsh_sent++; } else g_dsh_kept++; } while (0)
 static void set_dynamic_state(void) {
     VkViewport vp;
     VkRect2D sc;
@@ -2487,49 +2509,57 @@ static void set_dynamic_state(void) {
     if (R.pass_rs && R.have_viewport) { x *= R.pass_sx; w *= R.pass_sx; y *= R.pass_sy; h *= R.pass_sy; }      /* track O: the game's rectangle on the scaled image */
     vp.x = x; vp.y = y + h; vp.width = w; vp.height = -h; vp.minDepth = R.drange[0]; vp.maxDepth = R.drange[1];      /* NVN upper-left origin: clip y = +1 is row y (design, section 3) */
     if (vp.minDepth < 0) vp.minDepth = 0; if (vp.maxDepth > 1) vp.maxDepth = 1;
-    vkCmdSetViewport(R.cmd, 0, 1, &vp);
+    DSH(0, vp, vp, vkCmdSetViewport(R.cmd, 0, 1, &vp));
     int sx = R.have_scissor ? R.scissor[0] : 0, sy = R.have_scissor ? R.scissor[1] : 0, sw = R.have_scissor ? R.scissor[2] : R.pass_w, sh = R.have_scissor ? R.scissor[3] : R.pass_h;
     if (R.pass_rs && R.have_scissor) rs_rect(&sx, &sy, &sw, &sh);
     if (sx < 0) { sw += sx; sx = 0; } if (sy < 0) { sh += sy; sy = 0; }
     if (sx > R.pass_w) sx = R.pass_w; if (sy > R.pass_h) sy = R.pass_h;
     if (sw > R.pass_w - sx) sw = R.pass_w - sx; if (sh > R.pass_h - sy) sh = R.pass_h - sy;
     sc.offset.x = sx; sc.offset.y = sy; sc.extent.width = (uint32_t)(sw > 0 ? sw : 0); sc.extent.height = (uint32_t)(sh > 0 ? sh : 0);
-    vkCmdSetScissor(R.cmd, 0, 1, &sc);
-    if (R.pass_rs && D.f2.features.wideLines) { float lw = R.line_width * R.pass_sx; vkCmdSetLineWidth(R.cmd, lw < V.props.limits.lineWidthRange[0] ? V.props.limits.lineWidthRange[0] : lw); } else
-    vkCmdSetLineWidth(R.cmd, D.f2.features.wideLines ? R.line_width : 1.0f);
-    vkCmdSetDepthBias(R.cmd, R.polyoff[1], D.f2.features.depthBiasClamp ? R.polyoff[2] : 0.0f, R.polyoff[0]);
-    vkCmdSetBlendConstants(R.cmd, R.blendc);
-    vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.svmask[0]); vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.svmask[1]);
-    vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.swmask[0]); vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.swmask[1]);
-    vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.sref[0]); vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.sref[1]);
-    vkCmdSetCullMode(R.cmd, R.poly[0] & 3);
-    vkCmdSetFrontFace(R.cmd, R.poly[1] ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-    {   /* session 13, TEST ONLY (the missing stage pieces on zelda_temple): SSBU_VK_TEST bits: 1 no culling, 2 depth clamp always on, 4 no depth bias */
-        static int tst = -1;
-        if (tst < 0) tst = getenv("SSBU_VK_TEST") ? atoi(getenv("SSBU_VK_TEST")) : 0;
-        if (tst & 1) vkCmdSetCullMode(R.cmd, VK_CULL_MODE_NONE);
-        if (tst & 4) vkCmdSetDepthBias(R.cmd, 0, 0, 0);
+    DSH(1, sc, sc, vkCmdSetScissor(R.cmd, 0, 1, &sc));
+    {   float lw = D.f2.features.wideLines ? R.line_width : 1.0f;
+        if (R.pass_rs && D.f2.features.wideLines) { lw = R.line_width * R.pass_sx; if (lw < V.props.limits.lineWidthRange[0]) lw = V.props.limits.lineWidthRange[0]; }
+        DSH(2, lw, lw, vkCmdSetLineWidth(R.cmd, lw)); }
+    {   static int tst = -1;      /* session 13, TEST ONLY (the missing stage pieces on zelda_temple): SSBU_VK_TEST bits: 1 no culling, 2 depth clamp always on, 4 no depth bias */
+        if (tst < 0) { tst = getenv("SSBU_VK_TEST") ? atoi(getenv("SSBU_VK_TEST")) : 0; if (tst & 5) g_dsh_on = 0; }
         g_vk_test = tst;
     }
-    vkCmdSetDepthTestEnable(R.cmd, d & 1); vkCmdSetDepthWriteEnable(R.cmd, (d >> 1) & 1);
+    {   float db[3] = {R.polyoff[1], D.f2.features.depthBiasClamp ? R.polyoff[2] : 0.0f, R.polyoff[0]};
+        if (g_vk_test & 4) db[0] = db[1] = db[2] = 0;
+        DSHA(3, db, db, vkCmdSetDepthBias(R.cmd, db[0], db[1], db[2])); }
+    DSHA(4, bc, R.blendc, vkCmdSetBlendConstants(R.cmd, R.blendc));
+    DSH(5, scm[0], (uint32_t)R.svmask[0], vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.svmask[0]));
+    DSH(6, scm[1], (uint32_t)R.svmask[1], vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.svmask[1]));
+    DSH(7, swm[0], (uint32_t)R.swmask[0], vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.swmask[0]));
+    DSH(8, swm[1], (uint32_t)R.swmask[1], vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.swmask[1]));
+    DSH(9, sref[0], (uint32_t)R.sref[0], vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.sref[0]));
+    DSH(10, sref[1], (uint32_t)R.sref[1], vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.sref[1]));
+    {   uint32_t cm = (g_vk_test & 1) ? VK_CULL_MODE_NONE : (uint32_t)(R.poly[0] & 3);
+        DSH(11, cull, cm, vkCmdSetCullMode(R.cmd, cm)); }
+    {   uint32_t ff = R.poly[1] ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        DSH(12, ff, ff, vkCmdSetFrontFace(R.cmd, (VkFrontFace)ff)); }
+    DSH(13, dte, (uint32_t)(d & 1), vkCmdSetDepthTestEnable(R.cmd, d & 1));
+    DSH(14, dwe, (uint32_t)((d >> 1) & 1), vkCmdSetDepthWriteEnable(R.cmd, (d >> 1) & 1));
     { unsigned f = (unsigned)(d >> 4) & 15; VkCompareOp op = (VkCompareOp)(f >= 1 && f <= 8 ? f - 1 : 7);
       if ((g_vk_test & 32) && op == VK_COMPARE_OP_EQUAL) op = VK_COMPARE_OP_ALWAYS;      /* session 14, TEST: SSBU_VK_TEST bit 32: a depth test "equal" passes always (is the missing wall an equal-depth pass after a depth pre-pass?) */
       if ((g_vk_test & 128) && op == VK_COMPARE_OP_EQUAL) op = VK_COMPARE_OP_LESS_OR_EQUAL;      /* round 17, TEST: bit 128 / 256: "equal" becomes less-or-equal / greater-or-equal */
       if ((g_vk_test & 256) && op == VK_COMPARE_OP_EQUAL) op = VK_COMPARE_OP_GREATER_OR_EQUAL;
       if ((g_vk_test & 64) && (d & 1)) { static LONG64 n[8]; if (n[op & 7]++ == 0) printf("nvn_vk: TEST: depth compare op %d in use (0 never, 1 less, 2 equal, 3 less-or-equal, 4 greater, 5 not equal, 6 greater-or-equal, 7 always), depth write %d\n", (int)op, (int)((d >> 1) & 1)); }
-      vkCmdSetDepthCompareOp(R.cmd, op); }
-    vkCmdSetStencilTestEnable(R.cmd, (d >> 2) & 1);
+      DSH(15, dco, (uint32_t)op, vkCmdSetDepthCompareOp(R.cmd, op)); }
+    DSH(16, ste, (uint32_t)((d >> 2) & 1), vkCmdSetStencilTestEnable(R.cmd, (d >> 2) & 1));
     {   static const uint8_t op[9] = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_INCREMENT_AND_CLAMP, VK_STENCIL_OP_DECREMENT_AND_CLAMP, VK_STENCIL_OP_INVERT,
                                       VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP};
 #define SOP(sh) ((VkStencilOp)op[((d >> (sh)) & 15) < 9 ? ((d >> (sh)) & 15) : 1])
 #define SFN(sh) ((VkCompareOp)((((d >> (sh)) & 15) >= 1 && ((d >> (sh)) & 15) <= 8) ? ((d >> (sh)) & 15) - 1 : 7))
-        vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_BIT, SOP(16), SOP(24), SOP(20), SFN(8));       /* (fail, pass, depth fail, compare); NVN order: stencil fail, depth fail, depth pass */
-        vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_BACK_BIT, SOP(28), SOP(36), SOP(32), SFN(12));
+        uint32_t f4[4] = {SOP(16), SOP(24), SOP(20), SFN(8)}, b4[4] = {SOP(28), SOP(36), SOP(32), SFN(12)};      /* (fail, pass, depth fail, compare); NVN order: stencil fail, depth fail, depth pass */
+        DSHA(17, sop[0], f4, vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (VkStencilOp)f4[0], (VkStencilOp)f4[1], (VkStencilOp)f4[2], (VkCompareOp)f4[3]));
+        DSHA(18, sop[1], b4, vkCmdSetStencilOp(R.cmd, VK_STENCIL_FACE_BACK_BIT, (VkStencilOp)b4[0], (VkStencilOp)b4[1], (VkStencilOp)b4[2], (VkCompareOp)b4[3]));
 #undef SOP
 #undef SFN
     }
-    vkCmdSetDepthBiasEnable(R.cmd, (R.poly[3] >> (R.poly[2] < 3 ? R.poly[2] : 2)) & 1);          /* offset enable bits: point, line, fill; the polygon mode picks one */
-    vkCmdSetRasterizerDiscardEnable(R.cmd, R.rast_discard);
+    {   uint32_t be = (R.poly[3] >> (R.poly[2] < 3 ? R.poly[2] : 2)) & 1;          /* offset enable bits: point, line, fill; the polygon mode picks one */
+        DSH(19, dbe, be, vkCmdSetDepthBiasEnable(R.cmd, be)); }
+    DSH(20, rd, (uint32_t)R.rast_discard, vkCmdSetRasterizerDiscardEnable(R.cmd, R.rast_discard));
 }
 static int have_targets_live(void) { return R.in_pass || R.have_targets; }
 /* Session 4: the state that left the pipeline key (VK_EXT_extended_dynamic_state3). Set after a pipeline is bound, whenever
@@ -2545,13 +2575,16 @@ static void set_dynamic_state3(int samples) {
         eq[i].srcColorBlendFactor = blend_factor(b[0]); eq[i].dstColorBlendFactor = blend_factor(b[1]); eq[i].colorBlendOp = blend_op(b[4]);
         eq[i].srcAlphaBlendFactor = blend_factor(b[2]); eq[i].dstAlphaBlendFactor = blend_factor(b[3]); eq[i].alphaBlendOp = blend_op(b[5]);
     }
-    vkCmdSetColorBlendEnableEXT(R.cmd, 0, n, en);
-    vkCmdSetColorBlendEquationEXT(R.cmd, 0, n, eq);
-    vkCmdSetColorWriteMaskEXT(R.cmd, 0, n, wm);
-    vkCmdSetPolygonModeEXT(R.cmd, R.poly[2] == 0 ? VK_POLYGON_MODE_POINT : R.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
-    vkCmdSetAlphaToCoverageEnableEXT(R.cmd, R.ms[1] != 0);
-    { VkSampleMask m = R.sample_mask; vkCmdSetSampleMaskEXT(R.cmd, (VkSampleCountFlagBits)(samples ? samples : 1), &m); }
-    if (D.f2.features.depthClamp) vkCmdSetDepthClampEnableEXT(R.cmd, R.depth_clamp != 0 || (g_vk_test & 2));
+    for (uint32_t i = n; i < 8; i++) { en[i] = 0; wm[i] = 0; memset(&eq[i], 0, sizeof eq[i]); }      /* (unused slots: not sent; zeroed for the compare) */
+    DSHA(21, en, en, vkCmdSetColorBlendEnableEXT(R.cmd, 0, n, en));
+    DSHA(22, eq, eq, vkCmdSetColorBlendEquationEXT(R.cmd, 0, n, eq));
+    DSHA(23, wm, wm, vkCmdSetColorWriteMaskEXT(R.cmd, 0, n, wm));
+    {   uint32_t pm = R.poly[2] == 0 ? VK_POLYGON_MODE_POINT : R.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+        DSH(24, pm, pm, vkCmdSetPolygonModeEXT(R.cmd, (VkPolygonMode)pm)); }
+    DSH(25, a2c, (uint32_t)(R.ms[1] != 0), vkCmdSetAlphaToCoverageEnableEXT(R.cmd, R.ms[1] != 0));
+    {   VkSampleMask m = R.sample_mask; uint32_t sm[2] = {(uint32_t)(samples ? samples : 1), m};
+        DSHA(26, smask, sm, vkCmdSetSampleMaskEXT(R.cmd, (VkSampleCountFlagBits)sm[0], &m)); }
+    if (D.f2.features.depthClamp) { uint32_t dc = R.depth_clamp != 0 || (g_vk_test & 2); DSH(27, dclamp, dc, vkCmdSetDepthClampEnableEXT(R.cmd, dc)); }
     R.dyn3_samples = samples;
 }
 
@@ -3608,8 +3641,9 @@ static int draw_prepare(unsigned prim) {
     if (R.pipe_bound != p) { vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p); R.pipe_bound = p; }
     if (R.dyn_dirty) { set_dynamic_state(); R.dyn_dirty = 0; }
     if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
-    vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]);
-    vkCmdSetPrimitiveRestartEnable(R.cmd, R.restart && ((D.has_plr && !(g_vk_test & 16)) || prim == 3 || prim == 5 || prim == 6));      /* SSBU_VK_TEST bit 16 (session 14, test): no restart in list topologies */
+    DSH(28, topo, (uint32_t)topo[prim], vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]));
+    {   uint32_t pr = R.restart && ((D.has_plr && !(g_vk_test & 16)) || prim == 3 || prim == 5 || prim == 6);
+        DSH(29, pre, pr, vkCmdSetPrimitiveRestartEnable(R.cmd, pr)); }      /* SSBU_VK_TEST bit 16 (session 14, test): no restart in list topologies */
     { LONG64 n_ = tk(); g_dp[2] += n_ - dp_t; dp_t = n_; }
     /* 4. vertex input */
     {
@@ -3832,7 +3866,7 @@ static void stencil_clear_masked(uint32_t mask, uint32_t value, int sx, int sy, 
     if (D.has_vids)                                /* without it the pipeline has no vertex input (layout number 0 / an all-zero layout in the key) */
     vkCmdSetVertexInputEXT(R.cmd, 0, NULL, 0, NULL);
     vkCmdDraw(R.cmd, 3, 1, 0, 0);
-    R.pipe_bound = NULL; R.dyn_dirty = 1;
+    R.pipe_bound = NULL; R.dyn_dirty = 1; dsh_reset();
 }
 
 /* ---------------------------------------------------------------- copies */
@@ -5794,7 +5828,7 @@ swap: ;
         RPT_CK(4788);
         if (g_tl_n) {
             double q = 1000.0 / (double)fq.QuadPart / (double)g_tl_n;
-            printf("nvn_vk_arena: descriptor arenas: %lld advances, %lld waits for the GPU so far; sets made %lld, reused %lld; cache dropped by image destroys %lld, cache full %lld; texture-set misses: new %lld, collision %lld; buffer sets %lld\n", (long long)g_ar_advances, (long long)g_ar_waits, (long long)R.sets, (long long)R.sets_reused, (long long)g_ar_vtdrop, (long long)g_ar_full, (long long)g_tset_miss_kind[0], (long long)g_tset_miss_kind[1], (long long)g_tset_miss_kind[2]);
+            printf("nvn_vk_arena: descriptor arenas: %lld advances, %lld waits for the GPU so far; sets made %lld, reused %lld; cache dropped by image destroys %lld, cache full %lld; texture-set misses: new %lld, collision %lld; buffer sets %lld; dynamic state calls sent %lld, left out (same value) %lld\n", (long long)g_ar_advances, (long long)g_ar_waits, (long long)R.sets, (long long)R.sets_reused, (long long)g_ar_vtdrop, (long long)g_ar_full, (long long)g_tset_miss_kind[0], (long long)g_tset_miss_kind[1], (long long)g_tset_miss_kind[2], (long long)g_dsh_sent, (long long)g_dsh_kept);
             printf("nvn_vk_timeline: frames %lld..%lld, %lld frames with fighters, ms after the start of the batch replay: first submission to the GPU %.2f, last (the frame is complete on the GPU's queue) %.2f, present job begins %.2f | per frame %.2f submissions between passes (SSBU_VK_SPLIT=%d) | the game's fence waits that had to wait: %.2f per frame, %.2f ms each, ending %.2f ms after the batch start\n",
                    (long long)frame - 300, (long long)frame, (long long)g_tl_n, (double)g_tl_sum[0] * q, (double)g_tl_sum[1] * q, (double)g_tl_sum[2] * q, (double)g_splits / (double)g_tl_n, g_split,
                    (double)g_tl_sum[3] / (double)g_tl_n, g_tl_sum[3] ? (double)g_tl_sum[4] * 1000.0 / (double)fq.QuadPart / (double)g_tl_sum[3] : 0.0, g_tl_sum[3] ? (double)g_tl_sum[5] * 1000.0 / (double)fq.QuadPart / (double)g_tl_sum[3] : 0.0);
