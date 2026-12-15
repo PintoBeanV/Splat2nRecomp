@@ -1196,7 +1196,8 @@ static LONG64 g_bi[5]; static int g_bi_on;         /* splat_bigtime (SPLAT_UNCOM
  * 2 skipped: not block-compressed, 3 skipped: other rule (GPU-written, no memory, multisample), 4 read again (memory changed) */
 enum { UC_NEW, UC_PEND, UC_UNCOMP, UC_OTHER, UC_REREAD, UC_N };
 static struct { int n; LONG64 tk, bytes, age_min, age_max; } g_uc[UC_N];
-static int g_ta_npend;                             /* tex_ahead's pending list length after its last run */
+static volatile LONG g_load_hold;                  /* 2026-12-15: a game holds ITS loading screen for our work (nvn_vk_load_hold): every frame counts as loading for tex_ahead */
+static int g_ta_npend, g_ta_ready;                 /* ready: kept only for age or budget (tex_ahead WILL take them; nvn_vk_load_work) */                             /* tex_ahead's pending list length after its last run */
 static struct { int n; LONG64 tk, bytes, age_min, age_max; } g_uc_dip[UC_N];      /* g_uc of the frame just ended (the dip report) */
 static const char *const k_uc_name[UC_N] = {"new", "pending", "not-compressed", "other-rule", "re-read"};
 static long long uc_nonzero(Tex *t) {      /* SPLAT_UNCOMPLOG: 8-byte words of the texture's memory that are not zero */
@@ -1389,25 +1390,25 @@ static void tex_ahead(LONG64 frame) {
         pend[npend++] = t;
     }
     seen_head = head;
-    if (!npend) { g_ta_npend = 0; return; }
+    if (!npend) { g_ta_npend = 0; g_ta_ready = 0; return; }
     int fr = fight_recent();
     /* 2026-11-29 (run 5 + boot check, splat_spiketex): the list held ~2,000 records and 4 ms a frame did not drain it, so a new
      * area's textures were still 'pending' (seen up to 195 frames earlier) at their first draw: 100-200 ms dips after each
      * area appeared. A loading screen (at most 60 draws) now gets SPLAT_TEXAHEAD_LOAD_MS (default 25; ~30 fps loading) */
     static int load_ms = -1; if (load_ms < 0) { const char *e = getenv("SPLAT_TEXAHEAD_LOAD_MS"); load_ms = e ? atoi(e) : 25; if (load_ms < 1) load_ms = 1; }
-    int loading = R.frame_draws <= 60;
+    int loading = R.frame_draws <= 60 || g_load_hold;
     LONG64 t0 = tk(), budget = fq * (loading ? load_ms : fr ? 1 : 4) / 1000;
     int pending = 0, taken = 0;
     g_ta_inside = 1;
-    int keep = 0;
+    int keep = 0, ready = 0;
     for (int i = 0; i < npend; i++) {
         Tex *t = pend[i];
         Fmt f;
 #define TA_KEEP { pend[keep++] = t; pending++; continue; }
         if (t->ahead_seen < 0) continue;
         if (t->vk || t->dead) { t->ahead_seen = -1; continue; }
-        if (!t->ahead_seen) { t->ahead_seen = frame + 1; TA_KEEP }
-        if (frame + 1 - t->ahead_seen < 2) TA_KEEP
+        if (!t->ahead_seen) { t->ahead_seen = frame + 1; ready++; TA_KEEP }
+        if (frame + 1 - t->ahead_seen < 2) { ready++; TA_KEEP }
         /* 2026-12-12 (A04's worst frame, 347 ms: a 4096x4096 8-byte texture, 128 MB, CPU-filled during the loading, read at
          * its first draw): while a LOADING screen shows, uncompressed textures are taken too when they cannot be render
          * targets (NVN flags without display 0x1, image 0x4, compressible 0x8, linear render target 0x40, zcull 0x80).
@@ -1416,7 +1417,7 @@ static void tex_ahead(LONG64 frame) {
         int uc_ok = uc_on && loading && !(t->b.flags & 0xCD) && t->b.target != 2;
         if (t->gpu_written || (!t->mem && !t->b.packaged) || t->b.samples > 1 || t->b.width <= 0 || t->b.height <= 0 || !nvn_front_fmt(t->b.format, &f)) { t->ahead_seen = -1; continue; }
         if (f.kind != 4) { if (!uc_ok) { if (!uc_on || (t->b.flags & 0xCD)) t->ahead_seen = -1; else TA_KEEP } }
-        if (taken && tk() - t0 > budget) TA_KEEP
+        if (taken && tk() - t0 > budget) { ready++; TA_KEEP }
         if (fr && !loading) {          /* 2026-11-29: a loading screen takes anything */
             /* in and around a fight (a frame of the last 600 had fighters) only what is certainly cheap: at most 512 KB, no
              * decoding on the CPU, no wrap of the stream ring (a wrap waits for the GPU). Measured without this rule (runs s8b
@@ -1434,7 +1435,7 @@ static void tex_ahead(LONG64 frame) {
         g_ta_n++; g_ta_bytes += R.upload_bytes - b0;
 #undef TA_KEEP
     }
-    npend = keep; g_ta_npend = npend;
+    npend = keep; g_ta_npend = npend; g_ta_ready = ready;
     g_ta_inside = 0;
     LONG64 d = tk() - t0;
     g_ta_tk += d; if (d > g_ta_max_tk) g_ta_max_tk = d;
@@ -6279,4 +6280,21 @@ static void vkd_shutdown(void) {
     R.ring = NULL;
     printf("nvn_vk: %lld uploads left out (all-zero memory over a freshly cleared image, %.1f MB; SPLAT_ZERO_SKIP=0 = off)\n", (long long)g_zero_skip_n, g_zero_skip_bytes / 1048576.0);
     printf("nvn_vk: drawing part shut down: %lld images, %lld pipelines, %lld shader modules, %d samplers destroyed; %lld bytes of block space lost to fragmentation records\n", (long long)R.images, (long long)R.pipelines, (long long)R.modules, g_nsmp, (long long)g_mem_leak);
+}
+
+/* 2026-12-15 (user: "extend the game's own loading screen to cover shader loading and other work"): the work the render
+ * side still has queued that a game could wait for while ITS loading screen stays up. Game-agnostic: the game decides
+ * where it waits (Splatoon 2: games/splat2/load_hold.c, the scene loader's "close the loading screen" call).
+ * Returns the number of pending items; tex / jobs (if not NULL) get the split: textures the ahead-of-use list still holds
+ * (made during loading frames, tex_ahead) and stage / pipeline jobs the shader workers still have (handed over by the
+ * game, not done). Read from any thread (counters only). */
+void nvn_vk_load_hold(int on) { InterlockedExchange(&g_load_hold, on ? 1 : 0); }      /* the game's loading screen is held: tex_ahead takes everything, 25 ms a frame */
+long long nvn_vk_load_taken(void) { return (long long)g_ta_n; }      /* textures tex_ahead has made so far (progress of a hold) */
+int nvn_vk_load_work(int *tex, int *jobs) {
+    int t = g_ta_ready > 0 ? g_ta_ready : 0;      /* only what tex_ahead will take (not kinds it keeps for later rules) */
+    LONG64 j = (g_jq_queued - g_jq_done) + (g_bq_queued - g_bq_done);
+    if (j < 0) j = 0;
+    if (tex) *tex = t;
+    if (jobs) *jobs = (int)j;
+    return t + (int)j;
 }
