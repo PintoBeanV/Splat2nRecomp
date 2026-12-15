@@ -509,6 +509,7 @@ static void slot_wait_(Slot *s, int line) {
 }
 #define slot_wait(s) slot_wait_((s), __LINE__)
 static void garbage_collect(void);
+static uint32_t g_rsm_gen = 1;                    /* resolve_sampler's memo generation (an image dropped: vt_destroy) */
 static uint32_t g_tset_gen = 1;                   /* the texture-set cache's generation: cached sets are reused while it stays */
 static int g_tset_used, g_tset_list_used;
 /* 2026-12-12 (Octo A04 frame rate): descriptor sets come from ARENAS that live a whole frame (not one command buffer), so
@@ -976,6 +977,7 @@ typedef struct { const uint8_t *mem; size_t size; int w, h, fmt, levels, target;
 static Gone g_gone[4096]; static unsigned g_ngone;
 static void vt_destroy(VTex *vt) {
     g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0; g_ar_vtdrop++;      /* (cached texture sets may name this image's views) */
+    g_rsm_gen++;                                   /* (and the sampler memo: resolve_sampler) */
     if (vt->t && nvn_front_tex_alive(vt->t) && vt->t->gpu_written && vt->t->mem) { Gone *g = &g_gone[g_ngone++ & 4095]; g->mem = vt->t->mem; g->size = vt->t->data_size; g->w = vt->t->b.width; g->h = vt->t->b.height;
         g->fmt = vt->t->b.format; g->levels = vt->t->b.levels; g->target = vt->t->b.target; g->frame = g_rframe; }
     vsh_remove(vt);
@@ -2389,10 +2391,44 @@ static VTex *depth_shadow(VTex *vt) {                  /* the copy of depth targ
 /* The image view and sampler of one declared sampler of stage s. May end the pass (upload, layout change). */
 static const uint8_t *g_skip_mem[40]; static int g_nskip_mem;      /* E039: targets of skipped draws (e037_skip_note) */
 static LONG64 g_rsx[4];      /* 2026-12-02: resolve_sampler split (nvn_vk_prep line): handle lookup, vt_get, view + layout, sampler */
+/* 2026-12-15 (PERF_PLAN step 1: ~7,000 sampler resolves per frame on A07, ~2.6 ms of the render thread): a memo per texture
+ * handle. A handle resolved before in the same batch (the texture's change check already done for this serial), with the
+ * pools unchanged since (nvn_front_pool_gen_ptr), no image dropped since (g_rsm_gen, vt_destroy), the image still in the
+ * layout the memo saw and not a bound target of the pass, gives the same view, layout and sampler again: no pool lookup,
+ * no change check, no view search, no sampler hash. Only plain sampled reads are kept (no depth copy, no feedback, no
+ * dummy). Off with diagnostics (passlog, device-loss markers); E039's skipped-draw targets take the slow path. SPLAT_RS_MEMO=0: off. */
+typedef struct { uint64_t nh; const void *tp, *sp; LONG64 pgen; uint32_t gen; int dim; Tex *t; VTex *vt; VkImageView view; VkImageLayout layout; VkSampler smp; } RsMemo;
+static RsMemo g_rsm[1024];
+static int g_rsm_on = -1;
+static LONG64 g_rsm_hit, g_rsm_miss;
+static const volatile LONG64 *g_rsm_pgen; static const uint32_t *g_rsm_serial;
 static void resolve_sampler(int s, VStage *v, int i) {
     if (g_psplit < 0) g_psplit = getenv("SPLAT_PREPSPLIT") && atoi(getenv("SPLAT_PREPSPLIT"));
+    if (g_rsm_on < 0) { const volatile LONG64 *nvn_front_pool_gen_ptr(void); const uint32_t *nvn_front_serial_ptr(void);
+        g_rsm_pgen = nvn_front_pool_gen_ptr(); g_rsm_serial = nvn_front_serial_ptr(); g_rsm_on = !(getenv("SPLAT_RS_MEMO") && *getenv("SPLAT_RS_MEMO") == '0'); }
     LONG64 rs_t = STK();
     unsigned u = v->smp[i].unit;
+    RsMemo *m = NULL; int cand = 0;      /* cand: this resolve is a plain sampled read (memo it) */
+    LONG64 pg0 = 0; uint32_t gen0 = 0;   /* the generations BEFORE the lookup (a change during it: not memoed as current) */
+    if (g_rsm_on && u < 32 && !D.has_ckpt && !g_szf_w && !splat_passlog_full()) {
+        uint64_t nh = R.nvn_tex[s][u];
+        m = &g_rsm[(unsigned)((nh ^ (nh >> 20) ^ (nh >> 37) ^ ((uintptr_t)R.tpool >> 6)) * 0x9E3779B1u) >> 22];
+        Tex *mt = m->t; VTex *mv = m->vt;
+        if (mt && m->nh == nh && m->tp == R.tpool && m->sp == R.spool && m->dim == v->smp[i].dim && m->gen == g_rsm_gen && m->pgen == *g_rsm_pgen &&
+            !mt->dead && mt->vk == mv && mt->checked == *g_rsm_serial && mv->layout == m->layout && R.depth.tex != mt) {
+            int attached = 0;
+            for (int k = 0; k < R.ncol; k++) attached |= R.col[k].tex == mt;
+            for (int k = 0; k < g_nskip_mem; k++) attached |= g_skip_mem[k] == mt->mem;      /* E039: the slow path notes who reads a skipped draw's target */
+            if (!attached) {
+                if (mt->b.height == 1 && mt->b.width <= 256 && mt->b.format == 0x2e) { g_tiny_draw = R.frame_draws; g_tiny_frame = g_rframe; }
+                g_dtex[g_ndtex].view = m->view; g_dtex[g_ndtex].smp = m->smp; g_dtex[g_ndtex].layout = m->layout;
+                g_ndtex++; g_rsm_hit++;
+                g_rsx[0] += STK() - rs_t;
+                return;
+            }
+        }
+        g_rsm_miss++; pg0 = *g_rsm_pgen; gen0 = g_rsm_gen;
+    }
     Tex *t = NULL;
     View view;
     SamplerParams sp;
@@ -2462,7 +2498,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
                     vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
                     g_fb_barriers++;
                 } }
-            else vt_layout(vt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            else { vt_layout(vt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); cand = 1; }
             g_dtex[g_ndtex].view = vt_view(vt, &e, dim, 0); g_dtex[g_ndtex].layout = vt->layout; if (di) di->dummy = 0;
         } else { static int n; R.dummy_kind++;
             if (n < 3) printf("nvn_vk: (detail of the next line) frame %lld, program #%d, texture format 0x%x, %d x %d x %d, %d levels, draws so far with a dummy for a view-kind mismatch: %lld\n", (long long)nvn_front_frame_next(), R.prog[s] ? R.prog[s]->serial : -1, t->b.format, t->b.width, t->b.height, t->b.depth, nvn_front_tex_levels(t), (long long)R.dummy_kind);
@@ -2470,7 +2506,12 @@ static void resolve_sampler(int s, VStage *v, int i) {
         { LONG64 n_ = STK(); g_rsx[2] += n_ - rs_t; rs_t = n_; }
         if (r & 2) g_dtex[g_ndtex].smp = sampler_get(&sp);
         g_rsx[3] += STK() - rs_t;
+        if (m && cand && t->vk == vt && vt->layout == g_dtex[g_ndtex].layout && t->checked == *g_rsm_serial) {      /* a plain sampled read: remember it */
+            m->nh = R.nvn_tex[s][u]; m->vt = vt; m->tp = R.tpool; m->sp = R.spool; m->pgen = pg0; m->gen = gen0; m->dim = dim; m->t = t;
+            m->view = g_dtex[g_ndtex].view; m->layout = g_dtex[g_ndtex].layout; m->smp = g_dtex[g_ndtex].smp;
+        } else if (m) m->t = NULL;
     }
+    else if (m) m->t = NULL;
     g_ndtex++;
 }
 static int have_targets_live(void);
@@ -5825,6 +5866,8 @@ swap: ;
         }        if (g_dp_n) {
             printf("nvn_vk_prep: frames %lld..%lld ms/frame: textures %.2f (handle %.2f, vt_get %.2f [check %.2f x%.0f, upload %.2f x%.1f], view+layout %.2f, sampler %.2f), buffers %.2f, pass+pipeline+state %.2f, vertex input %.2f, descriptors+push %.2f (%.1f draws/frame)%c",
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
+            if (g_rsm_hit + g_rsm_miss) printf("nvn_vk_rsm: frames %lld..%lld: sampler memo %.0f hits + %.0f misses per frame (%.0f %%)%c", (long long)frame - 300, (long long)frame, g_rsm_hit / 300.0, g_rsm_miss / 300.0, 100.0 * (double)g_rsm_hit / (double)(g_rsm_hit + g_rsm_miss), 10);
+            g_rsm_hit = g_rsm_miss = 0;
             memset(g_dp, 0, sizeof g_dp); memset(g_rsx, 0, sizeof g_rsx); memset(g_vtc, 0, sizeof g_vtc); { void nvn_front_texprot_report(void); nvn_front_texprot_report(); } g_dp_n = 0;
         }
         RPT_CK(4783);

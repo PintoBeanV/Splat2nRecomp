@@ -645,6 +645,7 @@ static size_t tex_storage_size2(const TexBuilder *b, size_t *data_size) {
 static size_t tex_storage_size(const TexBuilder *b) { return tex_storage_size2(b, NULL); }
 
 /* ---------------------------------------------------------------- textures on the render thread */
+static volatile LONG64 g_pool_gen;      /* (defined at nvn_front_pool_gen_ptr) */
 static uint32_t g_serial = 1;              /* one per submitted batch: texture memory is re-checked once per batch */
 static GLuint g_fbo_read, g_dummy_tex;
 static uint64_t g_dummy_handle;
@@ -4424,7 +4425,7 @@ static void smpb_reduction(Ctx *c) { SMP->reduction = (uint8_t)A1; }
 static void smp_initialize(Ctx *c) { memcpy(P(A0), P(A1), sizeof(SamplerParams)); RET(1); }
 static void spool_initialize(Ctx *c) {                 /* (pool, memoryPool, offset, numDescriptors) */
     SamplerPool *sp = hnew(A0, K_SPOOL, sizeof *sp);
-    sp->count = (int)A3 > 0 ? (int)A3 : 0; sp->mempool = A1; sp->offset = A2;
+    sp->count = (int)A3 > 0 ? (int)A3 : 0; sp->mempool = A1; sp->offset = A2; g_pool_gen++;
     sp->e = calloc((size_t)sp->count + 1, sizeof *sp->e);
     sp->used = calloc((size_t)sp->count + 1, 1);
     RET(1);
@@ -4433,7 +4434,7 @@ static void spool_initialize(Ctx *c) {                 /* (pool, memoryPool, off
  * the shooting range). Now the entry is posted in order behind the queued replays, as RegisterTexture (tpool_register).
  * SPLAT_SREG_SYNC=1: drain and write at once, as before. */
 typedef struct { SamplerPool *sp; uint32_t id; SamplerParams e; } SReg;
-static void job_spool_put(void *arg) { SReg *r = arg; AcquireSRWLockExclusive(&g_pool_lock); if ((int)r->id < r->sp->count) { r->sp->e[r->id] = r->e; r->sp->used[r->id] = 1; } ReleaseSRWLockExclusive(&g_pool_lock); }
+static void job_spool_put(void *arg) { SReg *r = arg; AcquireSRWLockExclusive(&g_pool_lock); if ((int)r->id < r->sp->count) { if (!r->sp->used[r->id] || memcmp(&r->sp->e[r->id], &r->e, sizeof r->e)) g_pool_gen++; r->sp->e[r->id] = r->e; r->sp->used[r->id] = 1; } ReleaseSRWLockExclusive(&g_pool_lock); }
 static void spool_register(Ctx *c) {                   /* (pool, id, sampler) or (pool, id, samplerBuilder): same contents */
     static int sreg_sync = -1;
     if (sreg_sync < 0) sreg_sync = getenv("SPLAT_SREG_SYNC") && atoi(getenv("SPLAT_SREG_SYNC"));
@@ -4443,6 +4444,7 @@ static void spool_register(Ctx *c) {                   /* (pool, id, sampler) or
     if (!sp || (uint32_t)A1 >= (uint32_t)sp->count || !A2) return;
     if (posted) { SReg r; r.sp = sp; r.id = (uint32_t)A1; memcpy(&r.e, P(A2), sizeof(SamplerParams)); gl_post(job_spool_put, &r, sizeof r); return; }
     AcquireSRWLockExclusive(&g_pool_lock);
+    if (!sp->used[(uint32_t)A1] || memcmp(&sp->e[(uint32_t)A1], P(A2), sizeof(SamplerParams))) g_pool_gen++;
     memcpy(&sp->e[(uint32_t)A1], P(A2), sizeof(SamplerParams));
     sp->used[(uint32_t)A1] = 1;
     ReleaseSRWLockExclusive(&g_pool_lock);
@@ -4666,7 +4668,7 @@ static void view_target(Ctx *c) { TV->target = (uint8_t)A1; TV->set |= 0xa0; }
 
 static void tpool_initialize(Ctx *c) {                 /* (pool, memoryPool, offset, numDescriptors) */
     TexPool *tp = hnew(A0, K_TPOOL, sizeof *tp);
-    tp->count = (int)A3 > 0 ? (int)A3 : 0; tp->mempool = A1; tp->offset = A2;
+    tp->count = (int)A3 > 0 ? (int)A3 : 0; tp->mempool = A1; tp->offset = A2; g_pool_gen++;
     tp->e = calloc((size_t)tp->count + 1, sizeof *tp->e);
     RET(1);
 }
@@ -4674,7 +4676,7 @@ static void tpool_initialize(Ctx *c) {                 /* (pool, memoryPool, off
  * shooting range). Now the new entry is posted in order behind the queued replays: they still see the old descriptor and
  * every later one the new, as the GPU would. SPLAT_TREG_SYNC=1: drain and write at once, as before. */
 typedef struct { TexPool *tp; uint32_t id; TexPoolEnt e; } TReg;
-static void job_tpool_put(void *arg) { TReg *r = arg; AcquireSRWLockExclusive(&g_pool_lock); if ((int)r->id < r->tp->count) r->tp->e[r->id] = r->e; ReleaseSRWLockExclusive(&g_pool_lock); }
+static void job_tpool_put(void *arg) { TReg *r = arg; AcquireSRWLockExclusive(&g_pool_lock); if ((int)r->id < r->tp->count) { if (memcmp(&r->tp->e[r->id], &r->e, sizeof r->e)) g_pool_gen++; r->tp->e[r->id] = r->e; } ReleaseSRWLockExclusive(&g_pool_lock); }
 static void tpool_register(Ctx *c) {                   /* (pool, id, texture, view) */
     static int treg_sync = -1;
     if (treg_sync < 0) treg_sync = getenv("SPLAT_TREG_SYNC") && atoi(getenv("SPLAT_TREG_SYNC"));
@@ -4697,6 +4699,7 @@ static void tpool_register(Ctx *c) {                   /* (pool, id, texture, vi
     }
     if (posted) { TReg r = {tp, (uint32_t)A1, e}; gl_post(job_tpool_put, &r, sizeof r); return; }
     AcquireSRWLockExclusive(&g_pool_lock);
+    if (memcmp(&tp->e[(uint32_t)A1], &e, sizeof e)) g_pool_gen++;
     tp->e[(uint32_t)A1] = e;
     ReleaseSRWLockExclusive(&g_pool_lock);
 }
@@ -5686,7 +5689,7 @@ static void spool_finalize(Ctx *c) {
     SamplerPool *sp = hobj(A0, K_SPOOL);
     if (!sp) return;
     AcquireSRWLockExclusive(&g_pool_lock);
-    sp->count = 0;                                      /* the record itself stays: recorded SetSamplerPool commands may still name it */
+    sp->count = 0; g_pool_gen++;                        /* the record itself stays: recorded SetSamplerPool commands may still name it */
     ReleaseSRWLockExclusive(&g_pool_lock);
     wr32(A0 + 8, 0);
     nvn_label_drop(A0);
@@ -5808,7 +5811,7 @@ static void tpool_finalize(Ctx *c) {
     TexPool *tp = hobj(A0, K_TPOOL);
     if (!tp) return;
     AcquireSRWLockExclusive(&g_pool_lock);
-    tp->count = 0;                                      /* the record itself stays: recorded SetTexturePool commands may still name it */
+    tp->count = 0; g_pool_gen++;                        /* the record itself stays: recorded SetTexturePool commands may still name it */
     ReleaseSRWLockExclusive(&g_pool_lock);
     wr32(A0 + 8, 0);
     nvn_label_drop(A0);
@@ -6035,6 +6038,10 @@ void nvn_front_batch_begin(void) {
     if (!per_frame || fr != last) { last = fr; g_serial++; }
 }
 void nvn_front_barrier_texmem(void) { g_serial++; }
+/* 2026-12-15 (PERF_PLAN step 1, the sampler memo in nvn_vk_draw.c resolve_sampler): the batch serial and a generation that goes
+ * up whenever a texture or sampler pool entry really changes (same-value registrations leave it), read without a call. */
+const volatile LONG64 *nvn_front_pool_gen_ptr(void) { return &g_pool_gen; }
+const uint32_t *nvn_front_serial_ptr(void) { return &g_serial; }
 /* 2026-11-29 (M003, games/splat2/prompt_font.c): game code that rewrites the texels of a texture the game made from a
  * file (the button-icon sheet when the player's device changes). Finds live textures of that size whose memory holds the
  * bytes (n bytes from the texture's start, or `skew` bytes before / after it), and marks one rewritten so it is uploaded
@@ -6387,7 +6394,7 @@ int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v
             static int said;
             if (said++ < 10) printf("nvn_gl: pool entry %u: finalized %dx%d format 0x%x texture replaced by the live one over the same memory\n", tid, d->b.width, d->b.height, d->b.format);
             AcquireSRWLockExclusive(&g_pool_lock);
-            if (tid < (uint32_t)tp->count && tp->e[tid].tex == d) tp->e[tid].tex = live;
+            if (tid < (uint32_t)tp->count && tp->e[tid].tex == d) { tp->e[tid].tex = live; g_pool_gen++; }
             ReleaseSRWLockExclusive(&g_pool_lock);
             *t = live;
         } else {      /* nothing over that memory now. 2026-11-26 (E016): KEEP the entry (the game re-makes some textures over
@@ -6395,7 +6402,7 @@ int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v
                        * every lit tutorial draw); remember the search and look again once a texture was made.
                        * SPLAT_POOL_FORGET=1: the old rule */
             AcquireSRWLockExclusive(&g_pool_lock);
-            if (tid < (uint32_t)tp->count && tp->e[tid].tex == d) { if (keep_ent) tp->e[tid].miss_gen = made + 1; else tp->e[tid].tex = NULL; }
+            if (tid < (uint32_t)tp->count && tp->e[tid].tex == d) { if (keep_ent) tp->e[tid].miss_gen = made + 1; else tp->e[tid].tex = NULL; g_pool_gen++; }
             ReleaseSRWLockExclusive(&g_pool_lock);
             static volatile LONG nmiss; if (keep_ent && InterlockedIncrement(&nmiss) <= 12) printf("nvn_gl: pool entry %u: finalized %dx%dx%d format 0x%x mem %p: no live texture over its memory yet (kept, searched again after the next texture is made)\n", tid, d->b.width, d->b.height, d->b.depth, d->b.format, (void *)d->mem);
         }
