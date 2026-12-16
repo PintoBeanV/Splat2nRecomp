@@ -168,6 +168,7 @@ int main(int argc, char **argv) {
     { void splat2_heap_fast_init(void); splat2_heap_fast_init(); }
     { void splat2_lookup_fast_init(void); splat2_lookup_fast_init(); }      /* a name lookup by list, native (lookup_fast.c, hub perf) */      /* the heap search behind every free, native (heap_fast.c, hub perf) */
     { void splat2_load_hold_init(void); splat2_load_hold_init(); }      /* the game's own loading screen kept while textures / shader jobs are pending (load_hold.c) */
+    { void splat2_yaz0_fast_init(void); splat2_yaz0_fast_init(); }      /* native Yaz0 decoder: loads (yaz0_fast.c) */
     { void splat2_campaign_init(void); splat2_campaign_init(); }        /* campaign kettle card (campaign.c) */
     { void splat2_ink_scan_init(void); splat2_ink_scan_init(); }
     { void splat2_prompt_font_init(void); splat2_prompt_font_init(); }   /* M003: the game's button prompts in the player's device (prompt_font.c) */
