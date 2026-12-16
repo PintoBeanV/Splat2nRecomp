@@ -4234,6 +4234,18 @@ static void wbg_release(int si, const uint8_t *p, uint64_t n) {   /* render thre
     ReleaseSRWLockExclusive(&g_wbg_lock);
 }
 static struct { int n; WbEv ev[WB_MAX]; } g_wb[NSLOT];
+/* 2026-12-16 step 5 diagnostic (SPLAT_WBLOG): does the GAME change a write-back target's memory between our collections? */
+#define WBD_N 64
+static struct { uint8_t *out; uint64_t n, h; float f[4]; } g_wbd[WBD_N]; static LONG64 g_wbd_same, g_wbd_changed;
+static uint64_t wbd_hash(const uint8_t *p, uint64_t n) { uint64_t h = 0xcbf29ce484222325ULL; for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ULL; return h; }
+static void wbd_check(void) {
+    for (int i = 0; i < WBD_N; i++) if (g_wbd[i].out) {
+        uint64_t h = wbd_hash(g_wbd[i].out, g_wbd[i].n);
+        if (h == g_wbd[i].h) g_wbd_same++;
+        else { const float *f = (const float *)g_wbd[i].out; if (g_wbd_changed++ < 12) printf("splat_wbd: frame %lld: target memory %p (%llu bytes) CHANGED by the game since our write-back: was %g %g %g %g now %g %g %g %g%c", (long long)g_cur_frame, (void *)g_wbd[i].out, (unsigned long long)g_wbd[i].n, g_wbd[i].f[0], g_wbd[i].f[1], g_wbd[i].f[2], g_wbd[i].f[3], f[0], f[1], f[2], f[3], 10); g_wbd[i].h = h; }
+    }
+    static LONG64 nc; if (++nc % 600 == 0) printf("splat_wbd: frame %lld: target memory unchanged %lld, changed by the game %lld%c", (long long)g_cur_frame, (long long)g_wbd_same, (long long)g_wbd_changed, 10);
+}
 static void wb_record(void) {
     int n = g_wb_ntgt; g_wb_ntgt = 0;
     int any = 0;
@@ -4289,6 +4301,10 @@ static void wb_collect_slot(int si) {             /* the fence of slot si has si
             else if (L->direct) memcpy(out, src, (size_t)L->size);
             else for (uint64_t y = 0; y < L->nrows; y++) memcpy(out + y * L->pitch, src + y * L->rowb, (size_t)L->rowb);
             g_wb_n++; g_wb_bytes += (LONG64)L->size;
+            { static int wl = -1; if (wl < 0) wl = getenv("SPLAT_WBLOG") ? atoi(getenv("SPLAT_WBLOG")) : 0;      /* 2026-12-16 step 5: which guest memory each write-back lands in, per frame */
+              if (wl > 0 && L->size <= 65536) { int k2 = -1; for (int q = 0; q < WBD_N; q++) { if (g_wbd[q].out == out) { k2 = q; break; } if (!g_wbd[q].out && k2 < 0) k2 = q; }
+                  if (k2 >= 0) { g_wbd[k2].out = out; g_wbd[k2].n = L->size; g_wbd[k2].h = wbd_hash(out, L->size); memcpy(g_wbd[k2].f, out, 16); } }
+              if (wl > 0) { static LONG64 nwl; if (nwl++ < wl) printf("splat_wblog: collected frame %lld slot %d serial %llu out %p %dx%d fmt 0x%x bytes %llu first %08x%c", (long long)g_cur_frame, si, (unsigned long long)R.slot[si].serial, (void *)out, e->w, e->h, e->fmt, (unsigned long long)L->size, *(const uint32_t *)src, 10); } }
             static int nlog;
             if (nlog < 6) { nlog++; printf("nvn_vk_rtwb: frame %lld: linear target %dx%d format 0x%x stride %lld written back to its guest memory (%llu bytes; first word %08x)\n",
                                        (long long)g_cur_frame, e->w, e->h, e->fmt, (long long)(alive ? t->b.stride : 0), (unsigned long long)L->size, *(const uint32_t *)src); fflush(stdout); }
@@ -5068,6 +5084,7 @@ static void vk_sync_wait(void *arg) {
     uint64_t want = (uint64_t)(uintptr_t)j->o->s;
     if (!want || !V.alive) { j->result = 3; return; }       /* never fenced */
     want--;
+    { static int wl = -1; if (wl < 0) wl = getenv("SPLAT_WBLOG") != NULL; if (wl) wbd_check(); }
     if (want <= R.done) { j->result = 0; return; }
     if (g_esync < 0) { const char *e = getenv("SPLAT_EARLY_SYNC"); g_esync = e && atoi(e); if (g_esync) { printf("splat_esync: on%c", 10); fflush(stdout); } }
     if (g_esync && !g_esync_server) {
