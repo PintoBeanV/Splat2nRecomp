@@ -411,7 +411,11 @@ static int g_wb_split; static LONG64 g_wb_splits;      /* E055 (SPLAT_SYNC_LAG b
 int nvn_sync_lag_bits(void);
 static int wb_bl_on(void);      /* E059: small block-linear targets (SPLAT_RTWB_BL=1) */
 static int wb_on(void) { if (g_wb_on < 0) { const char *e = getenv("SPLAT_RTWB"); g_wb_on = !(e && !atoi(e)); } return g_wb_on; }
-static void pass_end(void) { if (R.in_pass) { oq_end(); vkCmdEndRendering(R.cmd); R.in_pass = 0; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); blk_flush(); wb_record(); } }
+/* 2026-12-16 (Hero perf, SPLAT_PASSWHY=1): which call site ends small passes (w*h <= 16384), every 600 frames */
+static LONG64 g_pw_line[8192]; static int g_pw_on = -1;
+static void pass_end_(int line);
+#define pass_end() pass_end_(__LINE__)
+static void pass_end_(int line) { if (R.in_pass) { if (g_pw_on < 0) g_pw_on = getenv("SPLAT_PASSWHY") != NULL; if (g_pw_on && R.pass_w * R.pass_h <= 16384 && line < 8192) g_pw_line[line]++; oq_end(); vkCmdEndRendering(R.cmd); R.in_pass = 0; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); blk_flush(); wb_record(); } }
 static LONG64 g_tm[12];                          /* ticks: 0 wait for a submission, 1 copy-back, 2 dispatch, 3 batch replay, 4 present, 5 pipelines, 6 modules, 7 copy-back wait at batch start, 8 draw preparation */
 static LONG64 tk(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static double tkf_uc(void) { static double f; if (!f) { LARGE_INTEGER q; QueryPerformanceFrequency(&q); f = (double)q.QuadPart; } return f; }
@@ -4744,6 +4748,16 @@ static void exec(const Cmd *m, int depth) {
     case OP_TARGETS: {
         const TargetRef *col = (const TargetRef *)blob, *dep = col + 8;
         int n = (int)a[0] < 8 ? (int)a[0] : 8;
+        {   /* 2026-12-16 (Hero perf): the game sets the SAME targets again inside an open pass (~10 % of SetRenderTargets in Hero
+             * mission 1): with SPLAT_SAME_TARGETS=1 the pass stays open (each end + begin is a render-pass restart on the GPU). The targets' texture objects
+             * are compared too (a finalized one replaced at the same address is another target). */
+            static TargetRef last[9]; static int lastn = -1, on = -1; static LONG64 ns, nd;
+            if (on < 0) on = getenv("SPLAT_SAME_TARGETS") && *getenv("SPLAT_SAME_TARGETS") == '1';      /* OFF by default: A/B 2 pairs on Hero mission 1 within noise (GPU 14.2/14.9 vs 14.4/13.1 ms) */
+            int same = R.in_pass && lastn == n && !memcmp(last, col, sizeof(TargetRef) * 8) && !memcmp(&last[8], dep, sizeof(TargetRef));
+            if (g_pw_on > 0) { if (same) ns++; else nd++; if ((ns + nd) % 20000 == 0) printf("splat_passwhy: SetRenderTargets in a pass with the same targets %lld, different %lld%c", (long long)ns, (long long)nd, 10); }
+            memcpy(last, col, sizeof(TargetRef) * 8); memcpy(&last[8], dep, sizeof(TargetRef)); lastn = n;
+            if (same && on) break;
+        }
         pass_end();
         for (int i = 0; i < R.ncol; i++) if (R.col[i].tex && R.col[i].tex->vk) ((VTex *)R.col[i].tex->vk)->feedback = 0;
         if (R.depth.tex && R.depth.tex->vk) { ((VTex *)R.depth.tex->vk)->feedback = 0; ((VTex *)R.depth.tex->vk)->shadow_ok = 0; }
@@ -6002,6 +6016,9 @@ swap: ;
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
             if (g_rsm_hit + g_rsm_miss) printf("nvn_vk_rsm: frames %lld..%lld: sampler memo %.0f hits + %.0f misses per frame (%.0f %%)%c", (long long)frame - 300, (long long)frame, g_rsm_hit / 300.0, g_rsm_miss / 300.0, 100.0 * (double)g_rsm_hit / (double)(g_rsm_hit + g_rsm_miss), 10);
             g_rsm_hit = g_rsm_miss = 0;
+            if (g_pw_on > 0 && frame % 600 == 0) { char b[600]; int o = snprintf(b, sizeof b, "splat_passwhy: frames ..%lld: small passes ended at lines:", (long long)frame);
+                for (int k = 0; k < 6; k++) { int best = 0; for (int l = 1; l < 8192; l++) if (g_pw_line[l] > g_pw_line[best]) best = l; if (!g_pw_line[best]) break; o += snprintf(b + o, sizeof b - o, " %d x%lld", best, (long long)g_pw_line[best]); g_pw_line[best] = -g_pw_line[best]; }
+                for (int l = 0; l < 8192; l++) g_pw_line[l] = 0; printf("%s%c", b, 10); }
             if (g_ubo_trim > 0) printf("nvn_vk_ubo: frames %lld..%lld: uniform ranges trimmed to what the stage reads: %.0f per frame, %.2f MB per frame not copied; stages so far %lld (%lld from module time, %lld file scans; %.0f ms)%c", (long long)frame - 300, (long long)frame, g_ubo_trim_n / 300.0, (double)g_ubo_trim_saved / 300.0 / 1048576.0, (long long)g_cbn_scans, (long long)g_cbn_cached, (long long)g_cbn_fallback, (double)g_cbn_tk * 1000.0 / tkf_uc(), 10);
             g_ubo_trim_n = 0; g_ubo_trim_saved = 0;
             printf("nvn_vk_push: frames %lld..%lld: set-0 writes %.0f per frame; set 0 %.2f ms, set 1 %.2f ms per frame%c", (long long)frame - 300, (long long)frame, g_pd_writes / 300.0, (double)g_pd_tk0 * 1000.0 / tkf_uc() / 300.0, (double)g_pd_tk1 * 1000.0 / tkf_uc() / 300.0, 10);
