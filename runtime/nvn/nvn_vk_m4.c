@@ -123,6 +123,69 @@ static uint64_t ssrc_hb(const SSrc *o) {
     if ((o->stage == 0 || o->stage == 1) && ryu_wanted()) h = fnv(h, o->stage == 0 && !getenv("SPLAT_RYU_ATTRS_OLD") ? "ryu3" : "ryu2", 4);      /* ryu3 (2026-11-29, E035): vertex stages with typed integer inputs */      /* the shader helper's stages: records of their own (ryu2: DebugMode output; the optimised GLSL has float - bool errors) */
     return fnv(h, &ver, 4);
 }
+/* 2026-12-16 (ubo trim, PERF_PLAN step 6): what each storage-buffer binding of a SPIR-V module can read, worked out when the
+ * module is made (any thread, words already in memory) instead of at the stage's first draw (file read + scan on the render
+ * thread, ~0.4 ms a stage: up to ~100 ms in the first frames after a load). Per module: up to 32 (binding, bytes) pairs;
+ * bytes 0xffffffff = all of it (a computed index or another use). Kept in memory by SPIR-V hash. */
+#define SPN_SLOTS (1u << 15)
+typedef struct { uint64_t h; uint8_t n; uint8_t bd[32]; uint32_t need[32]; } SpvNeed;
+static SpvNeed *g_spn; static SRWLOCK g_spn_lock = SRWLOCK_INIT; static LONG64 g_spn_notes, g_spn_full;
+static void spv_need_scan(const uint32_t *w, size_t nw, SpvNeed *o) {
+    o->n = 0;
+    if (nw < 5 || w[0] != 0x07230203 || w[3] > (1u << 22)) { o->n = 255; return; }      /* 255: unknown (no trim) */
+    uint32_t bound = w[3];
+    int32_t *cval = malloc(sizeof *cval * bound); uint8_t *isc = calloc(bound, 1); int16_t *bix = malloc(sizeof *bix * bound);      /* variable id -> index in o */
+    int32_t maxi[32]; uint8_t full[32] = {0}, any[32] = {0};
+    if (!cval || !isc || !bix) { free(cval); free(isc); free(bix); o->n = 255; return; }
+    for (uint32_t i = 0; i < bound; i++) bix[i] = -1;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) break;
+        if (op == 43 && len == 4 && w[i + 2] < bound) { cval[w[i + 2]] = (int32_t)w[i + 3]; isc[w[i + 2]] = 1; }
+        if (op == 71 && len == 4 && w[i + 2] == 33 && w[i + 1] < bound && w[i + 3] < 256 && bix[w[i + 1]] < 0) {      /* OpDecorate id Binding b */
+            if (o->n >= 32) { free(cval); free(isc); free(bix); o->n = 255; return; }
+            bix[w[i + 1]] = o->n; o->bd[o->n] = (uint8_t)w[i + 3]; maxi[o->n] = -1; o->n++;
+        }
+        i += len;
+    }
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) break;
+        if (op == 5 || op == 6 || op == 15 || op == 59 || op == 71 || op == 72 || op == 332 || op == 5632 || op == 5633) { i += len; continue; }
+        if ((op == 65 || op == 66) && len >= 4 && w[i + 3] < bound && bix[w[i + 3]] >= 0) {
+            int n = bix[w[i + 3]];
+            any[n] = 1;
+            if (len == 6 && w[i + 4] < bound && w[i + 5] < bound && isc[w[i + 4]] && cval[w[i + 4]] == 0 && isc[w[i + 5]] && cval[w[i + 5]] >= 0) { if (cval[w[i + 5]] > maxi[n]) maxi[n] = cval[w[i + 5]]; }
+            else full[n] = 1;
+            for (uint32_t k = 4; k < len; k++) if (w[i + k] < bound && bix[w[i + k]] >= 0) full[bix[w[i + k]]] = 1;
+            i += len; continue;
+        }
+        for (uint32_t k = 1; k < len; k++) if (w[i + k] < bound && bix[w[i + k]] >= 0) { full[bix[w[i + k]]] = 1; any[bix[w[i + k]]] = 1; }
+        i += len;
+    }
+    for (int n = 0; n < o->n; n++) o->need[n] = full[n] ? 0xffffffffu : !any[n] ? 16u : ((uint32_t)(maxi[n] + 1) * 4u + 15u) & ~15u;
+    free(cval); free(isc); free(bix);
+}
+static void spv_need_note(uint64_t h, const uint32_t *w, size_t nw) {      /* any thread */
+    if (!h || (getenv("SPLAT_UBO_TRIM") && *getenv("SPLAT_UBO_TRIM") == '0')) return;
+    SpvNeed e; e.h = h; spv_need_scan(w, nw, &e);
+    AcquireSRWLockExclusive(&g_spn_lock);
+    if (!g_spn) g_spn = calloc(SPN_SLOTS, sizeof *g_spn);
+    if (g_spn && g_spn_notes < SPN_SLOTS * 3 / 4) {
+        unsigned k = (unsigned)(h * 0x9E3779B97F4A7C15ULL >> 49);
+        while (g_spn[k].h && g_spn[k].h != h) k = (k + 1) & (SPN_SLOTS - 1);
+        if (!g_spn[k].h) g_spn_notes++;
+        g_spn[k] = e;
+    } else g_spn_full++;
+    ReleaseSRWLockExclusive(&g_spn_lock);
+}
+static int spv_need_get(uint64_t h, SpvNeed *o) {      /* 1 = found */
+    int ok = 0;
+    AcquireSRWLockShared(&g_spn_lock);
+    if (g_spn && h) { unsigned k = (unsigned)(h * 0x9E3779B97F4A7C15ULL >> 49); while (g_spn[k].h && g_spn[k].h != h) k = (k + 1) & (SPN_SLOTS - 1); if (g_spn[k].h == h) { *o = g_spn[k]; ok = 1; } }
+    ReleaseSRWLockShared(&g_spn_lock);
+    return ok;
+}
 static VkShaderModule module_from_spv(uint64_t h) {              /* any thread; NULL when the file is not there */
     char path[128];
     VkShaderModule mod = NULL;
@@ -139,6 +202,7 @@ static VkShaderModule module_from_spv(uint64_t h) {              /* any thread; 
         VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = (size_t)n; ci.pCode = words;
         if (vkCreateShaderModule(V.device, &ci, NULL, &mod) != VK_SUCCESS) mod = NULL;
+        else spv_need_note(h, words, (size_t)n / 4);
         if (g_pw_profile) { g_pw_profile->module_ticks += tk() - pm; g_pw_profile->modules++; }
     } else if (g_pw_profile) { g_pw_profile->spv_ticks += tk() - pt; g_pw_profile->spvs++; }
     free(words); fclose(fp);
@@ -214,6 +278,7 @@ static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = count * 4; ci.pCode = words;
     VKC(vkCreateShaderModule(V.device, &ci, NULL, &mod));
+    spv_need_note(h, words, count);
     g_spirv_free(words);
     InterlockedIncrement64(&R.modules);
     return mod;

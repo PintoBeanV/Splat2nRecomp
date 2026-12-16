@@ -2598,52 +2598,30 @@ static int have_targets_live(void);
 static LONG64 g_pd_tk0, g_pd_tk1, g_pd_writes;
 static int g_ubo_trim = -1;
 static LONG64 g_cbn_scans, g_cbn_tk, g_ubo_trim_n, g_ubo_trim_saved;
-static void cbneed_scan(VStage *v, int s) {
+static LONG64 g_cbn_cached, g_cbn_fallback;
+static void cbneed_scan(VStage *v, int s) {      /* at the stage's first draw: from the module-time scan (spv_need_note), else the file */
     for (int n = 0; n < 18; n++) v->cbneed[n] = 0xffffffffu;
     v->cbneed_ok = 1;
     if (!v->spvh) return;
     LONG64 t0 = tk();
-    char path[200]; snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)v->spvh);
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return;
-    fseek(fp, 0, SEEK_END); long nb = ftell(fp); fseek(fp, 0, SEEK_SET);
-    uint32_t *w = nb > 20 && nb % 4 == 0 ? malloc((size_t)nb) : NULL;
-    size_t nw = w && fread(w, 1, (size_t)nb, fp) == (size_t)nb ? (size_t)nb / 4 : 0;
-    fclose(fp);
-    if (nw < 5 || w[0] != 0x07230203 || w[3] > (1u << 22)) { free(w); return; }
-    uint32_t bound = w[3];
-    int32_t *cval = malloc(sizeof *cval * bound); uint8_t *isc = calloc(bound, 1); int8_t *slot = malloc(bound);      /* constant values; buffer variable id -> slot n */
-    int32_t maxi[18]; uint8_t full[18] = {0}, any[18] = {0};
-    if (!cval || !isc || !slot) { free(w); free(cval); free(isc); free(slot); return; }
-    memset(slot, -1, bound);
-    for (int n = 0; n < 18; n++) maxi[n] = -1;
-    for (size_t i = 5; i < nw;) {      /* pass 1: integer constants, bindings of our buffers */
-        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
-        if (!len || i + len > nw) break;
-        if (op == 43 && len == 4 && w[i + 2] < bound) { cval[w[i + 2]] = (int32_t)w[i + 3]; isc[w[i + 2]] = 1; }      /* OpConstant (32-bit) */
-        if (op == 71 && len == 4 && w[i + 2] == 33 && w[i + 1] < bound) {      /* OpDecorate id Binding b */
-            uint32_t b = w[i + 3];
-            if (b > 40u * (unsigned)s && b < 40u * (unsigned)s + 18) slot[w[i + 1]] = (int8_t)(b - 40u * (unsigned)s);
-        }
-        i += len;
+    SpvNeed e;
+    if (spv_need_get(v->spvh, &e)) g_cbn_cached++;
+    else {      /* the module was made before this run's scan existed (another path): read and scan the file once */
+        char path[200]; snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)v->spvh);
+        FILE *fp = fopen(path, "rb");
+        if (!fp) return;
+        fseek(fp, 0, SEEK_END); long nb = ftell(fp); fseek(fp, 0, SEEK_SET);
+        uint32_t *w = nb > 20 && nb % 4 == 0 ? malloc((size_t)nb) : NULL;
+        size_t nw = w && fread(w, 1, (size_t)nb, fp) == (size_t)nb ? (size_t)nb / 4 : 0;
+        fclose(fp);
+        e.h = v->spvh; spv_need_scan(w, nw, &e); free(w);
+        g_cbn_fallback++;
     }
-    for (size_t i = 5; i < nw;) {      /* pass 2: every use of those buffers */
-        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
-        if (!len || i + len > nw) break;
-        if (op == 5 || op == 6 || op == 15 || op == 59 || op == 71 || op == 72 || op == 332 || op == 5632 || op == 5633) { i += len; continue; }      /* names, entry point, the variable itself, decorations */
-        if ((op == 65 || op == 66) && len >= 4 && w[i + 3] < bound && slot[w[i + 3]] >= 0) {      /* OpAccessChain / InBounds: type, result, base, indices */
-            int n = slot[w[i + 3]];
-            any[n] = 1;
-            if (len == 6 && w[i + 4] < bound && w[i + 5] < bound && isc[w[i + 4]] && cval[w[i + 4]] == 0 && isc[w[i + 5]] && cval[w[i + 5]] >= 0) { if (cval[w[i + 5]] > maxi[n]) maxi[n] = cval[w[i + 5]]; }
-            else full[n] = 1;
-            for (uint32_t k = 4; k < len; k++) if (w[i + k] < bound && slot[w[i + k]] >= 0) full[slot[w[i + k]]] = 1;
-            i += len; continue;
-        }
-        for (uint32_t k = 1; k < len; k++) if (w[i + k] < bound && slot[w[i + k]] >= 0) { full[slot[w[i + k]]] = 1; any[slot[w[i + k]]] = 1; }      /* any other use: all of it */
-        i += len;
+    if (e.n != 255) for (int n = 1; n < 18; n++) {
+        uint32_t need = 16u;      /* a binding the module does not declare: not read; the same number twice (another set): the larger */
+        for (int i = 0; i < e.n; i++) if (e.bd[i] == 40u * (unsigned)s + (unsigned)n && e.need[i] > need) need = e.need[i];
+        v->cbneed[n] = need;
     }
-    for (int n = 1; n < 18; n++) if (!full[n]) v->cbneed[n] = !any[n] ? 16u : ((uint32_t)(maxi[n] + 1) * 4u + 15u) & ~15u;
-    free(w); free(cval); free(isc); free(slot);
     g_cbn_scans++; g_cbn_tk += tk() - t0;
 }
 /* Track O: a rectangle of the game's pixels (scissor, clear) on the scaled images of the pass: every image pixel the
@@ -6024,7 +6002,7 @@ swap: ;
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
             if (g_rsm_hit + g_rsm_miss) printf("nvn_vk_rsm: frames %lld..%lld: sampler memo %.0f hits + %.0f misses per frame (%.0f %%)%c", (long long)frame - 300, (long long)frame, g_rsm_hit / 300.0, g_rsm_miss / 300.0, 100.0 * (double)g_rsm_hit / (double)(g_rsm_hit + g_rsm_miss), 10);
             g_rsm_hit = g_rsm_miss = 0;
-            if (g_ubo_trim > 0) printf("nvn_vk_ubo: frames %lld..%lld: uniform ranges trimmed to what the stage reads: %.0f per frame, %.2f MB per frame not copied; stage scans so far %lld (%.0f ms)%c", (long long)frame - 300, (long long)frame, g_ubo_trim_n / 300.0, (double)g_ubo_trim_saved / 300.0 / 1048576.0, (long long)g_cbn_scans, (double)g_cbn_tk * 1000.0 / tkf_uc(), 10);
+            if (g_ubo_trim > 0) printf("nvn_vk_ubo: frames %lld..%lld: uniform ranges trimmed to what the stage reads: %.0f per frame, %.2f MB per frame not copied; stages so far %lld (%lld from module time, %lld file scans; %.0f ms)%c", (long long)frame - 300, (long long)frame, g_ubo_trim_n / 300.0, (double)g_ubo_trim_saved / 300.0 / 1048576.0, (long long)g_cbn_scans, (long long)g_cbn_cached, (long long)g_cbn_fallback, (double)g_cbn_tk * 1000.0 / tkf_uc(), 10);
             g_ubo_trim_n = 0; g_ubo_trim_saved = 0;
             printf("nvn_vk_push: frames %lld..%lld: set-0 writes %.0f per frame; set 0 %.2f ms, set 1 %.2f ms per frame%c", (long long)frame - 300, (long long)frame, g_pd_writes / 300.0, (double)g_pd_tk0 * 1000.0 / tkf_uc() / 300.0, (double)g_pd_tk1 * 1000.0 / tkf_uc() / 300.0, 10);
             g_pd_writes = 0; g_pd_tk0 = g_pd_tk1 = 0;
