@@ -347,6 +347,7 @@ static void gw_report(double frames, double tick_ms) {
         if (n) printf(" [barrier at nvn_gl.c:%d %.2f (%.1f)]", g_gb[i].line, (double)tk * tick_ms / frames, (double)n / frames);
     }
     { extern volatile LONG64 g_sync_fast_n; LONG64 f = InterlockedExchange64(&g_sync_fast_n, 0); if (f) printf(" | SyncWaits answered without the queue %.1f/frame", (double)f / frames); }
+    { extern volatile LONG64 g_sync_ov_n; LONG64 f = InterlockedExchange64(&g_sync_ov_n, 0); if (f) printf(" | answered after the capture (overlap) %.1f/frame", (double)f / frames); }
     { extern volatile LONG64 g_retire_skip_n; LONG64 f = InterlockedExchange64(&g_retire_skip_n, 0); if (f) printf(" | memory retires without a wait %.1f/frame", (double)f / frames); }
     printf("%c", 10);
 }
@@ -5145,6 +5146,7 @@ void nvn_front_racechk(const uint64_t *handles, int count, int phase) {      /* 
 
 /* ---- queue and window */
 static void l1_pipe_after_submit(void); static int l1_pipe_wait(void);
+static volatile LONG64 g_sub_ticket;      /* OVERLAP 5 (nvn_vk_draw.c): submit jobs posted so far */
 static void queue_submit(Ctx *c) {                      /* (queue, count, handles) */
     { extern DWORD g_submit_tid; g_submit_tid = GetCurrentThreadId(); }      /* SPLAT_SECLOG: the game thread that submits GPU work */
     SubmitJob j = {(int)A1, P(A2)};
@@ -5176,6 +5178,7 @@ static void queue_submit(Ctx *c) {                      /* (queue, count, handle
     int r1_ra_quiet(void);
     if (j.count > 0 && A2 && r1_ra_quiet()) { static LONG64 n; n++; }      /* R1 round 5, run-ahead: the real pass's submission = the lists the speculative pass already ran on the GPU: not run again */
     else if (j.count > 0 && A2) {
+        j.ticket = InterlockedIncrement64(&g_sub_ticket);      /* OVERLAP 5 */
         if (gl_async_on() && j.count <= 4096) {
             size_t size = sizeof j + (size_t)j.count * 8;
             SubmitJob *copy = malloc(size);
@@ -5486,10 +5489,10 @@ static void queue_fence_sync(Ctx *c) {                  /* (queue, sync, conditi
     L1T("fence sync %llx", (unsigned long long)A1);
     SyncObj *o = hobj(A1, K_SYNC);
     SyncJob j = {o, (int)A3, 0, 0};
-    if (o) { InterlockedIncrement(&o->pend); if (gl_async_on()) gl_post(g_rb->fence, &j, sizeof j); else gl_run(g_rb->fence, &j); }
+    if (o) { o->ov_need = g_sub_ticket; InterlockedIncrement(&o->pend); if (gl_async_on()) gl_post(g_rb->fence, &j, sizeof j); else gl_run(g_rb->fence, &j); }
 }
 int nvn_vk_serial_done(uint64_t serial);      /* nvn_vk_draw.c */
-volatile LONG64 g_sync_fast_n;
+volatile LONG64 g_sync_fast_n, g_sync_ov_n;
 static void job_sync_wait(void *arg) {
     SyncJob *j = arg;
     if (!j->o->s) { j->result = 3; return; }            /* never fenced: NVN_SYNC_WAIT_RESULT_FAILED */
@@ -5533,6 +5536,15 @@ static void sync_wait(Ctx *c) {                         /* (sync, timeoutNs) -> 
      * thread, without the queue. Only when no FenceSync of this object is still queued. SPLAT_SYNC_FAST=0: always queue. */
     static int fast = -1;
     if (fast < 0) fast = !(getenv("SPLAT_SYNC_FAST") && !atoi(getenv("SPLAT_SYNC_FAST")));
+    {   /* OVERLAP 5 (2026-12-16, SPLAT_OVERLAP=2): the render thread has captured every batch before this fence (guest data
+         * copied), and the GPU results the game reads back (lag rule, write-backs) are in: answered without the queue */
+        int nvn_vk_ov_released(LONG64 need); int nvn_vk_ov_wait(LONG64 need);
+        {   static int lg = -1; static LONG nl; if (lg < 0) lg = getenv("SPLAT_OVLOG") != NULL;
+            if (lg && o && g_st.frames > 1200 && InterlockedIncrement(&nl) <= 40) { LONG64 nvn_vk_ov_rel_now(void);
+                printf("splat_ovwait: frame %lld sync %p need %lld released %lld pend %ld s %p window %d ticket %lld%c", (long long)g_st.frames, (void *)o, (long long)o->ov_need, (long long)nvn_vk_ov_rel_now(), (long)o->pend, o->s, o == g_window_sync, (long long)g_sub_ticket, 10); }
+        }
+        if (o && g_rb == &rb_vk && o->ov_need > 0 && nvn_vk_ov_wait(o->ov_need)) { InterlockedIncrement64(&g_sync_ov_n); RET(0); return; }
+    }
     if (o && fast && g_rb == &rb_vk && !o->pend && o->s && nvn_vk_serial_done((uint64_t)(uintptr_t)o->s - 1)) { InterlockedIncrement64(&g_sync_fast_n); RET(0); return; }      /* NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED */
     /* SPLAT_SYNC_LAG=1 (2026-12-04, off by default): the window texture's sync, never fenced, is answered here: its trip through the queue
      * only held the game until the render thread had replayed the last frame (4-5 ms/frame in mission 2). The lagged fence
@@ -5953,7 +5965,10 @@ static void cmd_render_enable_cond(Ctx *c) { Cmd *m = rec(c, OP_RENDER_ENABLE, 0
 static void cmd_reset_counter(Ctx *c) { rec(c, OP_COUNTER_RESET, 0); }
 static void cmd_report_counter(Ctx *c) { rec(c, OP_COUNTER_REPORT, 0); }
 static void cmd_report_value(Ctx *c) { rec(c, OP_REPORT_VALUE, 0); }
-static void cmd_fence_sync(Ctx *c) { SyncObj *o = hobj(A1, K_SYNC); rec(c, OP_FENCE, 0)->a[0] = (uint64_t)(uintptr_t)o; }      /* (cmdbuf, sync, condition, flags) */
+static void cmd_fence_sync(Ctx *c) {      /* (cmdbuf, sync, condition, flags) */
+    SyncObj *o = hobj(A1, K_SYNC); Cmd *r = rec(c, OP_FENCE, 0); r->a[0] = (uint64_t)(uintptr_t)o;
+    if (o) { r->a[1] = (uint64_t)(uint32_t)InterlockedIncrement(&o->ov_gen); InterlockedExchange64(&o->ov_need, 0x7fffffffffffffffLL); }      /* OVERLAP 5: its batch's capture names the ticket (nvn_vk_draw.c) */
+}      /* (cmdbuf, sync, condition, flags) */
 static void cmd_wait_sync(Ctx *c) { SyncObj *o = hobj(A1, K_SYNC); rec(c, OP_WAITSYNC, 0)->a[0] = (uint64_t)(uintptr_t)o; }
 static void cmd_signal_event(Ctx *c) { uint64_t a = A1 ? rd64(A1 + 16) : 0; rec(c, OP_EVENT_SIGNAL, 0)->a[0] = a; }            /* (cmdbuf, event, mode, location, flags, value) */
 static void cmd_wait_event(Ctx *c) { uint64_t a = A1 ? rd64(A1 + 16) : 0; rec(c, OP_EVENT_WAIT, 0)->a[0] = a; }                /* (cmdbuf, event, waitMode, value) */

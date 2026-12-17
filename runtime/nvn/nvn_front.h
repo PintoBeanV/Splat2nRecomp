@@ -71,7 +71,7 @@ typedef struct {
     uint64_t mem_pool, mem_off, rec_start;                 /* the guest command memory block (pool, offset) and where the current recording began in it (list lifetime, E020) */
 } CmdBuf;
 typedef struct { int count, interval, nactive; Tex *tex[8]; int crop[4]; uint64_t native; } Window;
-typedef struct { void *s; volatile LONG dead; volatile LONG pend; } SyncObj;       /* pend (2026-12-02): FenceSync jobs queued, not run yet */       /* s: GL sync object; Vulkan: the number of the submission the fence follows */
+typedef struct { void *s; volatile LONG dead; volatile LONG pend; volatile LONG64 ov_need; volatile LONG ov_gen; } SyncObj;      /* ov_need (OVERLAP 5): submit jobs posted before its last FenceSync */       /* pend (2026-12-02): FenceSync jobs queued, not run yet */       /* s: GL sync object; Vulkan: the number of the submission the fence follows */
 
 /* ---------------------------------------------------------------- command lists */
 enum {
@@ -88,7 +88,7 @@ typedef struct { uint64_t addr, size; } Range;
 typedef struct { Tex *tex; View view; } TargetRef;
 
 /* ---------------------------------------------------------------- render-thread jobs (arguments of RBackend members) */
-typedef struct { int count; const uint64_t *handles; } SubmitJob;
+typedef struct { int count; const uint64_t *handles; LONG64 ticket; } SubmitJob;      /* ticket (OVERLAP 5): 1, 2, ... in posting order (0: none) */
 typedef struct { Window *win; int index; int shot_fight; } PresentJob;      /* shot_fight (session 13, test): fight frame whose picture this present is, 0 = none; set when the game queues the present */
 typedef struct { SyncObj *o; int flags; uint64_t timeout; int result; int gpu_waited, gap_frames, gap_subs, unsubmitted; } SyncJob;      /* gpu_waited..: SPLAT_SECLOG splat_swait */
 typedef struct { Tex *tex; View view; int has_view; int region[6]; const void *data; int64_t row_stride; } WriteJob;

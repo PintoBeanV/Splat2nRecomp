@@ -734,16 +734,17 @@ static void rww_unknown(void) { g_rww_ok = 0; g_rww_need = 1; }
 #define WC_N 32768
 static struct { uint64_t addr, size, off, stamp; LONG64 wrap; } g_wc[WC_N];
 static void cb_ring_wrap(void);
-static void up_flush(void); static int g_upq_n;
+static void up_flush(void); static void up_flush_upto(LONG64 lim); static int g_upq_n; static int g_ov_phase, g_ov_op; static LONG64 g_ov_cur;
+static void ov_flush_to(LONG64 hi); static LONG64 g_ovs_flush[5];      /* OVERLAP 4: segment ends by cause: wrap, cb_sync, cb_assemble, op, record-walk wrap */
 static uint64_t ring_raw(const void *p, uint64_t n) {
     R.ring_pos = (R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
     if (n > R.ring_size) vkd_fail("a range of %llu bytes does not fit the stream ring (%llu MB)", (unsigned long long)n, (unsigned long long)(R.ring_size >> 20));
     if (n > R.ring_size / 4) {      /* 2026-12-09 (E062, Octo station A04: 128 MB): over a quarter of the ring was refused; it fits after a wrap (which waits for the GPU), rare enough */
         static int nl; if (nl++ < 6) { char w[200]; void nvn_vk_wd_addr(uint64_t pc, char *out, size_t n); nvn_vk_wd_addr((uint64_t)(uintptr_t)__builtin_return_address(0), w, sizeof w);
             printf("nvn_vk_big: frame %lld: %llu MB through the stream ring (from %s)\n", (long long)g_cur_frame, (unsigned long long)(n >> 20), w); fflush(stdout); }
-        if (R.ring_pos + n > R.ring_size) { if (g_upq_n) up_flush(); cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; R.ring_wraps++; }
+        if (R.ring_pos + n > R.ring_size) { if (g_ov_phase == 1) { ov_flush_to(g_ov_cur); g_ovs_flush[0]++; } if (g_ov_phase == 2) { g_ovs_flush[4]++; up_flush_upto(g_ov_cur); } else if (g_upq_n) up_flush(); cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; R.ring_wraps++; }
     }
-    if (R.ring_pos + n > R.ring_size) { if (g_upq_n) up_flush(); cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; R.ring_wraps++; }     /* everything that reads the ring has finished */
+    if (R.ring_pos + n > R.ring_size) { if (g_ov_phase == 1) { ov_flush_to(g_ov_cur); g_ovs_flush[0]++; } if (g_ov_phase == 2) { g_ovs_flush[4]++; up_flush_upto(g_ov_cur); } else if (g_upq_n) up_flush(); cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; R.ring_wraps++; }     /* everything that reads the ring has finished */
     uint64_t off = R.ring_pos;
     if (p) { memcpy((uint8_t *)R.ring_mem.map + off, p, (size_t)n); g_rk_bytes[g_rk] += (LONG64)n; g_rk_n[g_rk]++; if ((LONG64)n > g_rk_max[g_rk]) g_rk_max[g_rk] = (LONG64)n; }
     R.ring_pos += n;
@@ -874,6 +875,7 @@ struct VTex {
     uint32_t magic; Tex *t; VkImage img; VMem mem; VkFormat fmt; VkImageLayout layout; VkFlags aspect;
     int w, h, d, levels, layers, samples, expand, decode, is3d, feedback, bpb, bw, bh;
     int upq;                                       /* OVERLAP 2a: work for this image waits in the upload queue (up_flush) */
+    uint32_t capg;                                 /* OVERLAP 4: the overlap batch whose capture walk last asked for this image */
     int rs; float sx, sy;                          /* track O: rs = 1 when the image is scaled from the game's texture, smaller or larger (w, h are the image's; sx, sy = image / game; PR #8) */
     VView *views; VTex *next, *prev;
     VTex *shadow; int shadow_ok;                   /* 2026-10-21 (AMD render bugs): a copy of this depth target for the shaders that sample it while it is bound (depth_copy_on) */
@@ -1166,18 +1168,18 @@ static void rs_upload(VTex *vt, int level, int layer, uint64_t off, uint32_t row
  * the copy; the clear of a new image is queued too. up_flush (record) records them in order: at the end of vt_get2_
  * unless a caller holds g_up_defer, and always before a ring wrap (the queued copies read ring space a wrap reuses). */
 enum { UPQ_CLEAR, UPQ_COPY, UPQ_RS };
-typedef struct { VTex *vt; int kind, level, layer, w, h, d, ox, oy, oz; uint32_t rowlen; uint64_t off; } UpQ;      /* ox, oy, oz: write_region's offset */
-static UpQ *g_upq; static int g_upq_n, g_upq_cap, g_up_defer;
+typedef struct { VTex *vt; int kind, level, layer, w, h, d, ox, oy, oz; uint32_t rowlen; uint64_t off; LONG64 seq; } UpQ;      /* ox, oy, oz: write_region's offset */
+static UpQ *g_upq; static int g_upq_n, g_upq_cap, g_up_defer, g_upq_head;
+static int g_ov_phase, g_ov_op; static LONG64 g_ov_cur;      /* OVERLAP: 1 capture walk, 2 record walk; the sequence number of the op being walked */
 static LONG64 g_upq_max;
 static void up_push(int kind, VTex *vt, int level, int layer, int w, int h, int d, uint64_t off, uint32_t rowlen) {
     if (g_upq_n == g_upq_cap) { g_upq_cap = g_upq_cap ? g_upq_cap * 2 : 64; g_upq = realloc(g_upq, (size_t)g_upq_cap * sizeof *g_upq); if (!g_upq) vkd_fail("upload queue: out of memory"); }
-    UpQ *u = &g_upq[g_upq_n++]; u->vt = vt; vt->upq = 1; u->kind = kind; u->level = level; u->layer = layer; u->w = w; u->h = h; u->d = d; u->off = off; u->rowlen = rowlen; u->ox = u->oy = u->oz = 0;
+    UpQ *u = &g_upq[g_upq_n++]; u->vt = vt; vt->upq = 1; u->kind = kind; u->level = level; u->layer = layer; u->w = w; u->h = h; u->d = d; u->off = off; u->rowlen = rowlen; u->ox = u->oy = u->oz = 0; u->seq = g_ov_phase ? g_ov_cur : 0;
     if (g_upq_n > g_upq_max) g_upq_max = g_upq_n;
 }
-static void up_flush(void) {
-    int n = g_upq_n; g_upq_n = 0;      /* taken first: nothing below re-enters, but a vkd_fail path must not loop */
-    for (int i = 0; i < n; i++) {
-        UpQ *u = &g_upq[i]; VTex *vt = u->vt; vt->upq = 0;
+static void up_flush_upto(LONG64 lim) {      /* OVERLAP 4: the queued work of the ops up to sequence lim (the record walk) */
+    while (g_upq_head < g_upq_n && g_upq[g_upq_head].seq <= lim) {
+        UpQ *u = &g_upq[g_upq_head++]; VTex *vt = u->vt; vt->upq = 0;
         if (u->kind == UPQ_CLEAR) {      /* an image nothing was written to reads as zero (the OpenGL driver's behaviour) */
             VkImageSubresourceRange sr = {vt->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
             vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1199,7 +1201,9 @@ static void up_flush(void) {
         CKPT_OP("upload or copy into a texture (image, level, layer, w)", vt->img, u->level, u->layer, u->w);
         vkCmdCopyBufferToImage(R.cmd, R.ring, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     }
+    if (g_upq_head == g_upq_n) g_upq_head = g_upq_n = 0;
 }
+static void up_flush(void) { up_flush_upto(0x7fffffffffffffffLL); }
 static VTex *g_put_vt;
 static uint32_t g_fmt_hist[256];                   /* images made per NVN format (printed with the totals) */
 static Tex *g_e035_tex;                             /* E035: the last texture e035_note saw (the wall-ink tile table) */
@@ -1387,7 +1391,7 @@ static VTex *vt_get2_(Tex *t, int sync) {
         R.uploads++;
         g_vtc[1] += STK() - tc0; g_vtc[3]++;
     }
-    if (!g_up_defer) up_flush();
+    if (g_ov_phase == 2) up_flush_upto(g_ov_cur); else if (!g_up_defer) up_flush();
     if (g_bi_on) {      /* 2026-12-12 (A06: a 64 MB render target made at its use took 68 ms): where the time of a big new image goes */
         g_bi_on = 0; LONG64 e = tk(); double kq = 1000.0 / tkf_uc();
         static int bl = -1; if (bl < 0) bl = getenv("SPLAT_UNCOMPLOG") != NULL;
@@ -1403,7 +1407,15 @@ static VTex *vt_get2_(Tex *t, int sync) {
     }
     return vt;
 }
-static VTex * vt_get2(Tex *t, int sync) { OV_BEGIN(); VTex * r_ = vt_get2_(t, sync); OV_END(OVK_TEX); return r_; }
+static uint32_t g_ov_batch = 1; static LONG64 g_ov_uncap, g_ov_late;
+static VTex * vt_get2(Tex *t, int sync) {
+    if (g_ov_phase == 2 && t->vk) { VTex *v = t->vk; if (v->capg != g_ov_batch) g_ov_uncap++; return v; }      /* OVERLAP 4: the capture walk checked it */
+    if (g_ov_phase == 2) { g_ov_late++;      /* made in the record walk: its texels are read now (counted; the guard counts it too) */
+        static int nl; if (nl++ < 12) printf("splat_overlap: image first asked in a record walk: op %d, texture %dx%d f0x%x flags 0x%x vk_dropped %d dead %d%c", g_ov_op, t->b.width, t->b.height, t->b.format, t->b.flags, (int)t->vk_dropped, (int)t->dead, 10); }
+    OV_BEGIN(); VTex * r_ = vt_get2_(t, sync); OV_END(OVK_TEX);
+    if (g_ov_phase == 1) r_->capg = g_ov_batch;
+    return r_;
+}
 static VTex *vt_get(Tex *t) { return vt_get2(t, 1); }
 /* Session 8, render thread, after every present. A texture used to get its image, and its texels read out of the game's
  * memory (hash, de-swizzle, copy into the stream ring), at the first draw that sampled it: the first frame of a fight paid
@@ -2514,7 +2526,7 @@ static const volatile LONG64 *g_rsm_pgen; static const uint32_t *g_rsm_serial;
  * view, sampler, memo store. draw_prepare runs every rs_cap of a draw, up_flush, then every rs_rec. SPLAT_OV_SPLIT=0: the
  * two halves back to back per sampler (the old order). */
 typedef struct { int s, i, r, slot; VStage *v; Tex *t; VTex *vt; View view; SamplerParams sp; RsMemo *m; LONG64 pg0; uint32_t gen0; DTexInfo *di; } RsPend;
-static RsPend g_rsp[64]; static int g_nrsp;
+static RsPend *g_rsa; static int g_rsa_n, g_rsa_cap, g_rs_cap;      /* OVERLAP 3: the samplers a draw's capture left to rs_rec (per batch in overlap mode) */
 static void rs_rec(RsPend *p);
 static void resolve_sampler(int s, VStage *v, int i) {
     if (g_psplit < 0) g_psplit = getenv("SPLAT_PREPSPLIT") && atoi(getenv("SPLAT_PREPSPLIT"));
@@ -2524,7 +2536,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
     unsigned u = v->smp[i].unit;
     RsMemo *m = NULL; int cand = 0;      /* cand: this resolve is a plain sampled read (memo it) */
     LONG64 pg0 = 0; uint32_t gen0 = 0;   /* the generations BEFORE the lookup (a change during it: not memoed as current) */
-    if (g_rsm_on && u < 32 && !D.has_ckpt && !g_szf_w && !splat_passlog_full()) {
+    if (g_rsm_on && g_ov_phase != 1 && u < 32 && !D.has_ckpt && !g_szf_w && !splat_passlog_full()) {
         uint64_t nh = R.nvn_tex[s][u];
         m = &g_rsm[(unsigned)((nh ^ (nh >> 20) ^ (nh >> 37) ^ ((uintptr_t)R.tpool >> 6)) * 0x9E3779B1u) >> 22];
         Tex *mt = m->t; VTex *mv = m->vt;
@@ -2577,9 +2589,9 @@ static void resolve_sampler(int s, VStage *v, int i) {
         { LONG64 n_ = STK(); g_rsx[1] += n_ - rs_t; rs_t = n_; }
         RsPend p_ = {s, i, r, g_ndtex, v, t, vt, view, sp, m, pg0, gen0, di};
         g_ndtex++;
-        if (g_up_defer) {
-            if (g_nrsp == 64) { up_flush(); for (int k = 0; k < g_nrsp; k++) rs_rec(&g_rsp[k]); g_nrsp = 0; }      /* full: what is held, in order */
-            g_rsp[g_nrsp++] = p_; return;
+        if (g_rs_cap) {
+            if (g_rsa_n == g_rsa_cap) { g_rsa_cap = g_rsa_cap ? g_rsa_cap * 2 : 1024; g_rsa = realloc(g_rsa, (size_t)g_rsa_cap * sizeof *g_rsa); if (!g_rsa) vkd_fail("sampler list: out of memory"); }
+            g_rsa[g_rsa_n++] = p_; return;
         }
         rs_rec(&p_);
         return;
@@ -3226,7 +3238,7 @@ static void cb_sync_(void) {                        /* guest memory must hold wh
     }
     cb_land(mid);
 }
-static void cb_sync(void) { OV_BEGIN(); cb_sync_(); OV_END(OVK_CBSYNC); }
+static void cb_sync(void) { if (g_ov_phase == 1 && (g_cb_live || g_cb_pending)) { ov_flush_to(g_ov_cur); g_ovs_flush[1]++; } OV_BEGIN(); cb_sync_(); OV_END(OVK_CBSYNC); }
 /* SPLAT_SYNC_LAG=1 (2026-12-04, off by default): at a batch start the last batch's compute buffers become kept WITHOUT waiting for the GPU
  * (the wait was 3-8 ms/frame once the GPU runs a frame behind). Which ones a dispatch really wrote is unknown then, so all
  * count as written (stale: they land later, only the words compute changed). The barrier after each dispatch orders the
@@ -3419,6 +3431,7 @@ static int cb_assemble_(uint64_t addr, uint64_t size, BufRef *b) {
     }
     b->buf = R.ring; b->off = off; b->size = size;
     if (!n) return 0;                              /* landed by a ring wrap meanwhile: the slot holds it all */
+    if (g_ov_phase == 1) { ov_flush_to(g_ov_cur); g_ovs_flush[2]++; }      /* OVERLAP 4: the copy is recorded now: what came before first */
     pass_end(); cmd_begin();
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -3760,7 +3773,18 @@ static int gs_emits(const uint8_t *code, int len) {
     ck[nck & 63] = code; cv[nck & 63] = (int8_t)emits; nck++;
     return emits;
 }
-static int draw_prepare(unsigned prim) {
+/* OVERLAP step 3 (2026-12-16): a draw = dp_capture (everything that reads guest memory: textures checked and staged,
+ * buffer ranges into the ring; the result is a packet) + dp_record (pass, pipeline, vertex input, descriptors). In overlap
+ * mode (step 4) the capture walk fills the packets of a whole segment and the record walk consumes them in order. */
+typedef struct { int ok; VStage *vs, *fs; uint32_t ints, sints; int rsp0, nrsp, dt0, ndtex, buf0, nbuf; uint64_t voff[16]; VkBuffer vbufs[16]; BufRef ib; } DPkt;
+typedef struct { VkImageView view; VkSampler smp; VkImageLayout layout; } DTexE;
+static DPkt *g_pk; static int g_pk_n, g_pk_cap, g_pk_rd; static DPkt *g_dp_cur; static BufRef g_dp_ib;
+static DTexE *g_dta; static int g_dta_n, g_dta_cap;
+static BufRef *g_bfa; static int g_bfa_n, g_bfa_cap;
+typedef struct { TargetRef col[8], depth; int ncol, ht; } OvTgt;
+static OvTgt *g_ovt; static int g_ovt_n, g_ovt_cap, g_ovt_rd;      /* OVERLAP 4: SetRenderTargets as the capture walk resolved them */
+static void *arena_grow(void *a, int *cap, int need, size_t el) { if (need <= *cap) return a; int c = *cap ? *cap : 1024; while (c < need) c *= 2; a = realloc(a, (size_t)c * el); if (!a) vkd_fail("draw packets: out of memory"); *cap = c; return a; }
+static int dp_capture(unsigned prim, DPkt *pk) {
     static const int8_t topo[7] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, -1, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
     static const uint8_t tclass[7] = {0, 1, 1, 1, 2, 2, 2};
     if (!R.have_targets || R.render_off) return 0;
@@ -3795,15 +3819,18 @@ static int draw_prepare(unsigned prim) {
     /* 1. textures (may upload, change layouts, end the pass) */
     g_ndtex = 0;
     {   static int ovs = -1; if (ovs < 0) ovs = !(getenv("SPLAT_OV_SPLIT") && *getenv("SPLAT_OV_SPLIT") == '0');
-        g_up_defer += ovs; g_nrsp = 0;      /* OVERLAP 2b: capture every sampler, then record (rs_cap / up_flush / rs_rec) */
+        int cap = ovs || g_ov_phase == 1;      /* OVERLAP 2b: capture every sampler, record them in dp_record (SPLAT_OV_SPLIT=0: per sampler, old order) */
+        g_up_defer += cap; g_rs_cap = cap; pk->rsp0 = g_rsa_n;
         for (int i = 0; i < vs->nsmp; i++) resolve_sampler(0, vs, i);
         if (fs) for (int i = 0; i < fs->nsmp; i++) resolve_sampler(1, fs, i);
-        g_up_defer -= ovs;
-        if (ovs) { if (!g_up_defer) up_flush(); for (int k = 0; k < g_nrsp; k++) rs_rec(&g_rsp[k]); g_nrsp = 0; }
+        g_up_defer -= cap; g_rs_cap = 0; pk->nrsp = g_rsa_n - pk->rsp0;
+        g_dta = arena_grow(g_dta, &g_dta_cap, g_dta_n + g_ndtex, sizeof *g_dta);
+        memcpy(&g_dta[g_dta_n], g_dtex, (size_t)g_ndtex * sizeof *g_dta); pk->dt0 = g_dta_n; pk->ndtex = g_ndtex; g_dta_n += g_ndtex;
     }
     { LONG64 n_ = tk(); g_dp[0] += n_ - dp_t; dp_t = n_; }
     /* 2. buffers: every range the draw reads, into the ring (may wrap the ring = submit) */
-    static BufRef bufs[80];
+    g_bfa = arena_grow(g_bfa, &g_bfa_cap, g_bfa_n + 80, sizeof *g_bfa);
+    BufRef *bufs = &g_bfa[g_bfa_n];      /* (nothing appends to the arena until this draw's list is counted below) */
     int nbuf = 0;
     uint64_t sal = V.props.limits.minStorageBufferOffsetAlignment ? V.props.limits.minStorageBufferOffsetAlignment : 1;
     if (g_ubo_trim < 0) g_ubo_trim = !(getenv("SPLAT_UBO_TRIM") && *getenv("SPLAT_UBO_TRIM") == '0');
@@ -3830,8 +3857,9 @@ static int draw_prepare(unsigned prim) {
         }
     }
     /* vertex streams: only the ones an attribute names (a stale binding of another mesh is not read, and is not copied) */
-    uint64_t voff[16];
-    VkBuffer vbufs[16];
+    pk->buf0 = g_bfa_n; pk->nbuf = nbuf; g_bfa_n += nbuf;
+    uint64_t *voff = pk->voff;
+    VkBuffer *vbufs = pk->vbufs;
     uint32_t streams = 0;
     int from_cb = 0;
     for (int i = 0; i < 16 && i < R.nattr; i++) if (R.vattr[i] & 0xff) streams |= 1u << ((R.vattr[i] >> 8) & 31);
@@ -3845,6 +3873,22 @@ static int draw_prepare(unsigned prim) {
     if (nvn_front_draw_tag()) { memcpy(g_dt_voff, voff, sizeof g_dt_voff); memcpy(g_dt_vb, vbufs, sizeof g_dt_vb); }      /* round 17, test (SSBU_DRAWTAG) */
     R.cb_draws += from_cb;
     { LONG64 n_ = tk(); g_dp[1] += n_ - dp_t; dp_t = n_; }
+    if (g_ov_phase == 1) for (int i = 0; i < R.ncol; i++) if (nvn_front_tex_alive(R.col[i].tex)) vt_get(R.col[i].tex);      /* pass_begin's targets, checked now */
+    if (g_ov_phase == 1 && nvn_front_tex_alive(R.depth.tex)) vt_get(R.depth.tex);
+    pk->vs = vs; pk->fs = fs; pk->ints = ints; pk->sints = sints; pk->ib = g_dp_ib; pk->ok = 1;
+    return 1;
+}
+static int dp_record(unsigned prim, DPkt *pk) {
+    static const int8_t topo[7] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, -1, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
+    static const uint8_t tclass[7] = {0, 1, 1, 1, 2, 2, 2};
+    if (!pk->ok) return 0;
+    VStage *vs = pk->vs, *fs = pk->fs; uint32_t ints = pk->ints, sints = pk->sints;
+    uint64_t *voff = pk->voff; VkBuffer *vbufs = pk->vbufs; BufRef *bufs = &g_bfa[pk->buf0];
+    LONG64 dp_t = tk();
+    if (g_ov_phase != 2) up_flush();      /* the texture work the capture queued (the record walk flushed it at the op's start) */
+    memcpy(g_dtex, &g_dta[pk->dt0], (size_t)pk->ndtex * sizeof *g_dta); g_ndtex = pk->ndtex;
+    for (int k = 0; k < pk->nrsp; k++) rs_rec(&g_rsa[pk->rsp0 + k]);
+    { LONG64 n_ = tk(); g_dp[0] += n_ - dp_t; dp_t = n_; }
     /* 3. pass and pipeline */
     if (!pass_begin()) return 0;
     PKey k;
@@ -4033,6 +4077,22 @@ static int draw_prepare(unsigned prim) {
     oq_draw();                                     /* E031: real samples-passed counters */
     return 1;
 }
+static int draw_prepare(unsigned prim) {
+    if (g_ov_phase == 2) {      /* OVERLAP 4: the record walk takes the packet its capture walk made */
+        if (g_pk_rd >= g_pk_n) vkd_fail("overlap: a draw of the record walk has no packet (%d made)", g_pk_n);
+        g_dp_cur = &g_pk[g_pk_rd++];
+        return dp_record(prim, g_dp_cur);
+    }
+    DPkt pk; memset(&pk, 0, sizeof pk);
+    int rs0 = g_rsa_n, dt0 = g_dta_n, bf0 = g_bfa_n;
+    dp_capture(prim, &pk);
+    g_dp_ib.buf = VK_NULL_HANDLE;
+    if (g_ov_phase == 1) { g_pk = arena_grow(g_pk, &g_pk_cap, g_pk_n + 1, sizeof *g_pk); g_pk[g_pk_n++] = pk; return 0; }
+    g_dp_cur = &pk;
+    int ok = dp_record(prim, &pk);
+    g_rsa_n = rs0; g_dta_n = dt0; g_bfa_n = bf0;      /* per draw outside overlap mode */
+    return ok;
+}
 
 /* The pass formats of a target set as the pipeline key holds them (also used by the look-ahead of nvn_vk_m4.c on targets
  * that are not bound yet). Returns 0 when one of the images does not exist yet. */
@@ -4158,7 +4218,7 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
     }
     up_push(vt->rs ? UPQ_RS : UPQ_COPY, vt, level, layer, r[3], r[4], depth, off, 0);      /* OVERLAP 2d: the copy waits in the upload queue */
     { UpQ *u = &g_upq[g_upq_n - 1]; u->ox = r[0]; u->oy = r[1]; u->oz = r[2]; }
-    if (!g_up_defer) up_flush();
+    if (!g_up_defer) up_flush();      /* (the capture walk holds g_up_defer) */
     t->gpu_written = 1; t->uploaded = 1;
 }
 static void copy_buf_tex_(const Cmd *m) {
@@ -4755,7 +4815,7 @@ static void exec_(const Cmd *m, int depth) {
     case OP_TEXPOOL: R.tpool = P(a[0]); break;
     case OP_SMPPOOL: R.spool = P(a[0]); break;
     case OP_PROGRAM:
-        for (int s = 0; s < 6; s++) if (a[1] & (1u << s)) { Prog *p = P(a[0]); R.prog[s] = p && !p->dead && p->st[s].state ? p : NULL; }
+        for (int s = 0; s < 6; s++) if (a[1] & (1u << s)) { Prog *p = P(a[0]); R.prog[s] = p && (!p->dead || g_ov_phase == 2) && p->st[s].state ? p : NULL; }      /* (OVERLAP 5: the game may finalize it after the capture) */
         break;
     case OP_UBO: case OP_SSBO: {
         int stage = (int)a[0] % 6, first = (int)a[1], count = (int)a[2], max = m->op == OP_UBO ? 16 : 32;
@@ -4813,13 +4873,20 @@ static void exec_(const Cmd *m, int depth) {
             int same = R.in_pass && lastn == n && !memcmp(last, col, sizeof(TargetRef) * 8) && !memcmp(&last[8], dep, sizeof(TargetRef));
             if (g_pw_on > 0) { if (same) ns++; else nd++; if ((ns + nd) % 20000 == 0) printf("splat_passwhy: SetRenderTargets in a pass with the same targets %lld, different %lld%c", (long long)ns, (long long)nd, 10); }
             memcpy(last, col, sizeof(TargetRef) * 8); memcpy(&last[8], dep, sizeof(TargetRef)); lastn = n;
-            if (same && on) break;
+            if (same && on && !g_ov_phase) break;
         }
+        if (g_ov_phase != 1) {      /* OVERLAP 4: Vulkan-side effects belong to the record walk */
         pass_end();
         for (int i = 0; i < R.ncol; i++) if (R.col[i].tex && R.col[i].tex->vk) ((VTex *)R.col[i].tex->vk)->feedback = 0;
         if (R.depth.tex && R.depth.tex->vk) { ((VTex *)R.depth.tex->vk)->feedback = 0; ((VTex *)R.depth.tex->vk)->shadow_ok = 0; }
+        }
         memset(R.col, 0, sizeof R.col); memset(&R.depth, 0, sizeof R.depth);
         R.ncol = 0; R.have_targets = 0;
+        if (g_ov_phase == 2) {      /* OVERLAP 4: the targets the capture walk resolved (the live texture over a memory can change once images are made) */
+            if (g_ovt_rd >= g_ovt_n) vkd_fail("overlap: SetRenderTargets of the record walk has no capture entry");
+            OvTgt *q = &g_ovt[g_ovt_rd++]; memcpy(R.col, q->col, sizeof R.col); R.depth = q->depth; R.ncol = q->ncol; R.have_targets = q->ht;
+            R.dyn_dirty = 1; break;
+        }
         for (int i = 0; i < n; i++) if (col[i].tex) {      /* E016: a finalized target -> the live texture over its memory */
             Tex *lt = nvn_front_tex_live(col[i].tex);
             {   static int tw = -1, th; static volatile LONG nb; if (tw < 0) { const char *e = getenv("SPLAT_PASSLOG_ON_TARGET"); tw = 0; if (e) sscanf(e, "%dx%d", &tw, &th); }      /* TEST aid */
@@ -4830,7 +4897,9 @@ static void exec_(const Cmd *m, int depth) {
             }
             if (lt) { R.col[i] = col[i]; R.col[i].tex = lt; R.ncol = i + 1; R.have_targets = 1; if (lt != col[i].tex) g_tgt_alias++; else if (lt->dead) g_tgt_kept++; } else g_tgt_lost++;
         }
+        if (g_ov_phase == 1) { g_ovt = arena_grow(g_ovt, &g_ovt_cap, g_ovt_n + 1, sizeof *g_ovt); }      /* (filled below) */
         if (dep->tex) { Tex *lt = nvn_front_tex_live(dep->tex); if (lt) { R.depth = *dep; R.depth.tex = lt; R.have_targets = 1; if (lt != dep->tex) g_tgt_alias++; else if (lt->dead) g_tgt_kept++; } else g_tgt_lost++; }
+        if (g_ov_phase == 1) { OvTgt *q = &g_ovt[g_ovt_n++]; memcpy(q->col, R.col, sizeof R.col); q->depth = R.depth; q->ncol = R.ncol; q->ht = R.have_targets; }
         R.dyn_dirty = 1;                           /* default viewport / scissor follow the target size */
         break;
     }
@@ -4916,6 +4985,7 @@ static void exec_(const Cmd *m, int depth) {
         break;
     }
     case OP_DRAW_ARRAYS:
+        if (g_ov_phase == 1) { draw_prepare((unsigned)a[0]); break; }      /* OVERLAP 4: capture only */
         { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_tm[8] += tk() - t0; { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 0, NULL); } if (splat_passlog_full()) dt_vk(0, (int)R.frame_draws, ok, m, 0, NULL); if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
         if (D.has_ckpt) ckpt_mark(0, (unsigned)a[0], (uint32_t)a[2], (uint32_t)a[4], (uint32_t)a[1], 0, 0);
         if (!splat_draw_skip(R.frame_draws)) { vkCmdDraw(R.cmd, (uint32_t)a[2], (uint32_t)a[4], (uint32_t)a[1], (uint32_t)a[3]); dtm_draw((uint32_t)a[2], (uint32_t)a[4]); }
@@ -4924,11 +4994,12 @@ static void exec_(const Cmd *m, int depth) {
     case OP_DRAW_ELEMENTS: {
         unsigned t = (unsigned)a[1] < 3 ? (unsigned)a[1] : 1;
         int count = (int)a[2];
-        if (count <= 0 || !a[3]) { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), 0, m, 0, NULL); R.frame_skipped++; nvn_front_count(1, 1); break; }
+        if (count <= 0 || !a[3]) { if (g_ov_phase == 1) break; int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), 0, m, 0, NULL); R.frame_skipped++; nvn_front_count(1, 1); break; }
         if (t == 0 && !D.has_iu8) { nvn_vk_missing("8-bit indices on a GPU without VK_EXT_index_type_uint8"); break; }
         BufRef ib;
-        g_rk = RK_IB; buf_ref(a[3], (uint64_t)count << t, (uint64_t)1 << t, &ib);    /* before the draw is prepared: a ring wrap submits */
-        { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_tm[8] += tk() - t0; { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 1, &ib); } if (splat_passlog_full()) dt_vk(0, (int)R.frame_draws, ok, m, 1, &ib); if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
+        if (g_ov_phase != 2) { g_rk = RK_IB; buf_ref(a[3], (uint64_t)count << t, (uint64_t)1 << t, &ib); g_dp_ib = ib; }    /* before the draw is prepared: a ring wrap submits */
+        if (g_ov_phase == 1) { draw_prepare((unsigned)a[0]); break; }      /* OVERLAP 4: capture only (the index range is in the packet) */
+        { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_tm[8] += tk() - t0; if (g_ov_phase == 2 && g_dp_cur) ib = g_dp_cur->ib; { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 1, &ib); } if (splat_passlog_full()) dt_vk(0, (int)R.frame_draws, ok, m, 1, &ib); if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
         vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         if (D.has_ckpt) ckpt_mark(1, (unsigned)a[0], (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], t);
         if (!splat_draw_skip(R.frame_draws)) { vkCmdDrawIndexed(R.cmd, (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], (uint32_t)a[5]); dtm_draw((uint32_t)count, (uint32_t)a[6]); }
@@ -5030,7 +5101,90 @@ static void exec_(const Cmd *m, int depth) {
     default: { static char msg[OP_COUNT][64]; snprintf(msg[m->op % OP_COUNT], 64, "nvnCommandBuffer%s", nvn_front_op_name(m->op)); nvn_vk_missing(msg[m->op % OP_COUNT]); break; }
     }
 }
+/* OVERLAP step 4 (2026-12-16, SPLAT_OVERLAP=1): a batch is walked twice. The capture walk (g_ov_phase 1) runs the state
+ * commands, the guest-memory commands and each draw's capture (packets); the record walk (2) restores the NVN state of
+ * the segment's start, runs the state commands again, the Vulkan commands and each draw's record from its packet. A
+ * command that needs the GPU to have run what came before (dispatch, texture read-back, ClearTexture, a fence, anything
+ * not classified) ends the segment: the record walk catches up, the command runs as before (phase 0). So do a ring wrap,
+ * a compute sync and a compute-buffer assembly met during the capture. */
+enum { OVC_BOTH, OVC_CAP, OVC_REC, OVC_FLUSH };
+static int ov_class(const Cmd *m) {
+    switch (m->op) {
+    case OP_COPY_BUF_BUF: case OP_UPDATE_UBO: case OP_CLEAR_BUF: case OP_REPORT_VALUE: case OP_BARRIER: case OP_COPY_BUF_TEX: return OVC_CAP;
+    case OP_COUNTER_REPORT: return m->a[0] == 1 && g_oq_on > 0 && m->a[1] ? OVC_REC : OVC_CAP;
+    case OP_CLEARCOLOR: case OP_CLEARDS: case OP_COPY_TEX_TEX: case OP_DOWNSAMPLE: return OVC_REC;      /* (their textures are checked in the capture walk) */
+    case OP_CLEARTEX: return OVC_REC;
+    case OP_FENCE: return OVC_REC;      /* (the capture names the fence's ticket; the submission is the record walk's) */
+    case OP_DISPATCH: case OP_COPY_TEX_BUF: return OVC_FLUSH;
+    case OP_COUNTER_RESET: case OP_CALL: case OP_TARGETS: case OP_DRAW_ARRAYS: case OP_DRAW_ELEMENTS: return OVC_BOTH;      /* (each handles the phase itself) */
+    case OP_NOP: case OP_DEBUG: case OP_DISCARD: case OP_CONSDILATE: case OP_SUBPIXEL: case OP_TEXPOOL: case OP_SMPPOOL: case OP_PROGRAM: case OP_UBO: case OP_SSBO:
+    case OP_TEXTURES: case OP_VBUF: case OP_VATTR: case OP_VSTREAM: case OP_BLEND: case OP_COLOR: case OP_CHANMASK: case OP_MULTISAMPLE: case OP_POLYGON:
+    case OP_DEPTHSTENCIL: case OP_VIEWPORTS: case OP_SCISSORS: case OP_DEPTHRANGES: case OP_STENCIL_REF: case OP_STENCIL_VMASK: case OP_STENCIL_MASK:
+    case OP_BLENDCOLOR: case OP_ALPHAREF: case OP_POINTSIZE: case OP_LINEWIDTH: case OP_POLYOFFSET: case OP_SAMPLEMASK: case OP_RASTDISCARD: case OP_DEPTHCLAMP:
+    case OP_PRIMRESTART: case OP_PATCHSIZE: case OP_IMAGES: case OP_WAITSYNC: case OP_CONSRASTER: case OP_DEPTHBOUNDS: case OP_RENDER_ENABLE: case OP_ROWSTRIDE: case OP_IMAGESTRIDE:
+        return OVC_BOTH;
+    default: return OVC_FLUSH;
+    }
+}
+static void exec_(const Cmd *m, int depth);
+static LONG64 g_ov_seq, g_ov_lo, g_ov_hi; static int g_ov_stop;
+static volatile LONG64 g_ov_rel; static LONG64 g_ov_tcap, g_ov_wb_seq = -1, g_ov_wb_end = 0x7fffffffffffffffLL, g_ov_rec_seq = -1, g_ov_t0;
+static uint64_t g_ov_base; static LONG64 g_ov_bframe = -1; static int g_ov_relmode;
+static LONG64 g_ovs_wb_n, g_ovs_wb_pos, g_ovs_wb_open, g_ovs_wb_endpos;
+static LONG64 g_ovs_rel[3], g_ovs_rel_tk, g_ovs_batch_tk, g_ovs_last_ops, g_ovs_ops, g_ovs_norel[4];
+static void ov_try_release(int where); static LONG64 g_ov_tcur;
+typedef struct { const Cmd *m; int depth; } OvOp;
+static OvOp *g_ovq; static int g_ovq_cap;      /* the capture walk's commands in order (CALLs flattened): the record walks run slices of it */
+static void ov_seg_reset(LONG64 lo);
+static void ov_cap_tex(Tex *t) { if (nvn_front_tex_alive(t)) vt_get(t); }
+static void exec_ov(const Cmd *m, int depth) {
+    LONG64 seq = g_ov_seq++;
+    const uint64_t *a = m->a;
+    if (g_ov_phase == 2) {
+        if (m->op == OP_CALL) return;      /* (its commands follow it in the list) */
+        g_ov_cur = seq; g_ov_op = m->op; up_flush_upto(seq);
+        int c = ov_class(m);
+        if (c == OVC_CAP || c == OVC_FLUSH) return;      /* done in the capture walk (a flush op ran there, after a catch-up) */
+        if (m->op == OP_COUNTER_RESET) { if (a[0] == 1 && g_oq_on > 0) { if (!R.recording) cmd_begin(); oq_event(2, 0, 0); } return; }
+        exec_(m, depth);
+        return;
+    }
+    g_ov_cur = seq; g_ov_op = m->op;
+    if (seq >= g_ovq_cap) g_ovq = arena_grow(g_ovq, &g_ovq_cap, (int)seq + 1, sizeof *g_ovq);
+    g_ovq[seq].m = m; g_ovq[seq].depth = depth;
+    int c = ov_class(m);
+    if (c == OVC_FLUSH) {      /* the GPU must have run what came before: catch up, run it as before, a new segment after it */
+        ov_flush_to(seq); g_ovs_flush[3]++;
+        g_ov_phase = 0; g_up_defer--; exec_(m, depth); g_up_defer++; g_ov_phase = 1;
+        ov_seg_reset(seq + 1);      /* the next segment starts after it, with the state as it is now */
+        return;
+    }
+    if (c == OVC_REC) {      /* the capture part: the textures the command will ask for */
+        if (m->op == OP_CLEARCOLOR || m->op == OP_CLEARDS) { for (int i = 0; i < R.ncol; i++) ov_cap_tex(R.col[i].tex); ov_cap_tex(R.depth.tex); }
+        else if (m->op == OP_COPY_TEX_TEX) { ov_cap_tex(P(a[0])); ov_cap_tex(P(a[3])); }
+        else if (m->op == OP_DOWNSAMPLE) { ov_cap_tex(P(a[0])); ov_cap_tex(P(a[1])); }
+        else if (m->op == OP_FENCE) { SyncObj *o = P(a[0]); if (o && g_ov_tcur > 0 && (uint32_t)o->ov_gen == (uint32_t)a[1]) InterlockedExchange64(&o->ov_need, g_ov_tcur); }
+        else if (m->op == OP_CLEARTEX) {      /* as the command: a whole-texture clear of a texture with no image is made without a read */
+            Tex *t = P(a[0]); View v; int r[6];
+            if (!nvn_front_tex_alive(t)) return;
+            memcpy(&v, BLOB(m), sizeof v); memcpy(r, BLOB(m) + 24, 24);
+            int level = (v.set & 0x81) == 0x81 ? v.lvl0 : 0;
+            int whole = a[6] || (r[0] == 0 && r[1] == 0 && r[2] == 0 && r[3] >= lvl_(t->b.width, level) && r[4] >= lvl_(t->b.height, level));
+            static int noread = -1; if (noread < 0) { const char *e = getenv("SPLAT_CLEAR_NOREAD"); noread = !(e && *e == '0'); }
+            if (noread && whole && !t->gpu_written && nvn_front_tex_levels(t) == 1 && nvn_front_tex_layers(t) == 1) t->gpu_written = 1;
+            vt_get(t);
+        }
+        return;
+    }
+    if (m->op == OP_COUNTER_RESET) { if (a[0] < 17) g_fake_counter[a[0]] = 0; return; }
+    exec_(m, depth);
+    if (m->op == OP_TARGETS) {      /* OVERLAP 5: the last pass with linear targets (written back for the game) and the command that ends it */
+        int lin = 0; for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex; if (nvn_front_tex_alive(t) && (t->b.flags & 0x50)) lin = 1; }
+        if (lin) { g_ov_wb_seq = seq; g_ov_wb_end = 0x7fffffffffffffffLL; } else if (g_ov_wb_seq >= 0 && g_ov_wb_end > seq) g_ov_wb_end = seq;
+    }
+}
 static void exec(const Cmd *m, int depth) {
+    if (g_ov_phase) { exec_ov(m, depth); return; }
     int g = m->op == OP_COPY_BUF_BUF || m->op == OP_UPDATE_UBO || m->op == OP_CLEAR_BUF || m->op == OP_COPY_TEX_BUF || m->op == OP_COUNTER_REPORT || m->op == OP_REPORT_VALUE;
     if (!g || !ov_on()) { exec_(m, depth); return; }
     OV_BEGIN(); exec_(m, depth); OV_END(OVK_OPS);
@@ -5042,10 +5196,103 @@ static void replay(uint64_t handle, int depth) {
     for (size_t off = 0; off + sizeof(Cmd) <= len;) {
         const Cmd *m = (const Cmd *)(data + off);
         if (m->size < sizeof(Cmd)) break;
+        if (g_ov_stop) break;
         if (m->op == OP_CALL || m->op >= OP_COUNT) exec(m, depth);
         else { LONG64 to = tk(); exec(m, depth); g_op_tk[m->op] += tk() - to; g_op_n[m->op]++; }      /* 2026-12-09: where batch replay time goes, per command */
         off += m->size;
     }
+}
+/* OVERLAP 4: the NVN state block of R (tpool .. image_stride) is restored at each record walk's start */
+#define OV_ST0 ((char *)&R.tpool)
+#define OV_STN ((size_t)((char *)&R.dyn_dirty - (char *)&R.tpool))
+static char *g_ov_snap, *g_ov_keep; static const uint64_t *g_ov_h; static int g_ov_hn;
+static LONG64 g_ovs_batches, g_ovs_walks, g_ovs_pk, g_ovs_bad;
+static void ov_seg_reset(LONG64 lo) { g_ov_lo = lo; memcpy(g_ov_snap, OV_ST0, OV_STN); }
+static void ov_flush_to(LONG64 hi) {      /* the record walk of the segment [g_ov_lo, hi); then hi starts a new one */
+    if (g_ov_phase != 1) return;
+    if (hi > g_ov_lo) {
+        LONG64 seq = g_ov_seq, cur = g_ov_cur;
+        memcpy(g_ov_keep, OV_ST0, OV_STN); memcpy(OV_ST0, g_ov_snap, OV_STN);
+        g_ov_phase = 2; g_ov_hi = hi;
+        for (LONG64 i = g_ov_lo; i < hi; i++) {
+            g_ov_seq = i; exec_ov(g_ovq[i].m, g_ovq[i].depth); g_ov_rec_seq = i;
+            if (!(i & 31) && g_ov_tcap > g_ov_rel) ov_try_release(1);
+        }
+        up_flush_upto(hi - 1);
+        g_ov_phase = 1; g_ov_seq = seq; g_ov_cur = cur;
+        if (memcmp(g_ov_keep, OV_ST0, OV_STN)) {      /* the record walk must end in the state the capture walk had */
+            g_ovs_bad++;
+            static int nl; if (nl++ < 12) {
+                size_t o = 0; while (o < OV_STN && g_ov_keep[o] == OV_ST0[o]) o++;
+                #define OFS(f) (long)((char *)&R.f - OV_ST0)
+                printf("splat_overlap: state differs after a record walk (batch %u, segment to %lld, op %d) at byte %zu; fields: prog %ld ubo %ld ssbo %ld vbuf %ld nvn_tex %ld c2 %ld tex_int %ld vattr %ld vstream %ld ds %ld sref %ld blend %ld viewport %ld scissor %ld ncol %ld col %ld depth %ld row_stride %ld%c",
+                       g_ov_batch, (long long)hi, g_ov_op, o, OFS(prog), OFS(ubo), OFS(ssbo), OFS(vbuf), OFS(nvn_tex), OFS(c2), OFS(tex_int), OFS(vattr), OFS(vstream), OFS(ds), OFS(sref), OFS(blend), OFS(viewport), OFS(scissor), OFS(ncol), OFS(col), OFS(depth), OFS(row_stride), 10);
+                #undef OFS
+            }
+        }
+        memcpy(OV_ST0, g_ov_keep, OV_STN);
+        g_ovs_walks++;
+    }
+    ov_seg_reset(hi);
+}
+/* OVERLAP 5 (SPLAT_OVERLAP=2): the game's SyncWait on a fence is answered (nvn_gl.c sync_wait, game thread) once the
+ * render thread has published a release ticket >= the submit jobs posted before that fence. A ticket is released when its
+ * batch has been CAPTURED (every guest read done; the record walk may still run) and the GPU results the lag rule of
+ * SPLAT_SYNC_LAG (1 + 32) makes the game wait for are in: every submission of earlier frames finished and collected, and
+ * this frame's write-back passes (E026 SH: linear targets) recorded, submitted and collected. Asked at the capture's end,
+ * every 32 commands of the record walk and at the batch end. */
+LONG64 nvn_vk_ov_rel_now(void) { return g_ov_rel; }
+static HANDLE g_ov_ev; static volatile LONG64 g_ov_jobdone; static volatile LONG g_ov_live;
+/* game thread (nvn_gl.c sync_wait): 1 = the ticket is released (its batch captured); 0 = take the queue (its job finished
+ * without a release, release mode off, or 200 ms passed) */
+int nvn_vk_ov_wait(LONG64 need) {
+    if (!g_ov_live || !g_ov_ev || need == 0x7fffffffffffffffLL) return 0;
+    ULONGLONG t0 = GetTickCount64();
+    for (;;) {
+        if (need <= *(volatile LONG64 *)&g_ov_rel) return 1;
+        if (need <= *(volatile LONG64 *)&g_ov_jobdone) return need <= *(volatile LONG64 *)&g_ov_rel;
+        if (GetTickCount64() - t0 > 200) return 0;
+        WaitForSingleObject(g_ov_ev, 2);
+    }
+}
+int nvn_vk_ov_released(LONG64 need) { return need <= *(volatile LONG64 *)&g_ov_rel; }
+static void vk_poll_done(void);
+static void ov_try_release(int where) {
+    if (!g_ov_relmode || g_ov_tcap <= g_ov_rel) return;
+    if ((nvn_sync_lag_bits() & 33) != 33) { g_ovs_norel[0]++; return; }      /* only with the lag rule it was written for */
+    vk_poll_done();
+    if (R.done < g_ov_base) { g_ovs_norel[1]++; return; }
+    for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && g_wb[i].n) { g_ovs_norel[2]++; return; }
+    if ((R.recording && g_wb[R.cur].n) || g_wb_ntgt || (g_ov_wb_seq >= 0 && g_ov_rec_seq < g_ov_wb_end)) { g_ovs_norel[3]++; return; }
+    InterlockedExchange64(&g_ov_rel, g_ov_tcap); if (g_ov_ev) SetEvent(g_ov_ev);
+    g_ovs_rel[where]++; g_ovs_rel_tk += tk() - g_ov_t0;
+}
+static int ov_batch_on(void) {
+    static int on = -1;
+    if (on < 0) { on = getenv("SPLAT_OVERLAP") ? atoi(getenv("SPLAT_OVERLAP")) : 0; g_ov_relmode = on >= 2; if (g_ov_relmode) { g_ov_ev = CreateEventA(NULL, FALSE, FALSE, NULL); InterlockedExchange(&g_ov_live, 1); } if (on > 0) { printf("splat_overlap: on (each batch: capture walk, then record walk)%s%c", g_ov_relmode ? "; the game's fence wait is answered after the capture" : "", 10); fflush(stdout); } }
+    return on && !D.has_ckpt && !splat_passlog_on() && !nvn_front_draw_tag() && !g_szf_w;
+}
+static void ov_batch(const uint64_t *h, int n, LONG64 ticket) {
+    if (!g_ov_snap) { g_ov_snap = malloc(OV_STN); g_ov_keep = malloc(OV_STN); if (!g_ov_snap || !g_ov_keep) vkd_fail("overlap: out of memory"); }
+    g_ov_batch++; g_ovs_batches++; g_ov_t0 = tk(); g_ov_tcur = g_ov_relmode ? ticket : 0;
+    if ((LONG64)g_rframe != g_ov_bframe) { g_ov_bframe = (LONG64)g_rframe; g_ov_base = R.serial + (R.recording ? 1 : 0); }      /* earlier frames: everything submitted or recorded so far */
+    g_ov_wb_seq = -1; g_ov_wb_end = 0x7fffffffffffffffLL; g_ov_rec_seq = -1;
+    g_ov_h = h; g_ov_hn = n; g_ov_seq = 0; g_pk_n = g_pk_rd = 0; g_rsa_n = g_dta_n = g_bfa_n = 0; g_ovt_n = g_ovt_rd = 0;
+    if (g_upq_n) up_flush();
+    g_ov_phase = 1; g_up_defer++;
+    ov_seg_reset(0);
+    for (int i = 0; i < n; i++) replay(h[i], 0);
+    g_ovs_ops += g_ov_seq; g_ovs_last_ops += g_ov_seq - g_ov_lo;
+    if (g_ov_wb_seq >= 0) { g_ovs_wb_n++; g_ovs_wb_pos += g_ov_seq ? 1000 * g_ov_wb_seq / g_ov_seq : 0; if (g_ov_wb_end == 0x7fffffffffffffffLL) g_ovs_wb_open++; else g_ovs_wb_endpos += g_ov_seq ? 1000 * g_ov_wb_end / g_ov_seq : 0; }      /* (the last segment's share: what can overlap) */
+    if (ticket > 0) { g_ov_tcap = ticket; ov_try_release(0); }
+    ov_flush_to(g_ov_seq);
+    g_up_defer--; g_ov_phase = 0;
+    ov_try_release(2);
+    g_ovs_batch_tk += tk() - g_ov_t0;
+    g_ovs_pk += g_pk_n;
+    if (g_pk_rd != g_pk_n || g_ovt_rd != g_ovt_n) { static int nl; if (nl++ < 10) printf("splat_overlap: batch %u: %d packets made, %d used%c", g_ov_batch, g_pk_n, g_pk_rd, 10); g_ovs_bad++; }
+    g_pk_n = g_pk_rd = 0; g_rsa_n = g_dta_n = g_bfa_n = 0;
+    if (g_upq_n) up_flush();
 }
 
 /* ---------------------------------------------------------------- the RBackend members */
@@ -5073,7 +5320,9 @@ static void vk_submit(void *arg) {
         g_rww_ref_tk += tk() - tr; }   /* SPLAT_RING_WW: which heap pages were written since the last batch */
     if (g_scan_on) { LONG64 ts = tk(); Scan s; scan_begin(&s); for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s); g_tm[9] += tk() - ts; }      /* session 4: what this batch will need goes to the workers before it is replayed */
     { void nvn_front_racechk(const uint64_t *handles, int count, int phase); nvn_front_racechk(j->handles, j->count, 1);      /* round 18, TEST (SSBU_RACECHK) */
-      for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);
+      if (ov_batch_on()) ov_batch(j->handles, j->count, j->ticket);      /* OVERLAP 4 (SPLAT_OVERLAP=1) */
+      else for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);
+      if (g_ov_live && j->ticket > 0) { InterlockedExchange64(&g_ov_jobdone, j->ticket); if (g_ov_ev) SetEvent(g_ov_ev); }      /* OVERLAP 5: a game wait for it takes the queue now */
       nvn_front_racechk(j->handles, j->count, 2); }
     { LONG64 tb = tk(); cb_batch_end(); g_be_tk[1] += tk() - tb; }
     {   /* TEST 2026-12-04, SPLAT_DETERMINISM=1 (with SSBU_SYNC_SUBMIT=1): every batch is finished by the GPU and its results are
@@ -6076,6 +6325,10 @@ swap: ;
         }        if (g_dp_n) {
             printf("nvn_vk_prep: frames %lld..%lld ms/frame: textures %.2f (handle %.2f, vt_get %.2f [check %.2f x%.0f, upload %.2f x%.1f], view+layout %.2f, sampler %.2f), buffers %.2f, pass+pipeline+state %.2f, vertex input %.2f, descriptors+push %.2f (%.1f draws/frame)%c",
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
+        if (g_ovs_batches) { printf("nvn_vk_overlap: so far %lld batches, %lld record walks, %lld packets; segment ends: ring wrap %lld, compute sync %lld, compute assembly %lld, command %lld, wrap in a record walk %lld; images first asked in a record walk %lld, not captured this batch %lld; mismatches %lld | last segment %.0f %% of the commands; released %lld at the capture end, %lld in the record walk, %lld at the batch end, %.2f ms after the batch start (batch %.2f ms); not yet: lag bits %lld, earlier frames %lld, write-back in flight %lld, write-back not recorded %lld | batches with linear targets %lld: the last such pass starts at %.0f %%, ends at %.0f %% of the commands (%lld end with it open)%c",
+            (long long)g_ovs_batches, (long long)g_ovs_walks, (long long)g_ovs_pk, (long long)g_ovs_flush[0], (long long)g_ovs_flush[1], (long long)g_ovs_flush[2], (long long)g_ovs_flush[3], (long long)g_ovs_flush[4], (long long)g_ov_late, (long long)g_ov_uncap, (long long)g_ovs_bad, g_ovs_ops ? 100.0 * g_ovs_last_ops / g_ovs_ops : 0.0,
+            (long long)g_ovs_rel[0], (long long)g_ovs_rel[1], (long long)g_ovs_rel[2], (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) ? g_ovs_rel_tk * 1000.0 / tkf_uc() / (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) : 0.0,
+            g_ovs_batches ? g_ovs_batch_tk * 1000.0 / tkf_uc() / g_ovs_batches : 0.0, (long long)g_ovs_norel[0], (long long)g_ovs_norel[1], (long long)g_ovs_norel[2], (long long)g_ovs_norel[3], (long long)g_ovs_wb_n, g_ovs_wb_n ? g_ovs_wb_pos / 10.0 / g_ovs_wb_n : 0.0, g_ovs_wb_n > g_ovs_wb_open ? g_ovs_wb_endpos / 10.0 / (g_ovs_wb_n - g_ovs_wb_open) : 0.0, (long long)g_ovs_wb_open, 10); }
             if (g_rsm_hit + g_rsm_miss) printf("nvn_vk_rsm: frames %lld..%lld: sampler memo %.0f hits + %.0f misses per frame (%.0f %%)%c", (long long)frame - 300, (long long)frame, g_rsm_hit / 300.0, g_rsm_miss / 300.0, 100.0 * (double)g_rsm_hit / (double)(g_rsm_hit + g_rsm_miss), 10);
             g_rsm_hit = g_rsm_miss = 0;
             if (g_pw_on > 0 && frame % 600 == 0) { char b[600]; int o = snprintf(b, sizeof b, "splat_passwhy: frames ..%lld: small passes ended at lines:", (long long)frame);
