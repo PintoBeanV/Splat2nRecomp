@@ -5322,7 +5322,7 @@ static DWORD WINAPI rec_thread_main(void *arg) {
 }
 static int mtrec_on(void) {
     if (g_mtrec < 0) {
-        const char *e = getenv("SPLAT_MTREC"); g_mtrec = e ? atoi(e) : 0;
+        const char *e = getenv("SPLAT_MTREC"); g_mtrec = e ? atoi(e) : 2;      /* 2026-12-17: on by default (A07 / A04b / Mission04 checked); SPLAT_MTREC=0 off, =1 synchronous */
         if (g_mtrec > 0) {
             g_rec_go = CreateEventA(NULL, FALSE, FALSE, NULL); g_rec_done = CreateEventA(NULL, FALSE, FALSE, NULL); g_rec_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
             g_rec_thread = g_rec_go && g_rec_done && g_rec_wake ? CreateThread(NULL, 1 << 20, rec_thread_main, NULL, 0, &g_rec_tid) : NULL;
@@ -5427,7 +5427,7 @@ release:
 }
 static int ov_batch_on(void) {
     static int on = -1;
-    if (on < 0) { on = getenv("SPLAT_OVERLAP") ? atoi(getenv("SPLAT_OVERLAP")) : 0; if (!on && getenv("SPLAT_MTREC") && atoi(getenv("SPLAT_MTREC")) > 0) on = 1; g_ov_relmode = on >= 2; g_ov_wbguard = on >= 3; if (g_ov_relmode) { g_ov_ev = CreateEventA(NULL, FALSE, FALSE, NULL); InterlockedExchange(&g_ov_live, 1); } if (on > 0) { printf("splat_overlap: on (each batch: capture walk, then record walk)%s%c", g_ov_relmode ? "; the game's fence wait is answered after the capture" : "", 10); fflush(stdout); } }
+    if (on < 0) { on = getenv("SPLAT_OVERLAP") ? atoi(getenv("SPLAT_OVERLAP")) : 0; if (!on && (!getenv("SPLAT_MTREC") || atoi(getenv("SPLAT_MTREC")) > 0)) on = 1; g_ov_relmode = on >= 2; g_ov_wbguard = on >= 3; if (g_ov_relmode) { g_ov_ev = CreateEventA(NULL, FALSE, FALSE, NULL); InterlockedExchange(&g_ov_live, 1); } if (on > 0) { printf("splat_overlap: on (each batch: capture walk, then record walk)%s%c", g_ov_relmode ? "; the game's fence wait is answered after the capture" : "", 10); fflush(stdout); } }
     return on && !D.has_ckpt && !splat_passlog_on() && !nvn_front_draw_tag() && !g_szf_w;
 }
 static void ov_batch(const uint64_t *h, int n, LONG64 ticket) {
