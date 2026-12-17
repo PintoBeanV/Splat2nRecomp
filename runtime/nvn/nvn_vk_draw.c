@@ -5226,6 +5226,7 @@ static void replay(uint64_t handle, int depth) {
 #define OV_STN ((size_t)((char *)&R.dyn_dirty - (char *)&R.tpool))
 static char *g_ov_snap, *g_ov_keep; static const uint64_t *g_ov_h; static int g_ov_hn;
 static LONG64 g_ovs_batches, g_ovs_walks, g_ovs_pk, g_ovs_bad;
+static LONG64 g_ovs_rec_tk;      /* MTREC step 0: time in record walks (the rest of a batch = capture) */
 static void ov_seg_reset(LONG64 lo) { g_ov_lo = lo; memcpy(g_ov_snap, OV_ST0, OV_STN); }
 static void ov_flush_to(LONG64 hi) {      /* the record walk of the segment [g_ov_lo, hi); then hi starts a new one */
     if (g_ov_phase != 1) return;
@@ -5233,11 +5234,13 @@ static void ov_flush_to(LONG64 hi) {      /* the record walk of the segment [g_o
         LONG64 seq = g_ov_seq, cur = g_ov_cur;
         memcpy(g_ov_keep, OV_ST0, OV_STN); memcpy(OV_ST0, g_ov_snap, OV_STN);
         g_ov_phase = 2; g_ov_hi = hi;
+        LONG64 rt0_ = tk();
         for (LONG64 i = g_ov_lo; i < hi; i++) {
             g_ov_seq = i; exec_ov(g_ovq[i].m, g_ovq[i].depth); g_ov_rec_seq = i;
             if (!(i & 31) && g_ov_tcap > g_ov_rel) ov_try_release(1);
         }
         up_flush_upto(hi - 1);
+        g_ovs_rec_tk += tk() - rt0_;
         g_ov_phase = 1; g_ov_seq = seq; g_ov_cur = cur;
         if (memcmp(g_ov_keep, OV_ST0, OV_STN)) {      /* the record walk must end in the state the capture walk had */
             g_ovs_bad++;
@@ -6346,6 +6349,7 @@ swap: ;
         }        if (g_dp_n) {
             printf("nvn_vk_prep: frames %lld..%lld ms/frame: textures %.2f (handle %.2f, vt_get %.2f [check %.2f x%.0f, upload %.2f x%.1f], view+layout %.2f, sampler %.2f), buffers %.2f, pass+pipeline+state %.2f, vertex input %.2f, descriptors+push %.2f (%.1f draws/frame)%c",
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
+        if (g_ovs_batches) { static LONG64 lb_tk, lr_tk; printf("nvn_vk_mtrec: frames %lld..%lld ms/frame: batch %.2f = capture %.2f + record %.2f%c", (long long)frame - 300, (long long)frame, (g_ovs_batch_tk - lb_tk) * k, (g_ovs_batch_tk - lb_tk - (g_ovs_rec_tk - lr_tk)) * k, (g_ovs_rec_tk - lr_tk) * k, 10); lb_tk = g_ovs_batch_tk; lr_tk = g_ovs_rec_tk; }
         if (g_ovs_batches) { printf("nvn_vk_overlap: so far %lld batches, %lld record walks, %lld packets; segment ends: ring wrap %lld, compute sync %lld, compute assembly %lld, command %lld, wrap in a record walk %lld; images first asked in a record walk %lld, not captured this batch %lld; mismatches %lld | last segment %.0f %% of the commands; released %lld at the capture end, %lld in the record walk, %lld at the batch end, %.2f ms after the batch start (batch %.2f ms); not yet: lag bits %lld, earlier frames %lld, write-back in flight %lld, write-back not recorded %lld | memo hits redone at record %lld; guards %lld, game waits at a guard %lld, render-thread opens %lld; batches with linear targets %lld: the last such pass starts at %.0f %%, ends at %.0f %% of the commands (%lld end with it open)%c",
             (long long)g_ovs_batches, (long long)g_ovs_walks, (long long)g_ovs_pk, (long long)g_ovs_flush[0], (long long)g_ovs_flush[1], (long long)g_ovs_flush[2], (long long)g_ovs_flush[3], (long long)g_ovs_flush[4], (long long)g_ov_late, (long long)g_ov_uncap, (long long)g_ovs_bad, g_ovs_ops ? 100.0 * g_ovs_last_ops / g_ovs_ops : 0.0,
             (long long)g_ovs_rel[0], (long long)g_ovs_rel[1], (long long)g_ovs_rel[2], (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) ? g_ovs_rel_tk * 1000.0 / tkf_uc() / (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) : 0.0,
