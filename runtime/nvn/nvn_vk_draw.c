@@ -2516,7 +2516,7 @@ static LONG64 g_rsx[4];      /* 2026-12-02: resolve_sampler split (nvn_vk_prep l
  * layout the memo saw and not a bound target of the pass, gives the same view, layout and sampler again: no pool lookup,
  * no change check, no view search, no sampler hash. Only plain sampled reads are kept (no depth copy, no feedback, no
  * dummy). Off with diagnostics (passlog, device-loss markers); E039's skipped-draw targets take the slow path. SPLAT_RS_MEMO=0: off. */
-typedef struct { uint64_t nh; const void *tp, *sp; LONG64 pgen; uint32_t gen; int dim; Tex *t; VTex *vt; VkImageView view; VkImageLayout layout; VkSampler smp; } RsMemo;
+typedef struct { uint64_t nh; const void *tp, *sp; LONG64 pgen; uint32_t gen; int dim; Tex *t; VTex *vt; VkImageView view; VkImageLayout layout; VkSampler smp; View nview; SamplerParams nsp; int nr; } RsMemo;      /* nview / nsp / nr: what the handle gave (OVERLAP: a capture-walk hit re-checked at record) */
 static RsMemo g_rsm[1024];
 static int g_rsm_on = -1;
 static LONG64 g_rsm_hit, g_rsm_miss;
@@ -2525,8 +2525,8 @@ static const volatile LONG64 *g_rsm_pgen; static const uint32_t *g_rsm_serial;
  * staged; their copies wait in the upload queue while g_up_defer is held). rs_rec (record): layouts, feedback barriers,
  * view, sampler, memo store. draw_prepare runs every rs_cap of a draw, up_flush, then every rs_rec. SPLAT_OV_SPLIT=0: the
  * two halves back to back per sampler (the old order). */
-typedef struct { int s, i, r, slot; VStage *v; Tex *t; VTex *vt; View view; SamplerParams sp; RsMemo *m; LONG64 pg0; uint32_t gen0; DTexInfo *di; } RsPend;
-static RsPend *g_rsa; static int g_rsa_n, g_rsa_cap, g_rs_cap;      /* OVERLAP 3: the samplers a draw's capture left to rs_rec (per batch in overlap mode) */
+typedef struct { int s, i, r, slot; VStage *v; Tex *t; VTex *vt; View view; SamplerParams sp; RsMemo *m; LONG64 pg0; uint32_t gen0; DTexInfo *di; int memo; VkImageView mview; VkSampler msmp; VkImageLayout mlay; } RsPend;
+static RsPend *g_rsa; static int g_rsa_n, g_rsa_cap, g_rs_cap; static LONG64 g_ovs_memo_redo;      /* OVERLAP 3: the samplers a draw's capture left to rs_rec (per batch in overlap mode) */
 static void rs_rec(RsPend *p);
 static void resolve_sampler(int s, VStage *v, int i) {
     if (g_psplit < 0) g_psplit = getenv("SPLAT_PREPSPLIT") && atoi(getenv("SPLAT_PREPSPLIT"));
@@ -2536,18 +2536,23 @@ static void resolve_sampler(int s, VStage *v, int i) {
     unsigned u = v->smp[i].unit;
     RsMemo *m = NULL; int cand = 0;      /* cand: this resolve is a plain sampled read (memo it) */
     LONG64 pg0 = 0; uint32_t gen0 = 0;   /* the generations BEFORE the lookup (a change during it: not memoed as current) */
-    if (g_rsm_on && g_ov_phase != 1 && u < 32 && !D.has_ckpt && !g_szf_w && !splat_passlog_full()) {
+    if (g_rsm_on && u < 32 && !D.has_ckpt && !g_szf_w && !splat_passlog_full()) {
         uint64_t nh = R.nvn_tex[s][u];
         m = &g_rsm[(unsigned)((nh ^ (nh >> 20) ^ (nh >> 37) ^ ((uintptr_t)R.tpool >> 6)) * 0x9E3779B1u) >> 22];
         Tex *mt = m->t; VTex *mv = m->vt;
         if (mt && m->nh == nh && m->tp == R.tpool && m->sp == R.spool && m->dim == v->smp[i].dim && m->gen == g_rsm_gen && m->pgen == *g_rsm_pgen &&
-            !mt->dead && mt->vk == mv && !mv->upq && mt->checked == *g_rsm_serial && mv->layout == m->layout && R.depth.tex != mt) {
+            !mt->dead && mt->vk == mv && (g_ov_phase == 1 || (!mv->upq && mv->layout == m->layout)) && mt->checked == *g_rsm_serial && R.depth.tex != mt) {      /* (capture walk: layout re-checked at record) */
             int attached = 0;
             for (int k = 0; k < R.ncol; k++) attached |= R.col[k].tex == mt;
             for (int k = 0; k < g_nskip_mem; k++) attached |= g_skip_mem[k] == mt->mem;      /* E039: the slow path notes who reads a skipped draw's target */
             if (!attached) {
                 if (mt->b.height == 1 && mt->b.width <= 256 && mt->b.format == 0x2e) { g_tiny_draw = R.frame_draws; g_tiny_frame = g_rframe; }
                 g_dtex[g_ndtex].view = m->view; g_dtex[g_ndtex].smp = m->smp; g_dtex[g_ndtex].layout = m->layout;
+                if (g_ov_phase == 1) {      /* OVERLAP: kept for the record walk, which checks the layout then */
+                    RsPend p_ = {s, i, m->nr, g_ndtex, v, mt, mv, m->nview, m->nsp, NULL, 0, 0, NULL, 1, m->view, m->smp, m->layout};
+                    if (g_rsa_n == g_rsa_cap) { g_rsa_cap = g_rsa_cap ? g_rsa_cap * 2 : 1024; g_rsa = realloc(g_rsa, (size_t)g_rsa_cap * sizeof *g_rsa); if (!g_rsa) vkd_fail("sampler list: out of memory"); }
+                    g_rsa[g_rsa_n++] = p_;
+                }
                 g_ndtex++; g_rsm_hit++;
                 g_rsx[0] += STK() - rs_t;
                 return;
@@ -2600,6 +2605,10 @@ static void resolve_sampler(int s, VStage *v, int i) {
     g_ndtex++;
 }
 static void rs_rec(RsPend *p) {
+        if (p->memo) {      /* a capture-walk memo hit: still valid if nothing changed the image's layout since */
+            if (p->vt->layout == p->mlay && p->t->vk == p->vt && !p->vt->upq) { g_dtex[p->slot].view = p->mview; g_dtex[p->slot].smp = p->msmp; g_dtex[p->slot].layout = p->mlay; return; }
+            g_ovs_memo_redo++;
+        }
         LONG64 rs_t = STK();
         int s = p->s, i = p->i, r = p->r; unsigned u = p->v->smp[i].unit; VStage *v = p->v; Tex *t = p->t; VTex *vt = p->vt;
         View view = p->view; SamplerParams sp = p->sp; RsMemo *m = p->m; LONG64 pg0 = p->pg0; uint32_t gen0 = p->gen0; DTexInfo *di = p->di;
@@ -2650,6 +2659,7 @@ static void rs_rec(RsPend *p) {
         if (r & 2) g_dtex[g_ndtex].smp = sampler_get(&sp);
         g_rsx[3] += STK() - rs_t;
         if (m && cand && t->vk == vt && vt->layout == g_dtex[g_ndtex].layout && t->checked == *g_rsm_serial) {      /* a plain sampled read: remember it */
+            m->nview = p->view; m->nsp = p->sp; m->nr = p->r;
             m->nh = R.nvn_tex[s][u]; m->vt = vt; m->tp = R.tpool; m->sp = R.spool; m->pgen = pg0; m->gen = gen0; m->dim = dim; m->t = t;
             m->view = g_dtex[g_ndtex].view; m->layout = g_dtex[g_ndtex].layout; m->smp = g_dtex[g_ndtex].smp;
         } else if (m) m->t = NULL;
@@ -4302,14 +4312,19 @@ static LONG CALLBACK wbg_veh(EXCEPTION_POINTERS *x) {
     if (VirtualQuery((void *)a, &mi, sizeof mi) && mi.State == MEM_COMMIT && (mi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE))) return EXCEPTION_CONTINUE_EXECUTION;
     return EXCEPTION_CONTINUE_SEARCH;
 }
-static void wbg_guard(uint8_t *p, uint64_t n, int si) {     /* render thread, at wb_record */
+static int g_ov_wbguard;      /* OVERLAP 5 (SPLAT_OVERLAP=3): write-back pages guarded from the capture on; pages rounded OUT inside the texture's storage */
+static void wbg_range(const uint8_t *p, uint64_t n, uint64_t limit, uintptr_t *lo, uintptr_t *hi) {
+    *lo = ((uintptr_t)p + 4095) & ~(uintptr_t)4095; *hi = ((uintptr_t)p + n) & ~(uintptr_t)4095;
+    if (g_ov_wbguard && !((uintptr_t)p & 4095)) { uintptr_t h2 = ((uintptr_t)p + n + 4095) & ~(uintptr_t)4095; if (h2 <= (uintptr_t)p + limit) *hi = h2; }
+}
+static void wbg_guard(uint8_t *p, uint64_t n, int si, uint64_t limit) {     /* render thread, at wb_record (and the capture walk, OVERLAP 3) */
     if (g_wbg_on < 0) {
-        const char *e = getenv("SPLAT_RTWB_GUARD"); g_wbg_on = e && *e == '1';     /* off by default (never needed for E059) */
+        const char *e = getenv("SPLAT_RTWB_GUARD"); g_wbg_on = (e && *e == '1') || g_ov_wbguard;     /* off by default (never needed for E059); on for OVERLAP 3 */
         if (g_wbg_on) AddVectoredExceptionHandler(1, wbg_veh);
         g_wbg_render_tid = GetCurrentThreadId();
     }
     if (!g_wbg_on || !p) return;
-    uintptr_t lo = ((uintptr_t)p + 4095) & ~(uintptr_t)4095, hi = ((uintptr_t)p + n) & ~(uintptr_t)4095;
+    uintptr_t lo, hi; wbg_range(p, n, limit, &lo, &hi);
     if (hi <= lo) return;
     AcquireSRWLockExclusive(&g_wbg_lock);
     int free_i = -1, i;
@@ -4325,9 +4340,9 @@ static void wbg_guard(uint8_t *p, uint64_t n, int si) {     /* render thread, at
     } else g_wbg_full++;
     ReleaseSRWLockExclusive(&g_wbg_lock);
 }
-static void wbg_release(int si, const uint8_t *p, uint64_t n) {   /* render thread, at collection: open the pages of this result */
+static void wbg_release(int si, const uint8_t *p, uint64_t n, uint64_t limit) {   /* render thread, at collection: open the pages of this result */
     if (g_wbg_on <= 0 || !p) return;
-    uintptr_t lo = ((uintptr_t)p + 4095) & ~(uintptr_t)4095, hi = ((uintptr_t)p + n) & ~(uintptr_t)4095;
+    uintptr_t lo, hi; wbg_range(p, n, limit, &lo, &hi);
     AcquireSRWLockExclusive(&g_wbg_lock);
     for (int i = 0; i < WBG_MAX; i++) if (g_wbg[i].hi && g_wbg[i].lo == lo && g_wbg[i].hi == hi) { if (g_wbg[i].si == si) wbg_open_locked(i); break; }
     ReleaseSRWLockExclusive(&g_wbg_lock);
@@ -4361,7 +4376,7 @@ static void wb_record(void) {
         copy_layout(vt, r, e->bl ? (int64_t)vt->w * (tex_format(t->b.format) ? tex_format(t->b.format)->bpb : 4) : t->b.stride, 0, 1, &e->L);     /* block-linear: tight rows, re-tiled at collection */
         if (!e->L.size || e->L.span > t->storage) { g_wb_skip++; continue; }
         e->buf = vbuf_new(e->L.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &e->mem); e->t = t; e->out = t->mem; e->w = t->b.width; e->h = t->b.height; e->fmt = t->b.format;
-        if (!e->bl && e->L.span <= (256u << 10)) wbg_guard(e->out, e->L.span, si);      /* E059: CPU reads wait for this result */
+        if (!e->bl && e->L.span <= (256u << 10)) wbg_guard(e->out, e->L.span, si, t->storage);      /* E059: CPU reads wait for this result */
         VkImageLayout was = vt->layout;
         vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy c; memset(&c, 0, sizeof c);
@@ -4386,7 +4401,7 @@ static void wb_collect_slot(int si) {             /* the fence of slot si has si
         if (!alive && !e->bl && e->out && g_wb_dead++ < 4) { printf("nvn_vk_rtwb: frame %lld: linear target %dx%d format 0x%x was finalized before its fence: result written to its pool memory %p anyway\n", (long long)g_cur_frame, e->w, e->h, e->fmt, (void *)e->out); fflush(stdout); }   /* E059 */
         if ((alive && t->mem) || (!e->bl && e->out)) {
             const uint8_t *src = (const uint8_t *)e->mem.map; uint8_t *out = e->out ? e->out : t->mem;
-            if (!e->bl) wbg_release(si, out, L->span);
+            if (!e->bl) wbg_release(si, out, L->span, e->t ? e->t->storage : 0);
             if (e->bl && alive) {                                 /* E059: tight rows -> the texture's GOB layout */
                 TexLayout TL;
                 if (tex_layout(&TL, t->b.target, t->b.format, t->b.width, t->b.height, t->b.depth, t->b.levels, t->b.flags & ~0x50, 0,
@@ -5132,7 +5147,7 @@ static volatile LONG64 g_ov_rel; static LONG64 g_ov_tcap, g_ov_wb_seq = -1, g_ov
 static uint64_t g_ov_base; static LONG64 g_ov_bframe = -1; static int g_ov_relmode;
 static LONG64 g_ovs_wb_n, g_ovs_wb_pos, g_ovs_wb_open, g_ovs_wb_endpos;
 static LONG64 g_ovs_rel[3], g_ovs_rel_tk, g_ovs_batch_tk, g_ovs_last_ops, g_ovs_ops, g_ovs_norel[4];
-static void ov_try_release(int where); static LONG64 g_ov_tcur;
+static void ov_try_release(int where); static LONG64 g_ov_tcur, g_ov_ropen0;
 typedef struct { const Cmd *m; int depth; } OvOp;
 static OvOp *g_ovq; static int g_ovq_cap;      /* the capture walk's commands in order (CALLs flattened): the record walks run slices of it */
 static void ov_seg_reset(LONG64 lo);
@@ -5179,7 +5194,11 @@ static void exec_ov(const Cmd *m, int depth) {
     if (m->op == OP_COUNTER_RESET) { if (a[0] < 17) g_fake_counter[a[0]] = 0; return; }
     exec_(m, depth);
     if (m->op == OP_TARGETS) {      /* OVERLAP 5: the last pass with linear targets (written back for the game) and the command that ends it */
-        int lin = 0; for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex; if (nvn_front_tex_alive(t) && (t->b.flags & 0x50)) lin = 1; }
+        int lin = 0; for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex; if (nvn_front_tex_alive(t) && (t->b.flags & 0x50)) { lin = 1;
+            static int nl; if (nl++ < 16) printf("splat_ovwb: frame %lld linear target %dx%d f0x%x flags 0x%x stride %d mem %p storage %zu (page offset %u)%c", (long long)g_rframe, t->b.width, t->b.height, t->b.format, t->b.flags, (int)t->b.stride, (void *)t->mem, (size_t)t->storage, (unsigned)((uintptr_t)t->mem & 4095), 10); } }
+        if (lin && g_ov_wbguard) for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex;
+            if (nvn_front_tex_alive(t) && (t->b.flags & 0x50) && t->mem && t->b.stride > 0) { uint64_t span = (uint64_t)t->b.stride * (uint64_t)(t->b.height > 0 ? t->b.height : 1);
+                if (span <= (256u << 10) && span <= t->storage) wbg_guard(t->mem, span, -2, t->storage); } }
         if (lin) { g_ov_wb_seq = seq; g_ov_wb_end = 0x7fffffffffffffffLL; } else if (g_ov_wb_seq >= 0 && g_ov_wb_end > seq) g_ov_wb_end = seq;
     }
 }
@@ -5262,21 +5281,23 @@ static void ov_try_release(int where) {
     if ((nvn_sync_lag_bits() & 33) != 33) { g_ovs_norel[0]++; return; }      /* only with the lag rule it was written for */
     vk_poll_done();
     if (R.done < g_ov_base) { g_ovs_norel[1]++; return; }
-    for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && g_wb[i].n) { g_ovs_norel[2]++; return; }
+    if (!(g_ov_wbguard && g_wbg_render_opens == g_ov_ropen0)) for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && g_wb[i].n) { g_ovs_norel[2]++; return; }
+    if (g_ov_wbguard && g_wbg_render_opens == g_ov_ropen0) goto release;      /* OVERLAP 3: the game waits at the guarded pages instead */
     if ((R.recording && g_wb[R.cur].n) || g_wb_ntgt || (g_ov_wb_seq >= 0 && g_ov_rec_seq < g_ov_wb_end)) { g_ovs_norel[3]++; return; }
+release:
     InterlockedExchange64(&g_ov_rel, g_ov_tcap); if (g_ov_ev) SetEvent(g_ov_ev);
     g_ovs_rel[where]++; g_ovs_rel_tk += tk() - g_ov_t0;
 }
 static int ov_batch_on(void) {
     static int on = -1;
-    if (on < 0) { on = getenv("SPLAT_OVERLAP") ? atoi(getenv("SPLAT_OVERLAP")) : 0; g_ov_relmode = on >= 2; if (g_ov_relmode) { g_ov_ev = CreateEventA(NULL, FALSE, FALSE, NULL); InterlockedExchange(&g_ov_live, 1); } if (on > 0) { printf("splat_overlap: on (each batch: capture walk, then record walk)%s%c", g_ov_relmode ? "; the game's fence wait is answered after the capture" : "", 10); fflush(stdout); } }
+    if (on < 0) { on = getenv("SPLAT_OVERLAP") ? atoi(getenv("SPLAT_OVERLAP")) : 0; g_ov_relmode = on >= 2; g_ov_wbguard = on >= 3; if (g_ov_relmode) { g_ov_ev = CreateEventA(NULL, FALSE, FALSE, NULL); InterlockedExchange(&g_ov_live, 1); } if (on > 0) { printf("splat_overlap: on (each batch: capture walk, then record walk)%s%c", g_ov_relmode ? "; the game's fence wait is answered after the capture" : "", 10); fflush(stdout); } }
     return on && !D.has_ckpt && !splat_passlog_on() && !nvn_front_draw_tag() && !g_szf_w;
 }
 static void ov_batch(const uint64_t *h, int n, LONG64 ticket) {
     if (!g_ov_snap) { g_ov_snap = malloc(OV_STN); g_ov_keep = malloc(OV_STN); if (!g_ov_snap || !g_ov_keep) vkd_fail("overlap: out of memory"); }
     g_ov_batch++; g_ovs_batches++; g_ov_t0 = tk(); g_ov_tcur = g_ov_relmode ? ticket : 0;
     if ((LONG64)g_rframe != g_ov_bframe) { g_ov_bframe = (LONG64)g_rframe; g_ov_base = R.serial + (R.recording ? 1 : 0); }      /* earlier frames: everything submitted or recorded so far */
-    g_ov_wb_seq = -1; g_ov_wb_end = 0x7fffffffffffffffLL; g_ov_rec_seq = -1;
+    g_ov_wb_seq = -1; g_ov_wb_end = 0x7fffffffffffffffLL; g_ov_rec_seq = -1; g_ov_ropen0 = g_wbg_render_opens;
     g_ov_h = h; g_ov_hn = n; g_ov_seq = 0; g_pk_n = g_pk_rd = 0; g_rsa_n = g_dta_n = g_bfa_n = 0; g_ovt_n = g_ovt_rd = 0;
     if (g_upq_n) up_flush();
     g_ov_phase = 1; g_up_defer++;
@@ -6325,10 +6346,10 @@ swap: ;
         }        if (g_dp_n) {
             printf("nvn_vk_prep: frames %lld..%lld ms/frame: textures %.2f (handle %.2f, vt_get %.2f [check %.2f x%.0f, upload %.2f x%.1f], view+layout %.2f, sampler %.2f), buffers %.2f, pass+pipeline+state %.2f, vertex input %.2f, descriptors+push %.2f (%.1f draws/frame)%c",
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
-        if (g_ovs_batches) { printf("nvn_vk_overlap: so far %lld batches, %lld record walks, %lld packets; segment ends: ring wrap %lld, compute sync %lld, compute assembly %lld, command %lld, wrap in a record walk %lld; images first asked in a record walk %lld, not captured this batch %lld; mismatches %lld | last segment %.0f %% of the commands; released %lld at the capture end, %lld in the record walk, %lld at the batch end, %.2f ms after the batch start (batch %.2f ms); not yet: lag bits %lld, earlier frames %lld, write-back in flight %lld, write-back not recorded %lld | batches with linear targets %lld: the last such pass starts at %.0f %%, ends at %.0f %% of the commands (%lld end with it open)%c",
+        if (g_ovs_batches) { printf("nvn_vk_overlap: so far %lld batches, %lld record walks, %lld packets; segment ends: ring wrap %lld, compute sync %lld, compute assembly %lld, command %lld, wrap in a record walk %lld; images first asked in a record walk %lld, not captured this batch %lld; mismatches %lld | last segment %.0f %% of the commands; released %lld at the capture end, %lld in the record walk, %lld at the batch end, %.2f ms after the batch start (batch %.2f ms); not yet: lag bits %lld, earlier frames %lld, write-back in flight %lld, write-back not recorded %lld | memo hits redone at record %lld; guards %lld, game waits at a guard %lld, render-thread opens %lld; batches with linear targets %lld: the last such pass starts at %.0f %%, ends at %.0f %% of the commands (%lld end with it open)%c",
             (long long)g_ovs_batches, (long long)g_ovs_walks, (long long)g_ovs_pk, (long long)g_ovs_flush[0], (long long)g_ovs_flush[1], (long long)g_ovs_flush[2], (long long)g_ovs_flush[3], (long long)g_ovs_flush[4], (long long)g_ov_late, (long long)g_ov_uncap, (long long)g_ovs_bad, g_ovs_ops ? 100.0 * g_ovs_last_ops / g_ovs_ops : 0.0,
             (long long)g_ovs_rel[0], (long long)g_ovs_rel[1], (long long)g_ovs_rel[2], (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) ? g_ovs_rel_tk * 1000.0 / tkf_uc() / (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) : 0.0,
-            g_ovs_batches ? g_ovs_batch_tk * 1000.0 / tkf_uc() / g_ovs_batches : 0.0, (long long)g_ovs_norel[0], (long long)g_ovs_norel[1], (long long)g_ovs_norel[2], (long long)g_ovs_norel[3], (long long)g_ovs_wb_n, g_ovs_wb_n ? g_ovs_wb_pos / 10.0 / g_ovs_wb_n : 0.0, g_ovs_wb_n > g_ovs_wb_open ? g_ovs_wb_endpos / 10.0 / (g_ovs_wb_n - g_ovs_wb_open) : 0.0, (long long)g_ovs_wb_open, 10); }
+            g_ovs_batches ? g_ovs_batch_tk * 1000.0 / tkf_uc() / g_ovs_batches : 0.0, (long long)g_ovs_norel[0], (long long)g_ovs_norel[1], (long long)g_ovs_norel[2], (long long)g_ovs_norel[3], (long long)g_ovs_memo_redo, (long long)g_wbg_guards, (long long)g_wbg_waits, (long long)g_wbg_render_opens, (long long)g_ovs_wb_n, g_ovs_wb_n ? g_ovs_wb_pos / 10.0 / g_ovs_wb_n : 0.0, g_ovs_wb_n > g_ovs_wb_open ? g_ovs_wb_endpos / 10.0 / (g_ovs_wb_n - g_ovs_wb_open) : 0.0, (long long)g_ovs_wb_open, 10); }
             if (g_rsm_hit + g_rsm_miss) printf("nvn_vk_rsm: frames %lld..%lld: sampler memo %.0f hits + %.0f misses per frame (%.0f %%)%c", (long long)frame - 300, (long long)frame, g_rsm_hit / 300.0, g_rsm_miss / 300.0, 100.0 * (double)g_rsm_hit / (double)(g_rsm_hit + g_rsm_miss), 10);
             g_rsm_hit = g_rsm_miss = 0;
             if (g_pw_on > 0 && frame % 600 == 0) { char b[600]; int o = snprintf(b, sizeof b, "splat_passwhy: frames ..%lld: small passes ended at lines:", (long long)frame);
