@@ -445,6 +445,8 @@ static void skip_note(int what, uint64_t vh, uint64_t fh) {
     { static int nl; if (nl++ < 600) printf("nvn_vk_skip: frame %lld: a draw left out, its %s was not ready: vertex code %016llx, fragment code %016llx\n", (long long)nvn_front_frame_next(), what ? "pipeline (stage library or link)" : "stage", (unsigned long long)vh, (unsigned long long)fh); }
 }
 static DWORD g_render_tid;                         /* (tentative; defined again below) */
+static DWORD g_rec_tid;                            /* MTREC: the record thread (0: none) */
+static int rt_side(void) { DWORD t = GetCurrentThreadId(); return t == g_render_tid || (g_rec_tid && t == g_rec_tid); }      /* the render thread or the record thread (a draw is being recorded) */
 static void area_draw_wait(void);                  /* Splat2PC 2026-12-07 (with the area mode, further down) */
 static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     Stage *st = &p->st[s];
@@ -454,7 +456,7 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     if (!st->code) return NULL;
     if (v && v->state == 2 && v->fo == fo && key_fits(s, key, v->key, v->dep, v->tex_units)) return v->ok ? v : NULL;
     if (!ssrc_of(&src, p, s)) return NULL;
-    if (GetCurrentThreadId() == g_render_tid) area_draw_wait();      /* Splat2PC 2026-12-07: a stage not ready for this draw while a newly loaded area's work runs: that work first (run 6: the look-ahead's workers made the stages, the render thread waited for them in the middle of the Plaza's cutscene) */
+    if (rt_side()) area_draw_wait();      /* Splat2PC 2026-12-07: a stage not ready for this draw while a newly loaded area's work runs: that work first (run 6: the look-ahead's workers made the stages, the render thread waited for them in the middle of the Plaza's cutscene) */
     if (s != 5 && skip_active()) {                 /* shader_wait = skip: only what is ready */
         VStage *busy = NULL;
         uint64_t hb = ssrc_hb(&src);
@@ -539,7 +541,7 @@ static void fb_note(int kind, const FbRec *f, LONG64 ticks) {
     InterlockedIncrement64(!valid ? &g_fb_none[kind] : hit ? &g_fb_hit[kind] : &g_fb_miss[kind]);
     if (kind == 0 && !hit) InterlockedIncrement64(&g_pc_dirty);      /* session 14: a stage library the pipeline cache did not have: the file on disk is now older than the cache */
     if (valid && !hit) InterlockedAdd64(&g_fb_miss_ns[kind], (LONG64)f->duration);
-    if (GetCurrentThreadId() == g_render_tid && g_in_fight) {
+    if (rt_side() && g_in_fight) {
         static int nl;
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
         if (hit) { g_fb_fhit[kind]++; g_fb_fhit_tk[kind] += ticks; } else { g_fb_fmiss[kind]++; g_fb_fmiss_tk[kind] += ticks; }
@@ -632,7 +634,7 @@ static PairLib *pairlib_ensure(VStage *vs, VStage *fs, int samples, int sshade, 
     l->state = 2;
     WakeAllConditionVariable(&g_sh_cv);
     LeaveCriticalSection(&g_sh_lock);
-    if (GetCurrentThreadId() == g_render_tid) {    /* compiled at a draw: the hold the libraries are there to remove */
+    if (rt_side()) {    /* compiled at a draw: the hold the libraries are there to remove */
         g_gpl_draw++; g_gpl_draw_tk += dt; if (dt > g_gpl_draw_max) g_gpl_draw_max = dt;
         if (holdlog_on()) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); printf("nvn_vk_hold: frame %lld (%s): PAIR LIBRARY compiled at the draw, %.2f ms: vertex code %016llx (forced outputs %x), fragment code %016llx (%s)\n", (long long)nvn_front_frame_next(), g_in_fight ? "fight" : "no fight",
                                    (double)dt * 1000.0 / (double)fq.QuadPart, (unsigned long long)vs->hb, vs->fo, (unsigned long long)(fs ? fs->hb : 0), fs && fs->fragonly ? "a fragment stage of a program without a vertex stage" : "a program with both stages, or a pair the look-ahead met"); }
@@ -736,7 +738,7 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     VkPipeline *lib = alone ? &v->lib2 : &v->lib;
     volatile LONG *state = alone ? &v->lib2_state : &v->lib_state;
     int mine = 0;
-    if (*state == 0 && GetCurrentThreadId() == g_render_tid) area_draw_wait();      /* a draw would compile it now: first let a newly loaded area's work end (it may be among it: then a cache hit) */
+    if (*state == 0 && rt_side()) area_draw_wait();      /* a draw would compile it now: first let a newly loaded area's work end (it may be among it: then a cache hit) */
     LONG64 t0 = tk();
     *how = 0;
     gpl_universal();
@@ -799,7 +801,7 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     *state = 2;
     WakeAllConditionVariable(&g_sh_cv);
     LeaveCriticalSection(&g_sh_lock);
-    if (GetCurrentThreadId() == g_render_tid) {
+    if (rt_side()) {
         g_gpl_draw++; g_gpl_draw_tk += dt; if (dt > g_gpl_draw_max) g_gpl_draw_max = dt;
         if (holdlog_on()) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); printf("nvn_vk_hold: frame %lld (%s): STAGE LIBRARY compiled at the draw, %.2f ms: %s code %016llx (key %x %x %x %x, forced outputs %x)%s\n", (long long)nvn_front_frame_next(), g_in_fight ? "fight" : "no fight",
                                    (double)dt * 1000.0 / (double)fq.QuadPart, isfs ? "fragment" : "vertex", (unsigned long long)v->hb, v->key[0], v->key[1], v->key[2], v->key[3], v->fo, alone ? " (a vertex stage drawn without a fragment stage)" : ""); }
@@ -884,7 +886,7 @@ static double pipe_build_inner(Pipe *p) {
         fb_note(1, &fb_all, dt);
         p->layout = g_ulayout; p->dl[0] = g_udl[0]; p->dl[1] = g_udl[1]; p->nb[0] = 66; p->nb[1] = 128; p->push0 = 0; p->libbed = 1; p->lib_how = (uint8_t)how;
         InterlockedIncrement64(&R.pipelines);
-        if (GetCurrentThreadId() == g_render_tid) { g_gpl_dlink++; g_gpl_dlink_tk += dt; if (dt > g_gpl_dlink_max) g_gpl_dlink_max = dt; if (g_in_fight) g_gpl_dlink_fight++; }
+        if (rt_side()) { g_gpl_dlink++; g_gpl_dlink_tk += dt; if (dt > g_gpl_dlink_max) g_gpl_dlink_max = dt; if (g_in_fight) g_gpl_dlink_fight++; }
         else { InterlockedIncrement64(&g_gpl_link); InterlockedAdd64(&g_gpl_link_tk, dt); }
         EnterCriticalSection(&g_sh_lock);
         p->state = 2;
@@ -908,7 +910,7 @@ static double pipe_build_inner(Pipe *p) {
         LONG64 dt = tk() - t1;
         p->layout = l->layout; p->dl[0] = l->dl[0]; p->dl[1] = l->dl[1]; p->nb[0] = l->nb[0]; p->nb[1] = l->nb[1]; p->push0 = l->push0; p->libbed = 1; p->lib_how = (uint8_t)how;
         InterlockedIncrement64(&R.pipelines);
-        if (GetCurrentThreadId() == g_render_tid) { g_gpl_dlink++; g_gpl_dlink_tk += dt; if (dt > g_gpl_dlink_max) g_gpl_dlink_max = dt; if (g_in_fight) g_gpl_dlink_fight++; }
+        if (rt_side()) { g_gpl_dlink++; g_gpl_dlink_tk += dt; if (dt > g_gpl_dlink_max) g_gpl_dlink_max = dt; if (g_in_fight) g_gpl_dlink_fight++; }
         else { InterlockedIncrement64(&g_gpl_link); InterlockedAdd64(&g_gpl_link_tk, dt); }
         EnterCriticalSection(&g_sh_lock);
         p->state = 2;
@@ -1219,7 +1221,7 @@ static HANDLE g_pw_thread[16], g_pw_gate;
  * job at the lowest priority: every worker back to normal priority (each sets its own again at its next job). */
 static int g_pw_nthread;
 static void workers_boost(void) {
-    if (g_offline || GetCurrentThreadId() != g_render_tid) return;
+    if (g_offline || !rt_side()) return;
     for (int i = 0; i < g_pw_nthread; i++) if (g_pw_thread[i]) SetThreadPriority(g_pw_thread[i], THREAD_PRIORITY_NORMAL);
     g_boosts++;
 }
@@ -2171,8 +2173,8 @@ static void scan_sig(Scan *s) {
     s->sig_tag = (uint32_t)fnv(0xcbf29ce484222325ULL, &s->sig, sizeof s->sig);
 }
 static void scan_begin(Scan *s) {
-    s->prog[0] = R.prog[0]; s->prog[1] = R.prog[1]; s->ncol = R.ncol; memcpy(s->col, R.col, sizeof s->col); s->depth = R.depth;
-    s->nattr = R.nattr; memcpy(s->vattr, R.vattr, sizeof s->vattr); s->attr_new = 1; s->logic = R.logic;
+    s->prog[0] = RN.prog[0]; s->prog[1] = RN.prog[1]; s->ncol = RN.ncol; memcpy(s->col, RN.col, sizeof s->col); s->depth = RN.depth;
+    s->nattr = RN.nattr; memcpy(s->vattr, RN.vattr, sizeof s->vattr); s->attr_new = 1; s->logic = RN.logic;
     scan_sig(s);
 }
 static void scan_draw(Scan *s, unsigned prim) {
@@ -2189,12 +2191,12 @@ static void scan_draw(Scan *s, unsigned prim) {
         }
     }
     uint64_t w[6] = {(uint64_t)(uintptr_t)p0->st[0].code ^ ((uint64_t)p0->serial << 44), p1 ? (uint64_t)(uintptr_t)p1->st[1].code ^ ((uint64_t)p1->serial << 44) : 0, s->sig_tag, tclass[prim] | (uint64_t)s->logic << 8 | (uint64_t)(p1 ? p1->sample_shading & 1 : 0) << 16,
-                     (uint64_t)s->ints << 32 | s->sints, (uint64_t)R.tex_int[0] << 32 | R.tex_int[1]};
+                     (uint64_t)s->ints << 32 | s->sints, (uint64_t)RN.tex_int[0] << 32 | RN.tex_int[1]};
     uint64_t tag = fnv(0xcbf29ce484222325ULL, w, sizeof w) | 1;
     unsigned slot = (unsigned)(tag >> 20) & 8191;
     if (g_scan_seen[slot] == tag) return;
     g_scan_seen[slot] = tag;
-    uint32_t key0[4] = {s->ints, s->sints, R.tex_int[0], R.tex_sint[0]}, key1[4] = {0, 0, R.tex_int[1], R.tex_sint[1]};
+    uint32_t key0[4] = {s->ints, s->sints, RN.tex_int[0], RN.tex_sint[0]}, key1[4] = {0, 0, RN.tex_int[1], RN.tex_sint[1]};
     VStage *vs = p0->st[0].vk, *fs = p1 ? p1->st[1].vk : NULL;
     int fs_made = !p1 || (fs && fs->state == 2 && fs->fo == 0 && key_fits(1, key1, fs->key, fs->dep, fs->tex_units));
     int vs_made = fs_made && vs && vs->state == 2 && key_fits(0, key0, vs->key, vs->dep, vs->tex_units) && vs->fo == (fs && fs->ok ? fs->in_attr & ~(vs->out_attr & ~vs->fo) : 0);

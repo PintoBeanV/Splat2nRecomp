@@ -347,16 +347,9 @@ static VkBuffer vbuf_new(uint64_t size, VkFlags usage, VMem *mem) {
 #define NSLOT 8
 typedef struct { VkCommandBuffer cmd; VkFence fence; VkDescriptorPool pool[16]; int npool, ipool, pending; uint64_t serial; LONG64 ts_frame; } Slot;
 typedef struct VTex VTex;
-static struct {
-    Slot slot[NSLOT]; int cur, recording; uint64_t serial, done;      /* serial: number of the last submission; done: every submission up to here has finished */
-    VkCommandBuffer cmd;
-    /* stream ring */
-    VkBuffer ring; VMem ring_mem; uint64_t ring_pos, ring_size; uint32_t gen;
-    struct { uint64_t addr, size, off; uint32_t gen; } acache[8192];
-    VkBuffer zero; VMem zero_mem;
-    /* pass */
-    int in_pass, pass_w, pass_h;
-    int pass_rs; float pass_sx, pass_sy;           /* track O: the pass draws into scaled images (pass_w, pass_h are the images'; sx, sy = image / game) */
+/* MTREC step 1 (2026-12-17): the NVN state block, one copy per walking thread: RN is the calling thread's copy (the render
+ * thread and every other thread: g_rn_main; the record thread: g_rn_rec). Was part of R. */
+typedef struct {
     /* NVN state as left by the commands executed so far */
     TexPool *tpool; SamplerPool *spool;
     Prog *prog[6];
@@ -373,6 +366,20 @@ static struct {
     int scissor[4], have_viewport, have_scissor, rast_discard, depth_clamp, restart, render_off;
     int ncol; TargetRef col[8], depth; int have_targets;
     int64_t row_stride, image_stride;
+} RNState;
+static RNState g_rn_main, g_rn_rec;
+static __declspec(thread) RNState *t_rn = &g_rn_main;
+#define RN (*t_rn)
+static struct {
+    Slot slot[NSLOT]; int cur, recording; uint64_t serial, done;      /* serial: number of the last submission; done: every submission up to here has finished */
+    VkCommandBuffer cmd;
+    /* stream ring */
+    VkBuffer ring; VMem ring_mem; uint64_t ring_pos, ring_size; uint32_t gen;
+    struct { uint64_t addr, size, off; uint32_t gen; } acache[8192];
+    VkBuffer zero; VMem zero_mem;
+    /* pass */
+    int in_pass, pass_w, pass_h;
+    int pass_rs; float pass_sx, pass_sy;           /* track O: the pass draws into scaled images (pass_w, pass_h are the images'; sx, sy = image / game) */
     int dyn_dirty, vi_dirty, dyn3_dirty, dyn3_samples;      /* dyn3: the extended-dynamic-state-3 group (blend, masks, polygon mode, multisample) */
     void *pipe_bound;
     LONG64 frame_draws, frame_skipped, frame_clears, pipelines, modules, uploads, upload_bytes, images, images_live, views, ring_wraps, feedback, flushes, sets;
@@ -1055,8 +1062,8 @@ static void vk_drop_now(Tex *t) {
     InterlockedExchange(&t->vk_dropped, 1);
     if (!vt) return;
     t->vk = NULL;
-    for (int i = 0; i < 8; i++) if (R.col[i].tex == t) { pass_end(); R.col[i].tex = NULL; }
-    if (R.depth.tex == t) { pass_end(); R.depth.tex = NULL; }
+    for (int i = 0; i < 8; i++) if (RN.col[i].tex == t) { pass_end(); RN.col[i].tex = NULL; }
+    if (RN.depth.tex == t) { pass_end(); RN.depth.tex = NULL; }
     if (--vt->refs > 0) return;      /* Splat2PC (E016): other texture records still use this image */
     vsh_remove(vt);
     if (g_ngarbage == g_garbage_cap) { g_garbage_cap = g_garbage_cap ? g_garbage_cap * 2 : 256; g_garbage = realloc(g_garbage, sizeof *g_garbage * (size_t)g_garbage_cap); }
@@ -2192,81 +2199,81 @@ static int pass_begin(void) {
     /* E055, 2026-12-05 (SPLAT_SYNC_LAG bit 32): the SH write-back passes go to the GPU in their own submission at once, so the
      * game's lagged frame wait can wait for just that submission (vk_sync_wait) and the rest of the frame stays in flight */
     if (g_wb_split) {      /* once per run of write-back passes (the SH passes come in a row: a submit after each was ~13 a frame) */
-        int lin = 0; for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex; if (nvn_front_tex_alive(t) && (t->b.flags & 0x50)) lin = 1; }
+        int lin = 0; for (int i = 0; i < RN.ncol; i++) { Tex *t = RN.col[i].tex; if (nvn_front_tex_alive(t) && (t->b.flags & 0x50)) lin = 1; }
         if (!lin) { g_wb_split = 0; if ((nvn_sync_lag_bits() & 32) && R.recording) { cmd_submit(NULL, NULL); g_wb_splits++; } }
     }
     cmd_begin();
     R.pass_rs = 0;
     memset(ca, 0, sizeof ca); memset(&da, 0, sizeof da);
-    for (int i = 0; i < R.ncol; i++) {
-        Tex *t = R.col[i].tex;
+    for (int i = 0; i < RN.ncol; i++) {
+        Tex *t = RN.col[i].tex;
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO; ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (!nvn_front_tex_alive(t)) continue;
         VTex *vt = vt_get(t);
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
         t->gpu_written = 1;
-        if ((t->b.flags & 0x50) && wb_on() && g_wb_ntgt < 8) { if (target_level(&R.col[i]) == 0 && t->b.depth <= 1) g_wb_tgt[g_wb_ntgt++] = t; else g_wb_skip++; }      /* E026 */
+        if ((t->b.flags & 0x50) && wb_on() && g_wb_ntgt < 8) { if (target_level(&RN.col[i]) == 0 && t->b.depth <= 1) g_wb_tgt[g_wb_ntgt++] = t; else g_wb_skip++; }      /* E026 */
         else if (!(t->b.flags & 0x50) && wb_bl_on() && g_wb_ntgt < 8 && t->b.target == 1 && t->b.levels == 1 && t->b.depth <= 1 && t->storage && t->storage <= (64u << 10)) g_wb_tgt[g_wb_ntgt++] = t;   /* E059: small block-linear target (the game may read it on the CPU) */
-        {   VkImageView bv = blk_target(&R.col[i], vt);      /* E022: a compressed texture written through an uncompressed view */
-            if (bv) { ca[i].imageView = bv; ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; if (!w) { w = (int)blk_dim(vt->w, target_level(&R.col[i])); h = (int)blk_dim(vt->h, target_level(&R.col[i])); } continue; }
+        {   VkImageView bv = blk_target(&RN.col[i], vt);      /* E022: a compressed texture written through an uncompressed view */
+            if (bv) { ca[i].imageView = bv; ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; if (!w) { w = (int)blk_dim(vt->w, target_level(&RN.col[i])); h = (int)blk_dim(vt->h, target_level(&RN.col[i])); } continue; }
         }
         vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        ca[i].imageView = target_view(&R.col[i], vt); ca[i].imageLayout = vt->layout;
-        if (!w) { w = lvl_(vt->w, target_level(&R.col[i])); h = lvl_(vt->h, target_level(&R.col[i])); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
+        ca[i].imageView = target_view(&RN.col[i], vt); ca[i].imageLayout = vt->layout;
+        if (!w) { w = lvl_(vt->w, target_level(&RN.col[i])); h = lvl_(vt->h, target_level(&RN.col[i])); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
     }
-    if (nvn_front_tex_alive(R.depth.tex)) {
-        VTex *vt = vt_get(R.depth.tex);
-        R.depth.tex->gpu_written = 1;
+    if (nvn_front_tex_alive(RN.depth.tex)) {
+        VTex *vt = vt_get(RN.depth.tex);
+        RN.depth.tex->gpu_written = 1;
         if (vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT) nvn_vk_missing("a colour format bound as depth target");
-        else if (RS_ON && rs_ui_native() && vt->rs && !R.pass_rs && w && (lvl_(vt->w, target_level(&R.depth)) != w || lvl_(vt->h, target_level(&R.depth)) != h)) g_rs_mixed++;      /* session 9 (SSBU_VK_UI_NATIVE): an unscaled colour target with a scaled depth target: the pass runs WITHOUT depth (counted, reported at exit); PR #8 review: != (not <), above 1.0 the scaled depth is LARGER than the colour */
+        else if (RS_ON && rs_ui_native() && vt->rs && !R.pass_rs && w && (lvl_(vt->w, target_level(&RN.depth)) != w || lvl_(vt->h, target_level(&RN.depth)) != h)) g_rs_mixed++;      /* session 9 (SSBU_VK_UI_NATIVE): an unscaled colour target with a scaled depth target: the pass runs WITHOUT depth (counted, reported at exit); PR #8 review: != (not <), above 1.0 the scaled depth is LARGER than the colour */
         else {
             vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO; da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            da.imageView = target_view(&R.depth, vt); da.imageLayout = vt->layout;
+            da.imageView = target_view(&RN.depth, vt); da.imageLayout = vt->layout;
             if (vt->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
             if (vt->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &da;
-            if (!w) { w = lvl_(vt->w, target_level(&R.depth)); h = lvl_(vt->h, target_level(&R.depth)); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
+            if (!w) { w = lvl_(vt->w, target_level(&RN.depth)); h = lvl_(vt->h, target_level(&RN.depth)); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
         }
     }
     if (!w) return 0;
-    { Tex *c0 = R.ncol ? R.col[0].tex : NULL; if (c0 && !wintex_is(c0)) g_last_off = c0; }
+    { Tex *c0 = RN.ncol ? RN.col[0].tex : NULL; if (c0 && !wintex_is(c0)) g_last_off = c0; }
     {   /* TEST aid: SPLAT_PASSLOG_ON_TARGET=<w>x<h>: pass-log (and save the targets of) the first frame that renders into such a target */
         /* optional ":<w2>x<h2>": only when the pass before rendered into a w2 x h2 target (a pass ORDER, not just a size) */
         static int tw = -1, th, pw, ph, lw, lh, tf = -1; if (tw < 0) { const char *e = getenv("SPLAT_PASSLOG_ON_TARGET"); tw = pw = 0; if (e) { sscanf(e, "%dx%d:%dx%d", &tw, &th, &pw, &ph); const char *at = strchr(e, '@'); if (at) tf = (int)strtol(at + 1, NULL, 16); } }      /* E035: "@<hex format>" = only targets of that format */
-        Tex *c0 = R.ncol ? R.col[0].tex : NULL;
+        Tex *c0 = RN.ncol ? RN.col[0].tex : NULL;
         int prev_ok = !pw || (lw == pw && lh == ph);
         if (c0) { lw = c0->b.width; lh = c0->b.height; }
-        if (tw && c0 && c0->b.width == tw && c0->b.height == th && prev_ok && (tf < 0 || (int)c0->b.format == tf)) { tw = 0; g_passlog_at = g_rframe; g_passlog_shot = g_rframe; printf("splat_pass: frame %lld renders into a %dx%d target: pass log of this frame; target format 0x%x mem %p, view set 0x%x format 0x%x\n", (long long)g_rframe, c0->b.width, c0->b.height, c0->b.format, (void *)c0->mem, R.col[0].view.set, R.col[0].view.format); fflush(stdout); }
+        if (tw && c0 && c0->b.width == tw && c0->b.height == th && prev_ok && (tf < 0 || (int)c0->b.format == tf)) { tw = 0; g_passlog_at = g_rframe; g_passlog_shot = g_rframe; printf("splat_pass: frame %lld renders into a %dx%d target: pass log of this frame; target format 0x%x mem %p, view set 0x%x format 0x%x\n", (long long)g_rframe, c0->b.width, c0->b.height, c0->b.format, (void *)c0->mem, RN.col[0].view.set, RN.col[0].view.format); fflush(stdout); }
     }
     {   /* TEST aid (E024): SPLAT_TGT_WATCH=<w>x<h>:<hex format>: every pass (any frame, first 600) with such a colour target,
          * each target's layer/level: which layers of an array texture are ever written */
         static int ww = -1, wh, wf, wfrom; static volatile LONG wn; if (ww < 0) { const char *e = getenv("SPLAT_TGT_WATCH"); ww = 0; if (e) sscanf(e, "%dx%d:%x:%d", &ww, &wh, &wf, &wfrom); }      /* :<from frame> optional */
-        if (ww && g_rframe >= wfrom) for (int i = 0; i < R.ncol; i++) {
-            Tex *ct = R.col[i].tex;
+        if (ww && g_rframe >= wfrom) for (int i = 0; i < RN.ncol; i++) {
+            Tex *ct = RN.col[i].tex;
             if (!ct || ct->b.width != ww || ct->b.height != wh || (int)ct->b.format != wf) continue;
             if (InterlockedIncrement(&wn) > 600) break;
             char buf[400]; int n = snprintf(buf, sizeof buf, "splat_twatch: frame %lld mem %p:", (long long)g_rframe, (void *)ct->mem);
-            for (int k = 0; k < R.ncol && n < 380; k++) n += snprintf(buf + n, sizeof buf - n, " [%d L%d m%d]", k, (R.col[k].view.set & 2) ? (int)R.col[k].view.lay0 : 0, target_level(&R.col[k]));
+            for (int k = 0; k < RN.ncol && n < 380; k++) n += snprintf(buf + n, sizeof buf - n, " [%d L%d m%d]", k, (RN.col[k].view.set & 2) ? (int)RN.col[k].view.lay0 : 0, target_level(&RN.col[k]));
             printf("%s\n", buf); break;
         }
     }
-    if (splat_passlog_on()) for (int i = 0; i < R.ncol; i++) {      /* Splat2PC: every distinct colour target of the pass-logged frame, saved at its present */
-        Tex *ct = R.col[i].tex; int k;
+    if (splat_passlog_on()) for (int i = 0; i < RN.ncol; i++) {      /* Splat2PC: every distinct colour target of the pass-logged frame, saved at its present */
+        Tex *ct = RN.col[i].tex; int k;
         if (!ct || wintex_is(ct)) continue;
         for (k = 0; k < g_pl_ntgt && g_pl_tgt[k] != ct; k++) {}
         if (k == g_pl_ntgt && g_pl_ntgt < PL_TGT_MAX) g_pl_tgt[g_pl_ntgt++] = ct;
     }      /* Splat2PC: SPLAT_SHOT_OFF */
-    { Tex *c0 = R.ncol ? R.col[0].tex : NULL; fl_pass(w, h, c0 ? (int)c0->b.format : 0, c0 && wintex_is(c0), R.ncol, ri.pDepthAttachment != NULL); }      /* session 13: the flash detector's pass list */
+    { Tex *c0 = RN.ncol ? RN.col[0].tex : NULL; fl_pass(w, h, c0 ? (int)c0->b.format : 0, c0 && wintex_is(c0), RN.ncol, ri.pDepthAttachment != NULL); }      /* session 13: the flash detector's pass list */
     {   /* Splat2PC, SPLAT_PASSLOG=<frame>: every pass begun in that presented frame, with the draws of the frame so far */
         int pl = (int)g_rframe;
         if (splat_passlog_on()) {
-            Tex *c0 = R.ncol ? R.col[0].tex : NULL, *dt = R.depth.tex && !R.depth.tex->dead ? R.depth.tex : NULL;
-            printf("splat_pass: frame %d: %d colour, first %dx%d format 0x%x%s | depth format 0x%x | %dx%d | draws so far %lld, clears so far %lld\n", pl, R.ncol,
+            Tex *c0 = RN.ncol ? RN.col[0].tex : NULL, *dt = RN.depth.tex && !RN.depth.tex->dead ? RN.depth.tex : NULL;
+            printf("splat_pass: frame %d: %d colour, first %dx%d format 0x%x%s | depth format 0x%x | %dx%d | draws so far %lld, clears so far %lld\n", pl, RN.ncol,
                    c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0, c0 && wintex_is(c0) ? " WINDOW" : "", dt ? (int)dt->b.format : 0, w, h,
                    (long long)R.frame_draws, (long long)R.frame_clears);
             if (c0 && splat_passlog_full())      /* E024: which memory / layer / level the pass writes */
                 printf("splat_ptgt: frame %d: colour 0 mem %p layers %d levels %d target %d view set 0x%x format 0x%x layer %d level %d\n", pl, (void *)c0->mem, nvn_front_tex_layers(c0),
-                       nvn_front_tex_levels(c0), (int)c0->b.target, (unsigned)R.col[0].view.set, (unsigned)R.col[0].view.format, (int)R.col[0].view.lay0, target_level(&R.col[0]));
+                       nvn_front_tex_levels(c0), (int)c0->b.target, (unsigned)RN.col[0].view.set, (unsigned)RN.col[0].view.format, (int)RN.col[0].view.lay0, target_level(&RN.col[0]));
         }
     }
     {   /* session 9, SSBU_VK_UILOG=<n>: every pass begun in the n-th battle frame ("nvn_vk_ui:" lines): its targets, whether the
@@ -2274,9 +2281,9 @@ static int pass_begin(void) {
         static int uil = -2, np;
         if (uil == -2) uil = getenv("SSBU_VK_UILOG") ? atoi(getenv("SSBU_VK_UILOG")) : -1;
         if (uil > 0 && g_battle_frames == uil) {
-            Tex *c0 = R.ncol ? R.col[0].tex : NULL, *dt = R.depth.tex && !R.depth.tex->dead ? R.depth.tex : NULL;
-            printf("nvn_vk_ui: pass %d: %d colour, first %dx%d format 0x%x level %d%s%s | depth %dx%d format 0x%x%s | image size of the pass %dx%d | %lld draws so far, %lld dispatches so far\n", np++, R.ncol,
-                   c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0, c0 ? target_level(&R.col[0]) : 0, c0 && wintex_is(c0) ? " WINDOW TEXTURE" : "", c0 && c0->vk && ((VTex *)c0->vk)->rs ? " (scaled)" : "",
+            Tex *c0 = RN.ncol ? RN.col[0].tex : NULL, *dt = RN.depth.tex && !RN.depth.tex->dead ? RN.depth.tex : NULL;
+            printf("nvn_vk_ui: pass %d: %d colour, first %dx%d format 0x%x level %d%s%s | depth %dx%d format 0x%x%s | image size of the pass %dx%d | %lld draws so far, %lld dispatches so far\n", np++, RN.ncol,
+                   c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0, c0 ? target_level(&RN.col[0]) : 0, c0 && wintex_is(c0) ? " WINDOW TEXTURE" : "", c0 && c0->vk && ((VTex *)c0->vk)->rs ? " (scaled)" : "",
                    dt ? dt->b.width : 0, dt ? dt->b.height : 0, dt ? (int)dt->b.format : 0, dt && dt->vk && ((VTex *)dt->vk)->rs ? " (scaled)" : "", w, h, (long long)R.frame_draws, (long long)R.dispatches);
         }
     }
@@ -2285,16 +2292,16 @@ static int pass_begin(void) {
         static int on = -1;
         if (on < 0) on = getenv("SSBU_VK_RTLOG") && atoi(getenv("SSBU_VK_RTLOG"));
         if (on) {
-            int cf = R.ncol && R.col[0].tex ? (int)R.col[0].tex->b.format : 0, df = R.depth.tex ? (int)R.depth.tex->b.format : 0, lv = R.ncol && R.col[0].tex ? target_level(&R.col[0]) : R.depth.tex ? target_level(&R.depth) : 0, i;
-            for (i = 0; i < g_rtlog_n; i++) if (g_rtlog[i].w == w && g_rtlog[i].h == h && g_rtlog[i].ncol == R.ncol && g_rtlog[i].cf == cf && g_rtlog[i].df == df && g_rtlog[i].lv == lv) break;
-            if (i == g_rtlog_n && g_rtlog_n < 256) { g_rtlog[i].w = w; g_rtlog[i].h = h; g_rtlog[i].ncol = R.ncol; g_rtlog[i].cf = cf; g_rtlog[i].df = df; g_rtlog[i].lv = lv; g_rtlog[i].first = nvn_front_frame_next(); g_rtlog_n++; }
+            int cf = RN.ncol && RN.col[0].tex ? (int)RN.col[0].tex->b.format : 0, df = RN.depth.tex ? (int)RN.depth.tex->b.format : 0, lv = RN.ncol && RN.col[0].tex ? target_level(&RN.col[0]) : RN.depth.tex ? target_level(&RN.depth) : 0, i;
+            for (i = 0; i < g_rtlog_n; i++) if (g_rtlog[i].w == w && g_rtlog[i].h == h && g_rtlog[i].ncol == RN.ncol && g_rtlog[i].cf == cf && g_rtlog[i].df == df && g_rtlog[i].lv == lv) break;
+            if (i == g_rtlog_n && g_rtlog_n < 256) { g_rtlog[i].w = w; g_rtlog[i].h = h; g_rtlog[i].ncol = RN.ncol; g_rtlog[i].cf = cf; g_rtlog[i].df = df; g_rtlog[i].lv = lv; g_rtlog[i].first = nvn_front_frame_next(); g_rtlog_n++; }
             if (i < 256) { g_rtlog[i].n++; if (g_in_fight) g_rtlog[i].fight++; }
         }
     }
     cmd_begin();                                   /* vt_get may have submitted (ring wrap) */
-    ri.renderArea.extent.width = (uint32_t)w; ri.renderArea.extent.height = (uint32_t)h; ri.layerCount = 1; ri.colorAttachmentCount = (uint32_t)R.ncol; ri.pColorAttachments = ca;
-    if (g_pt_on > 0) { Tex *c0 = R.ncol ? R.col[0].tex : NULL; pt_mark(w, h, R.ncol, c0 ? (int)c0->b.format : 0, ri.pDepthAttachment != NULL, c0 && wintex_is(c0), 0); }
-    CKPT_OP("pass begin (first colour view, w, h, colour count)", ca[0].imageView, w, h, R.ncol);
+    ri.renderArea.extent.width = (uint32_t)w; ri.renderArea.extent.height = (uint32_t)h; ri.layerCount = 1; ri.colorAttachmentCount = (uint32_t)RN.ncol; ri.pColorAttachments = ca;
+    if (g_pt_on > 0) { Tex *c0 = RN.ncol ? RN.col[0].tex : NULL; pt_mark(w, h, RN.ncol, c0 ? (int)c0->b.format : 0, ri.pDepthAttachment != NULL, c0 && wintex_is(c0), 0); }
+    CKPT_OP("pass begin (first colour view, w, h, colour count)", ca[0].imageView, w, h, RN.ncol);
     dtm_pass_begin(w, h);
     vkCmdBeginRendering(R.cmd, &ri); g_pass_no++;
     R.in_pass = 1; R.pass_w = w; R.pass_h = h;
@@ -2372,12 +2379,12 @@ static void ckpt_mark(int kind, unsigned prim, uint32_t count, uint32_t inst, ui
     d->seq = seq; d->frame = nvn_front_frame_next(); d->kind = (uint8_t)kind; d->prim = (uint8_t)prim; d->itype = (uint8_t)itype; d->count = count; d->inst = inst; d->first = first; d->base = base;
     d->serial = R.serial + 1;
     if (kind != 2) {
-        d->prog = R.prog[1] ? R.prog[1]->serial : R.prog[0] ? R.prog[0]->serial : -1;
+        d->prog = RN.prog[1] ? RN.prog[1]->serial : RN.prog[0] ? RN.prog[0]->serial : -1;
         if (g_dvs) { d->vs = g_dvs->id; d->vs_hb = g_dvs->hb; }
         if (g_dfs) { d->fs = g_dfs->id; d->fs_hb = g_dfs->hb; }
         d->ntex = (uint8_t)(g_ndtex < 12 ? g_ndtex : 12);
         memcpy(d->tex, g_dtex_info, sizeof d->tex[0] * d->ntex);
-    } else d->prog = R.prog[5] ? R.prog[5]->serial : -1;
+    } else d->prog = RN.prog[5] ? RN.prog[5]->serial : -1;
     vkCmdSetCheckpointNV(R.cmd, (void *)(uintptr_t)seq);
 }
 static void ckpt_op(const char *what, uint64_t obj, int a, int b, int c) {      /* through CKPT_OP (D.has_ckpt) */
@@ -2537,13 +2544,13 @@ static void resolve_sampler(int s, VStage *v, int i) {
     RsMemo *m = NULL; int cand = 0;      /* cand: this resolve is a plain sampled read (memo it) */
     LONG64 pg0 = 0; uint32_t gen0 = 0;   /* the generations BEFORE the lookup (a change during it: not memoed as current) */
     if (g_rsm_on && u < 32 && !D.has_ckpt && !g_szf_w && !splat_passlog_full()) {
-        uint64_t nh = R.nvn_tex[s][u];
-        m = &g_rsm[(unsigned)((nh ^ (nh >> 20) ^ (nh >> 37) ^ ((uintptr_t)R.tpool >> 6)) * 0x9E3779B1u) >> 22];
+        uint64_t nh = RN.nvn_tex[s][u];
+        m = &g_rsm[(unsigned)((nh ^ (nh >> 20) ^ (nh >> 37) ^ ((uintptr_t)RN.tpool >> 6)) * 0x9E3779B1u) >> 22];
         Tex *mt = m->t; VTex *mv = m->vt;
-        if (mt && m->nh == nh && m->tp == R.tpool && m->sp == R.spool && m->dim == v->smp[i].dim && m->gen == g_rsm_gen && m->pgen == *g_rsm_pgen &&
-            !mt->dead && mt->vk == mv && (g_ov_phase == 1 || (!mv->upq && mv->layout == m->layout)) && mt->checked == *g_rsm_serial && R.depth.tex != mt) {      /* (capture walk: layout re-checked at record) */
+        if (mt && m->nh == nh && m->tp == RN.tpool && m->sp == RN.spool && m->dim == v->smp[i].dim && m->gen == g_rsm_gen && m->pgen == *g_rsm_pgen &&
+            !mt->dead && mt->vk == mv && (g_ov_phase == 1 || (!mv->upq && mv->layout == m->layout)) && mt->checked == *g_rsm_serial && RN.depth.tex != mt) {      /* (capture walk: layout re-checked at record) */
             int attached = 0;
-            for (int k = 0; k < R.ncol; k++) attached |= R.col[k].tex == mt;
+            for (int k = 0; k < RN.ncol; k++) attached |= RN.col[k].tex == mt;
             for (int k = 0; k < g_nskip_mem; k++) attached |= g_skip_mem[k] == mt->mem;      /* E039: the slow path notes who reads a skipped draw's target */
             if (!attached) {
                 if (mt->b.height == 1 && mt->b.width <= 256 && mt->b.format == 0x2e) { g_tiny_draw = R.frame_draws; g_tiny_frame = g_rframe; }
@@ -2563,7 +2570,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
     Tex *t = NULL;
     View view;
     SamplerParams sp;
-    int r = u < 32 ? nvn_front_handle(R.tpool, R.spool, R.nvn_tex[s][u], &t, &view, &sp) : 0;
+    int r = u < 32 ? nvn_front_handle(RN.tpool, RN.spool, RN.nvn_tex[s][u], &t, &view, &sp) : 0;
     { LONG64 n_ = STK(); g_rsx[0] += n_ - rs_t; rs_t = n_; }
     if ((r & 1) && t && t->b.height == 1 && t->b.width <= 256 && t->b.format == 0x2e) { g_tiny_draw = R.frame_draws; g_tiny_frame = g_rframe; }
     if ((r & 1) && t && g_szf_w && t->b.width == g_szf_w && t->b.height == g_szf_h) { g_szf_draw = R.frame_draws; g_szf_frame = g_rframe; }      /* E037: size:WxH full log */      /* a 1-row RGBA32F texture (exposure, histogram); not small LUTs or 1x1 stand-ins */      /* Splat2PC: SPLAT_PASSLOG_FULL=tiny */
@@ -2573,8 +2580,8 @@ static void resolve_sampler(int s, VStage *v, int i) {
     {   int pl = splat_passlog_full();      /* Splat2PC, SPLAT_PASSLOG=<frame>: what each sampler of each draw resolves to */
         if (pl)
             printf("splat_smp: draw %lld %s sampler %d unit %u dim %d handle %llx -> %s %dx%d format 0x%x%s (tpool %p) mem %p layers %d levels %d target %d view set 0x%x format 0x%x\n", (long long)R.frame_draws, s ? "fragment" : "vertex", i, u, v->smp[i].dim,
-                   (unsigned long long)(u < 32 ? R.nvn_tex[s][u] : 0), (r & 1) ? "texture" : "DUMMY", (r & 1) ? t->b.width : 0, (r & 1) ? t->b.height : 0, (r & 1) ? t->b.format : 0,
-                   (r & 1) && wintex_is(t) ? " WINDOW" : "", (void *)R.tpool, (r & 1) ? (void *)t->mem : NULL, (r & 1) ? nvn_front_tex_layers(t) : 0, (r & 1) ? nvn_front_tex_levels(t) : 0,
+                   (unsigned long long)(u < 32 ? RN.nvn_tex[s][u] : 0), (r & 1) ? "texture" : "DUMMY", (r & 1) ? t->b.width : 0, (r & 1) ? t->b.height : 0, (r & 1) ? t->b.format : 0,
+                   (r & 1) && wintex_is(t) ? " WINDOW" : "", (void *)RN.tpool, (r & 1) ? (void *)t->mem : NULL, (r & 1) ? nvn_front_tex_layers(t) : 0, (r & 1) ? nvn_front_tex_levels(t) : 0,
                    (r & 1) ? (int)t->b.target : -1, (unsigned)view.set, (unsigned)view.format);      /* E024: memory/layers/view of what is sampled */
         if (pl && (r & 1)) printf("splat_smpx: draw %lld unit %u gpu_written %d uploaded %d\n", (long long)R.frame_draws, u, (int)t->gpu_written, (int)t->uploaded);      /* E037 */
         if (pl && (r & 1) && getenv("SPLAT_PASSLOG_SAVE_SMP") && (int)t->b.width == atoi(getenv("SPLAT_PASSLOG_SAVE_SMP"))) {
@@ -2582,12 +2589,12 @@ static void resolve_sampler(int s, VStage *v, int i) {
             int k; for (k = 0; k < g_pl_ntgt && g_pl_tgt[k] != t; k++) {}
             if (k == g_pl_ntgt && g_pl_ntgt < PL_TGT_MAX) g_pl_tgt[g_pl_ntgt++] = t;
         }
-        if (pl && !(r & 1)) { void nvn_front_handle_why(TexPool *, uint64_t, char *, size_t); char why[160]; nvn_front_handle_why(R.tpool, u < 32 ? R.nvn_tex[s][u] : 0, why, sizeof why); printf("splat_smp:   DUMMY because %s\n", why); }
+        if (pl && !(r & 1)) { void nvn_front_handle_why(TexPool *, uint64_t, char *, size_t); char why[160]; nvn_front_handle_why(RN.tpool, u < 32 ? RN.nvn_tex[s][u] : 0, why, sizeof why); printf("splat_smp:   DUMMY because %s\n", why); }
     }
     if (r & 1) {
         if (g_nskip_mem && t->mem) for (int k = 0; k < g_nskip_mem; k++) if (g_skip_mem[k] == t->mem) {      /* E039: who reads what a skipped draw made */
             static int nl; if (nl++ < 24) printf("splat_skipuse: frame %lld draw %lld: %s unit %u samples %dx%d f0x%x mem %p (a target of skipped draws), program #%d\n", (long long)g_rframe, (long long)R.frame_draws,
-                s == 0 ? "vertex" : "fragment", u, t->b.width, t->b.height, t->b.format, (void *)t->mem, R.prog[s] ? R.prog[s]->serial : -1);
+                s == 0 ? "vertex" : "fragment", u, t->b.width, t->b.height, t->b.format, (void *)t->mem, RN.prog[s] ? RN.prog[s]->serial : -1);
             break; }
         rs_t = STK();
         VTex *vt = vt_get(t);
@@ -2614,15 +2621,15 @@ static void rs_rec(RsPend *p) {
         View view = p->view; SamplerParams sp = p->sp; RsMemo *m = p->m; LONG64 pg0 = p->pg0; uint32_t gen0 = p->gen0; DTexInfo *di = p->di;
         int g_ndtex = p->slot, cand = 0;      /* this sampler's entry (shadows the global count in this half) */
         EView e;
-        int attached = R.depth.tex == t, dim = v->smp[i].dim;
-        for (int k = 0; k < R.ncol; k++) attached |= R.col[k].tex == t;
+        int attached = RN.depth.tex == t, dim = v->smp[i].dim;
+        for (int k = 0; k < RN.ncol; k++) attached |= RN.col[k].tex == t;
         eview_of(t, vt, &view, &e);
         int have = target_dim(e.target);
         if (di) { di->fmt = (uint16_t)t->b.format; di->w = (uint16_t)t->b.width; di->h = (uint16_t)t->b.height; di->d = (uint16_t)t->b.depth; di->lv = (uint8_t)nvn_front_tex_levels(t); di->target = (uint8_t)e.target; }
         int ok = have == dim || (dim == DIM_2D && (have == DIM_2DA || have == DIM_CUBE || have == DIM_CUBEA)) || (dim == DIM_2DA && (have == DIM_2D || have == DIM_CUBE || have == DIM_CUBEA)) ||
                  (dim == DIM_CUBE && have == DIM_CUBEA) || (dim == DIM_CUBEA && have == DIM_CUBE) || (dim == DIM_1D && have == DIM_1DA) || (dim == DIM_1DA && have == DIM_1D) ||
                  ((dim == DIM_CUBE || dim == DIM_CUBEA) && (have == DIM_2DA) && e.nlay >= 6 && vt->w == vt->h);
-        if (ok && vt->samples == 1 && attached && R.depth.tex == t && vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && depth_copy_on()) {
+        if (ok && vt->samples == 1 && attached && RN.depth.tex == t && vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT && !vt->is3d && have_targets_live() && depth_copy_on()) {
             VTex *sh = depth_shadow(vt);              /* (AMD render bugs) the copy, not the bound image */
             g_dtex[g_ndtex].view = vt_view(sh, &e, dim, 0); g_dtex[g_ndtex].layout = sh->layout; if (di) di->dummy = 0;
         } else if (ok && vt->samples == 1) {
@@ -2630,8 +2637,8 @@ static void rs_rec(RsPend *p) {
                     {   /* 2026-10-20 (render bugs V): the first feedback passes in the log: which shader samples which bound target */
                         static int nfb;
                         if (nfb++ < 24) printf("nvn_vk_fb: frame %lld, program #%d, %s unit %u samples a bound %s target (format 0x%x, %d x %d, view kind %d), depth test %d write %d, colour mask %x, targets %d\n",
-                                               (long long)nvn_front_frame_next(), R.prog[s] ? R.prog[s]->serial : -1, s ? "fragment" : "vertex", u, R.depth.tex == t ? "DEPTH" : "COLOUR",
-                                               t->b.format, t->b.width, t->b.height, dim, (int)(R.ds & 1), (int)((R.ds >> 1) & 1), (unsigned)R.chanmask, R.ncol);
+                                               (long long)nvn_front_frame_next(), RN.prog[s] ? RN.prog[s]->serial : -1, s ? "fragment" : "vertex", u, RN.depth.tex == t ? "DEPTH" : "COLOUR",
+                                               t->b.format, t->b.width, t->b.height, dim, (int)(RN.ds & 1), (int)((RN.ds >> 1) & 1), (unsigned)RN.chanmask, RN.ncol);
                     } }
                 vt_layout(vt, VK_IMAGE_LAYOUT_GENERAL);
                 /* E035 2026-11-29 (SPLAT_FB_BARRIER=1, test): a draw that samples a colour target it also renders into
@@ -2644,7 +2651,7 @@ static void rs_rec(RsPend *p) {
                  * texture while sampling level N+1 of it, written by the pass just before. A layout already GENERAL
                  * gets no transition, so nothing ordered that pass's writes before these reads: stale texels came
                  * back as 30x17 blocks. Default: one barrier per pass (at its first such draw); =1: before every draw. */
-                if (R.depth.tex != t && (g_fb_barrier || g_pass_no + (R.in_pass ? 0 : 1) != g_fb_at_pass)) {
+                if (RN.depth.tex != t && (g_fb_barrier || g_pass_no + (R.in_pass ? 0 : 1) != g_fb_at_pass)) {
                     pass_end(); g_fb_at_pass = g_pass_no + 1;
                     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT };
                     vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
@@ -2653,14 +2660,14 @@ static void rs_rec(RsPend *p) {
             else { vt_layout(vt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); cand = 1; }
             g_dtex[g_ndtex].view = vt_view(vt, &e, dim, 0); g_dtex[g_ndtex].layout = vt->layout; if (di) di->dummy = 0;
         } else { static int n; R.dummy_kind++;
-            if (n < 3) printf("nvn_vk: (detail of the next line) frame %lld, program #%d, texture format 0x%x, %d x %d x %d, %d levels, draws so far with a dummy for a view-kind mismatch: %lld\n", (long long)nvn_front_frame_next(), R.prog[s] ? R.prog[s]->serial : -1, t->b.format, t->b.width, t->b.height, t->b.depth, nvn_front_tex_levels(t), (long long)R.dummy_kind);
+            if (n < 3) printf("nvn_vk: (detail of the next line) frame %lld, program #%d, texture format 0x%x, %d x %d x %d, %d levels, draws so far with a dummy for a view-kind mismatch: %lld\n", (long long)nvn_front_frame_next(), RN.prog[s] ? RN.prog[s]->serial : -1, t->b.format, t->b.width, t->b.height, t->b.depth, nvn_front_tex_levels(t), (long long)R.dummy_kind);
             if (n++ < 20) printf("nvn_vk: texture unit %u of the %s stage: the shader declares view kind %d, the texture is kind %d (target %d, %d samples): a dummy is bound\n", u, s ? "fragment" : "vertex", dim, have, e.target, vt->samples); }
         { LONG64 n_ = STK(); g_rsx[2] += n_ - rs_t; rs_t = n_; }
         if (r & 2) g_dtex[g_ndtex].smp = sampler_get(&sp);
         g_rsx[3] += STK() - rs_t;
         if (m && cand && t->vk == vt && vt->layout == g_dtex[g_ndtex].layout && t->checked == *g_rsm_serial) {      /* a plain sampled read: remember it */
             m->nview = p->view; m->nsp = p->sp; m->nr = p->r;
-            m->nh = R.nvn_tex[s][u]; m->vt = vt; m->tp = R.tpool; m->sp = R.spool; m->pgen = pg0; m->gen = gen0; m->dim = dim; m->t = t;
+            m->nh = RN.nvn_tex[s][u]; m->vt = vt; m->tp = RN.tpool; m->sp = RN.spool; m->pgen = pg0; m->gen = gen0; m->dim = dim; m->t = t;
             m->view = g_dtex[g_ndtex].view; m->layout = g_dtex[g_ndtex].layout; m->smp = g_dtex[g_ndtex].smp;
         } else if (m) m->t = NULL;
 }
@@ -2734,39 +2741,39 @@ static int dsh_on(void) { if (g_dsh_on < 0) { const char *e = getenv("SPLAT_DYN_
 static void set_dynamic_state(void) {
     VkViewport vp;
     VkRect2D sc;
-    uint64_t d = R.ds;
-    float x = R.have_viewport ? R.viewport[0] : 0, y = R.have_viewport ? R.viewport[1] : 0, w = R.have_viewport ? R.viewport[2] : (float)R.pass_w, h = R.have_viewport ? R.viewport[3] : (float)R.pass_h;
-    if (R.pass_rs && R.have_viewport) { x *= R.pass_sx; w *= R.pass_sx; y *= R.pass_sy; h *= R.pass_sy; }      /* track O: the game's rectangle on the scaled image */
-    vp.x = x; vp.y = y + h; vp.width = w; vp.height = -h; vp.minDepth = R.drange[0]; vp.maxDepth = R.drange[1];      /* NVN upper-left origin: clip y = +1 is row y (design, section 3) */
+    uint64_t d = RN.ds;
+    float x = RN.have_viewport ? RN.viewport[0] : 0, y = RN.have_viewport ? RN.viewport[1] : 0, w = RN.have_viewport ? RN.viewport[2] : (float)R.pass_w, h = RN.have_viewport ? RN.viewport[3] : (float)R.pass_h;
+    if (R.pass_rs && RN.have_viewport) { x *= R.pass_sx; w *= R.pass_sx; y *= R.pass_sy; h *= R.pass_sy; }      /* track O: the game's rectangle on the scaled image */
+    vp.x = x; vp.y = y + h; vp.width = w; vp.height = -h; vp.minDepth = RN.drange[0]; vp.maxDepth = RN.drange[1];      /* NVN upper-left origin: clip y = +1 is row y (design, section 3) */
     if (vp.minDepth < 0) vp.minDepth = 0; if (vp.maxDepth > 1) vp.maxDepth = 1;
     DSH(0, vp, vp, vkCmdSetViewport(R.cmd, 0, 1, &vp));
-    int sx = R.have_scissor ? R.scissor[0] : 0, sy = R.have_scissor ? R.scissor[1] : 0, sw = R.have_scissor ? R.scissor[2] : R.pass_w, sh = R.have_scissor ? R.scissor[3] : R.pass_h;
-    if (R.pass_rs && R.have_scissor) rs_rect(&sx, &sy, &sw, &sh);
+    int sx = RN.have_scissor ? RN.scissor[0] : 0, sy = RN.have_scissor ? RN.scissor[1] : 0, sw = RN.have_scissor ? RN.scissor[2] : R.pass_w, sh = RN.have_scissor ? RN.scissor[3] : R.pass_h;
+    if (R.pass_rs && RN.have_scissor) rs_rect(&sx, &sy, &sw, &sh);
     if (sx < 0) { sw += sx; sx = 0; } if (sy < 0) { sh += sy; sy = 0; }
     if (sx > R.pass_w) sx = R.pass_w; if (sy > R.pass_h) sy = R.pass_h;
     if (sw > R.pass_w - sx) sw = R.pass_w - sx; if (sh > R.pass_h - sy) sh = R.pass_h - sy;
     sc.offset.x = sx; sc.offset.y = sy; sc.extent.width = (uint32_t)(sw > 0 ? sw : 0); sc.extent.height = (uint32_t)(sh > 0 ? sh : 0);
     DSH(1, sc, sc, vkCmdSetScissor(R.cmd, 0, 1, &sc));
-    {   float lw = D.f2.features.wideLines ? R.line_width : 1.0f;
-        if (R.pass_rs && D.f2.features.wideLines) { lw = R.line_width * R.pass_sx; if (lw < V.props.limits.lineWidthRange[0]) lw = V.props.limits.lineWidthRange[0]; }
+    {   float lw = D.f2.features.wideLines ? RN.line_width : 1.0f;
+        if (R.pass_rs && D.f2.features.wideLines) { lw = RN.line_width * R.pass_sx; if (lw < V.props.limits.lineWidthRange[0]) lw = V.props.limits.lineWidthRange[0]; }
         DSH(2, lw, lw, vkCmdSetLineWidth(R.cmd, lw)); }
     {   static int tst = -1;      /* session 13, TEST ONLY (the missing stage pieces on zelda_temple): SSBU_VK_TEST bits: 1 no culling, 2 depth clamp always on, 4 no depth bias */
         if (tst < 0) { tst = getenv("SSBU_VK_TEST") ? atoi(getenv("SSBU_VK_TEST")) : 0; if (tst & 5) g_dsh_on = 0; }
         g_vk_test = tst;
     }
-    {   float db[3] = {R.polyoff[1], D.f2.features.depthBiasClamp ? R.polyoff[2] : 0.0f, R.polyoff[0]};
+    {   float db[3] = {RN.polyoff[1], D.f2.features.depthBiasClamp ? RN.polyoff[2] : 0.0f, RN.polyoff[0]};
         if (g_vk_test & 4) db[0] = db[1] = db[2] = 0;
         DSHA(3, db, db, vkCmdSetDepthBias(R.cmd, db[0], db[1], db[2])); }
-    DSHA(4, bc, R.blendc, vkCmdSetBlendConstants(R.cmd, R.blendc));
-    DSH(5, scm[0], (uint32_t)R.svmask[0], vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.svmask[0]));
-    DSH(6, scm[1], (uint32_t)R.svmask[1], vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.svmask[1]));
-    DSH(7, swm[0], (uint32_t)R.swmask[0], vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.swmask[0]));
-    DSH(8, swm[1], (uint32_t)R.swmask[1], vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.swmask[1]));
-    DSH(9, sref[0], (uint32_t)R.sref[0], vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)R.sref[0]));
-    DSH(10, sref[1], (uint32_t)R.sref[1], vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)R.sref[1]));
-    {   uint32_t cm = (g_vk_test & 1) ? VK_CULL_MODE_NONE : (uint32_t)(R.poly[0] & 3);
+    DSHA(4, bc, RN.blendc, vkCmdSetBlendConstants(R.cmd, RN.blendc));
+    DSH(5, scm[0], (uint32_t)RN.svmask[0], vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)RN.svmask[0]));
+    DSH(6, scm[1], (uint32_t)RN.svmask[1], vkCmdSetStencilCompareMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)RN.svmask[1]));
+    DSH(7, swm[0], (uint32_t)RN.swmask[0], vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)RN.swmask[0]));
+    DSH(8, swm[1], (uint32_t)RN.swmask[1], vkCmdSetStencilWriteMask(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)RN.swmask[1]));
+    DSH(9, sref[0], (uint32_t)RN.sref[0], vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_FRONT_BIT, (uint32_t)RN.sref[0]));
+    DSH(10, sref[1], (uint32_t)RN.sref[1], vkCmdSetStencilReference(R.cmd, VK_STENCIL_FACE_BACK_BIT, (uint32_t)RN.sref[1]));
+    {   uint32_t cm = (g_vk_test & 1) ? VK_CULL_MODE_NONE : (uint32_t)(RN.poly[0] & 3);
         DSH(11, cull, cm, vkCmdSetCullMode(R.cmd, cm)); }
-    {   uint32_t ff = R.poly[1] ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    {   uint32_t ff = RN.poly[1] ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
         DSH(12, ff, ff, vkCmdSetFrontFace(R.cmd, (VkFrontFace)ff)); }
     DSH(13, dte, (uint32_t)(d & 1), vkCmdSetDepthTestEnable(R.cmd, d & 1));
     DSH(14, dwe, (uint32_t)((d >> 1) & 1), vkCmdSetDepthWriteEnable(R.cmd, (d >> 1) & 1));
@@ -2787,11 +2794,11 @@ static void set_dynamic_state(void) {
 #undef SOP
 #undef SFN
     }
-    {   uint32_t be = (R.poly[3] >> (R.poly[2] < 3 ? R.poly[2] : 2)) & 1;          /* offset enable bits: point, line, fill; the polygon mode picks one */
+    {   uint32_t be = (RN.poly[3] >> (RN.poly[2] < 3 ? RN.poly[2] : 2)) & 1;          /* offset enable bits: point, line, fill; the polygon mode picks one */
         DSH(19, dbe, be, vkCmdSetDepthBiasEnable(R.cmd, be)); }
-    DSH(20, rd, (uint32_t)R.rast_discard, vkCmdSetRasterizerDiscardEnable(R.cmd, R.rast_discard));
+    DSH(20, rd, (uint32_t)RN.rast_discard, vkCmdSetRasterizerDiscardEnable(R.cmd, RN.rast_discard));
 }
-static int have_targets_live(void) { return R.in_pass || R.have_targets; }
+static int have_targets_live(void) { return R.in_pass || RN.have_targets; }
 /* Session 4: the state that left the pipeline key (VK_EXT_extended_dynamic_state3). Set after a pipeline is bound, whenever
  * one of the values changed, the pass changed, or a pipeline of our own (static state) was bound in between. */
 static void set_dynamic_state3(int samples) {
@@ -2800,8 +2807,8 @@ static void set_dynamic_state3(int samples) {
     VkColorComponentFlags wm[8];
     uint32_t n = V.props.limits.maxColorAttachments < 8 ? V.props.limits.maxColorAttachments : 8;
     for (int i = 0; i < 8; i++) {
-        const uint8_t *b = R.blend[i];
-        en[i] = R.blend_on >> i & 1; wm[i] = (R.chanmask >> (i * 4)) & 15;
+        const uint8_t *b = RN.blend[i];
+        en[i] = RN.blend_on >> i & 1; wm[i] = (RN.chanmask >> (i * 4)) & 15;
         eq[i].srcColorBlendFactor = blend_factor(b[0]); eq[i].dstColorBlendFactor = blend_factor(b[1]); eq[i].colorBlendOp = blend_op(b[4]);
         eq[i].srcAlphaBlendFactor = blend_factor(b[2]); eq[i].dstAlphaBlendFactor = blend_factor(b[3]); eq[i].alphaBlendOp = blend_op(b[5]);
     }
@@ -2809,12 +2816,12 @@ static void set_dynamic_state3(int samples) {
     DSHA(21, en, en, vkCmdSetColorBlendEnableEXT(R.cmd, 0, n, en));
     DSHA(22, eq, eq, vkCmdSetColorBlendEquationEXT(R.cmd, 0, n, eq));
     DSHA(23, wm, wm, vkCmdSetColorWriteMaskEXT(R.cmd, 0, n, wm));
-    {   uint32_t pm = R.poly[2] == 0 ? VK_POLYGON_MODE_POINT : R.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    {   uint32_t pm = RN.poly[2] == 0 ? VK_POLYGON_MODE_POINT : RN.poly[2] == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
         DSH(24, pm, pm, vkCmdSetPolygonModeEXT(R.cmd, (VkPolygonMode)pm)); }
-    DSH(25, a2c, (uint32_t)(R.ms[1] != 0), vkCmdSetAlphaToCoverageEnableEXT(R.cmd, R.ms[1] != 0));
-    {   VkSampleMask m = R.sample_mask; uint32_t sm[2] = {(uint32_t)(samples ? samples : 1), m};
+    DSH(25, a2c, (uint32_t)(RN.ms[1] != 0), vkCmdSetAlphaToCoverageEnableEXT(R.cmd, RN.ms[1] != 0));
+    {   VkSampleMask m = RN.sample_mask; uint32_t sm[2] = {(uint32_t)(samples ? samples : 1), m};
         DSHA(26, smask, sm, vkCmdSetSampleMaskEXT(R.cmd, (VkSampleCountFlagBits)sm[0], &m)); }
-    if (D.f2.features.depthClamp) { uint32_t dc = R.depth_clamp != 0 || (g_vk_test & 2); DSH(27, dclamp, dc, vkCmdSetDepthClampEnableEXT(R.cmd, dc)); }
+    if (D.f2.features.depthClamp) { uint32_t dc = RN.depth_clamp != 0 || (g_vk_test & 2); DSH(27, dclamp, dc, vkCmdSetDepthClampEnableEXT(R.cmd, dc)); }
     R.dyn3_samples = samples;
 }
 
@@ -3532,13 +3539,13 @@ static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
 static void compute_pipe_make(VStage *v);
 static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uint32_t gy, uint32_t gz);
 static void compute_dispatch(uint32_t gx, uint32_t gy, uint32_t gz) {
-    Prog *p = R.prog[5];
+    Prog *p = RN.prog[5];
     static int nlog;
     R.dispatches++;
     if (!p) { if (nlog++ < 10) printf("nvn_vk: DispatchCompute with no compute program bound\n"); return; }
     Stage *st = &p->st[5];
     if (!st->code) { nvn_vk_missing("nvnCommandBufferDispatchCompute of a program that has no machine code (assembly text only)"); return; }
-    uint32_t key[4] = {0, 0, R.tex_int[5], R.tex_sint[5]};
+    uint32_t key[4] = {0, 0, RN.tex_int[5], RN.tex_sint[5]};
     VStage *v = vstage_get(p, 5, key, 0);
     if (!v) { nvn_vk_missing("nvnCommandBufferDispatchCompute: the compute stage could not be translated or compiled (the log names the program)"); return; }
     if (v->images) { nvn_vk_missing("a compute program that uses images (nvnCommandBufferBindImage)"); return; }
@@ -3598,15 +3605,15 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
             if (!(v->cbufs >> n & 1)) continue;
             BufRef *b = &bufs[nbuf++];
             b->zero = 0; b->buf = R.ring;
-            if (n == 2) { b->off = ring_raw(R.c2[5], sizeof R.c2[5]); b->size = sizeof R.c2[5]; }
+            if (n == 2) { b->off = ring_raw(RN.c2[5], sizeof RN.c2[5]); b->size = sizeof RN.c2[5]; }
             else if (n == 1 && st->ctl[3] && st->ctl[4]) { b->size = st->ctl[3]; g_rk = RK_CONST; b->off = ring_put((uint64_t)(uintptr_t)(st->code + st->ctl[4]), b->size); }
-            else if (n >= 3 && R.ubo[5][n - 3].addr && R.ubo[5][n - 3].size) g_rk = RK_UBO, buf_ref(R.ubo[5][n - 3].addr, R.ubo[5][n - 3].size, al, b);
+            else if (n >= 3 && RN.ubo[5][n - 3].addr && RN.ubo[5][n - 3].size) g_rk = RK_UBO, buf_ref(RN.ubo[5][n - 3].addr, RN.ubo[5][n - 3].size, al, b);
             else b->zero = 1;                      /* c0 outside the storage descriptors, or nothing bound: zeros (OpenGL: nothing bound) */
         }
         for (unsigned k = 0; k < 16; k++) {
             if (!(v->ssbos >> k & 1)) continue;
             BufRef *b = &bufs[nbuf++];
-            Range r = R.ssbo[5][k];
+            Range r = RN.ssbo[5][k];
             b->zero = !(r.addr && r.size); b->buf = R.ring;
             if (b->zero) continue;
             if (!(v->ssbo_w >> k & 1)) { g_rk = RK_SSBO; buf_ref(r.addr, r.size, al, b); continue; }
@@ -3620,7 +3627,7 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
         if (epoch == g_cb_epoch) break;
         if (attempt == 3) vkd_fail("compute program #%d: its buffers cannot be bound without a copy-back in between", p->serial);
     }
-    nvn_front_ccmp_dispatch(R.ubo[5], R.ssbo[5], v->ssbo_w, st->code, st->code_len, gx, gy, gz);      /* SSBU_COMPUTE_CMP */
+    nvn_front_ccmp_dispatch(RN.ubo[5], RN.ssbo[5], v->ssbo_w, st->code, st->code_len, gx, gy, gz);      /* SSBU_COMPUTE_CMP */
     cmd_begin();
     if (g_pt_on > 0 && g_pt_slot[R.cur].last_what != 1) pt_mark(0, 0, 0, 0, 0, 0, 1);
     static VkWriteDescriptorSet w[80];
@@ -3672,14 +3679,14 @@ static void vi_key(PKey *k, const uint64_t *voff, uint32_t ints, uint32_t sints)
     memset(&l, 0, sizeof l);
     memset(bmap, 0xff, sizeof bmap);
     for (int i = 0; i < 16; i++) {
-        uint32_t a = i < R.nattr ? R.vattr[i] : 0;
+        uint32_t a = i < RN.nattr ? RN.vattr[i] : 0;
         int nf = (int)(a & 0xff), stream = (int)((a >> 8) & 31);
         VkFormat f = nf ? vertex_vkfmt(nf) : VK_FORMAT_UNDEFINED;
         l.loc[na] = (uint32_t)i;
         if (f && stream < 16 && voff[stream] != ~0ull) {
             if (bmap[stream] == 0xffffffffu) {
                 bmap[stream] = nb;
-                if (R.vstream[stream].divisor) { l.rate |= 1u << nb; l.div[nb] = R.vstream[stream].divisor; }
+                if (RN.vstream[stream].divisor) { l.rate |= 1u << nb; l.div[nb] = RN.vstream[stream].divisor; }
                 nb++;
             }
             l.bind[na] = bmap[stream]; l.fmt[na] = (uint32_t)f; l.off[na] = a >> 14; na++;
@@ -3755,16 +3762,16 @@ static LONG64 g_dp[5], g_dp_n;
 /* E037: which targets the draws we skip would have drawn into (first 40 distinct target memories, run-wide) */
 static void e037_skip_note(const char *why) {
     static const uint8_t *seen[40]; static int ns;
-    Tex *c0 = R.ncol ? R.col[0].tex : NULL; const uint8_t *m = c0 ? c0->mem : NULL;
+    Tex *c0 = RN.ncol ? RN.col[0].tex : NULL; const uint8_t *m = c0 ? c0->mem : NULL;
     for (int i = 0; i < ns; i++) if (seen[i] == m) return;
     if (ns >= 40) return; seen[ns++] = m;
     if (m && g_nskip_mem < 40) g_skip_mem[g_nskip_mem++] = m;
     for (int st = 0; st < 5; st++) {      /* E039: the machine code of every stage of the skipped draw (offline translation) */
-        Prog *pp = R.prog[st]; if (!pp || !pp->st[st].code || pp->st[st].code_len <= 0) continue;
+        Prog *pp = RN.prog[st]; if (!pp || !pp->st[st].code || pp->st[st].code_len <= 0) continue;
         char path[300]; const char *dir = getenv("SSBU_SHOT_DIR"); snprintf(path, sizeof path, "%s%sskip_prog%d_stage%d.bin", dir ? dir : "logs", "/", pp->serial, st);
         FILE *fp = fopen(path, "wb"); if (fp) { fwrite(pp->st[st].code, 1, (size_t)pp->st[st].code_len, fp); fclose(fp); printf("splat_skipdraw:   stage %d code (%d bytes) -> %s\n", st, pp->st[st].code_len, path); }
     }
-    printf("splat_skipdraw: frame %lld: %s: target %dx%d f0x%x mem %p (%d colour), program #%d\n", (long long)g_rframe, why, c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0, (void *)m, R.ncol, R.prog[0] ? R.prog[0]->serial : -1);
+    printf("splat_skipdraw: frame %lld: %s: target %dx%d f0x%x mem %p (%d colour), program #%d\n", (long long)g_rframe, why, c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0, (void *)m, RN.ncol, RN.prog[0] ? RN.prog[0]->serial : -1);
 }
 /* E039 (2026-11-29): does a geometry stage ever emit a vertex? Splatoon 2 binds a 144-byte geometry stage ("MOV R0, RZ; EXIT",
  * no OUT) to two full-screen draws (a 512x512 RGBA16F target at boot, the 1920x1080 scene target in the Plaza): on the GPU
@@ -3797,30 +3804,30 @@ static void *arena_grow(void *a, int *cap, int need, size_t el) { if (need <= *c
 static int dp_capture(unsigned prim, DPkt *pk) {
     static const int8_t topo[7] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, -1, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
     static const uint8_t tclass[7] = {0, 1, 1, 1, 2, 2, 2};
-    if (!R.have_targets || R.render_off) return 0;
+    if (!RN.have_targets || RN.render_off) return 0;
     if (prim > 6 || topo[prim] < 0) { static char msg[64]; snprintf(msg, sizeof msg, "a draw with NVN primitive type %u", prim); nvn_vk_missing(msg); return 0; }
-    if (!R.prog[0]) return 0;
-    if (R.prog[2] && !R.prog[3] && !R.prog[4] && R.prog[2]->st[2].code && !gs_emits(R.prog[2]->st[2].code, R.prog[2]->st[2].code_len)) {
-        static int nl; if (nl++ < 2) printf("nvn_vk: a draw whose geometry stage never emits a vertex (program #%d): nothing to draw, skipped (as on the GPU)\n", R.prog[2]->serial);
+    if (!RN.prog[0]) return 0;
+    if (RN.prog[2] && !RN.prog[3] && !RN.prog[4] && RN.prog[2]->st[2].code && !gs_emits(RN.prog[2]->st[2].code, RN.prog[2]->st[2].code_len)) {
+        static int nl; if (nl++ < 2) printf("nvn_vk: a draw whose geometry stage never emits a vertex (program #%d): nothing to draw, skipped (as on the GPU)\n", RN.prog[2]->serial);
         return 0;
     }
-    if (R.prog[2] || R.prog[3] || R.prog[4]) { e037_skip_note(R.prog[2] && !R.prog[3] && !R.prog[4] ? "geometry stage" : R.prog[2] ? "geometry + tessellation stages" : "tessellation stages"); nvn_vk_missing("a draw with a geometry or tessellation stage"); return 0; }
+    if (RN.prog[2] || RN.prog[3] || RN.prog[4]) { e037_skip_note(RN.prog[2] && !RN.prog[3] && !RN.prog[4] ? "geometry stage" : RN.prog[2] ? "geometry + tessellation stages" : "tessellation stages"); nvn_vk_missing("a draw with a geometry or tessellation stage"); return 0; }
     uint32_t ints = 0, sints = 0;
-    for (int i = 0; i < 16 && i < R.nattr; i++) {
-        int nf = (int)(R.vattr[i] & 0xff), k = nf >= 0x6D ? nf - 0x6D : (nf - 1) % 12;
+    for (int i = 0; i < 16 && i < RN.nattr; i++) {
+        int nf = (int)(RN.vattr[i] & 0xff), k = nf >= 0x6D ? nf - 0x6D : (nf - 1) % 12;
         if (((nf >= 1 && nf <= 0x30) || (nf >= 0x6D && nf <= 0x78)) && (k == 2 || k == 3 || k == 7 || k == 8 || k == 10 || k == 11)) { ints |= 1u << i; if (k == 3 || k == 8 || k == 11) sints |= 1u << i; }
         if (nf == 0x3E) ints |= 1u << i;
         if (nf == 0x6A) { ints |= 1u << i; sints |= 1u << i; }
         if (nf == 0x69 && vfmt_snorm_emu()) ints |= 1u << (16 + i);      /* fetched as R32_UINT, decoded by the vertex code */
     }
-    uint32_t key0[4] = {ints, sints, R.tex_int[0], R.tex_sint[0]}, key1[4] = {0, 0, R.tex_int[1], R.tex_sint[1]};
-    int depth_only = !R.prog[1];
+    uint32_t key0[4] = {ints, sints, RN.tex_int[0], RN.tex_sint[0]}, key1[4] = {0, 0, RN.tex_int[1], RN.tex_sint[1]};
+    int depth_only = !RN.prog[1];
     /* fragment inputs the vertex code never writes are declared by a vertex variant of their own, left at (0, 0, 0, 1). Session 4:
      * the variant the program used last is asked for first (session 3 asked for the plain one at every draw of such a pair,
      * which hashed the machine code each time). */
-    VStage *cur = R.prog[0]->st[0].vk;
-    VStage *fs = depth_only ? NULL : vstage_get(R.prog[1], 1, key1, 0), *vs = vstage_get(R.prog[0], 0, key0, cur ? cur->fo : 0);
-    if (vs) { uint32_t need = fs ? fs->in_attr & ~(vs->out_attr & ~vs->fo) : 0; if (need != vs->fo) vs = vstage_get(R.prog[0], 0, key0, need); }
+    VStage *cur = RN.prog[0]->st[0].vk;
+    VStage *fs = depth_only ? NULL : vstage_get(RN.prog[1], 1, key1, 0), *vs = vstage_get(RN.prog[0], 0, key0, cur ? cur->fo : 0);
+    if (vs) { uint32_t need = fs ? fs->in_attr & ~(vs->out_attr & ~vs->fo) : 0; if (need != vs->fo) vs = vstage_get(RN.prog[0], 0, key0, need); }
     if (g_skip_flag) { g_skip_flag = 0; if (!vs || (!depth_only && !fs)) return 0; }      /* shader_wait = skip: the draw is left out (counted in vstage_get) */
     if (!vs || (!depth_only && !fs)) { e037_skip_note(!vs ? "vertex stage not translated" : "fragment stage not translated"); nvn_vk_missing("a draw whose vertex or fragment stage could not be translated or compiled (the log names the stage)"); return 0; }
     if (D.has_ckpt) { g_dvs = vs; g_dfs = fs; }    /* PR #32: for the device loss report's draw markers */
@@ -3846,24 +3853,24 @@ static int dp_capture(unsigned prim, DPkt *pk) {
     if (g_ubo_trim < 0) g_ubo_trim = !(getenv("SPLAT_UBO_TRIM") && *getenv("SPLAT_UBO_TRIM") == '0');
     for (int s = 0; s < (fs ? 2 : 1); s++) {
         VStage *v = s ? fs : vs;
-        Stage *st = &R.prog[s]->st[s];
+        Stage *st = &RN.prog[s]->st[s];
         if (g_ubo_trim && !v->cbneed_ok) cbneed_scan(v, s);
         for (unsigned n = 1; n < 18; n++) {
             if (!(v->cbufs >> n & 1)) continue;
             BufRef *b = &bufs[nbuf++];
             b->zero = 0; b->buf = R.ring;
-            if (n == 2) { b->off = ring_raw(R.c2[s], sizeof R.c2[s]); b->size = sizeof R.c2[s]; }
+            if (n == 2) { b->off = ring_raw(RN.c2[s], sizeof RN.c2[s]); b->size = sizeof RN.c2[s]; }
             else if (n == 1 && st->ctl[3] && st->ctl[4]) { b->size = st->ctl[3]; g_rk = RK_CONST; b->off = ring_put((uint64_t)(uintptr_t)(st->code - 0x30 + st->ctl[4]), b->size); }
-            else if (n >= 3 && R.ubo[s][n - 3].addr && R.ubo[s][n - 3].size) { uint64_t usz = R.ubo[s][n - 3].size;
+            else if (n >= 3 && RN.ubo[s][n - 3].addr && RN.ubo[s][n - 3].size) { uint64_t usz = RN.ubo[s][n - 3].size;
                 if (g_ubo_trim && v->cbneed_ok && v->cbneed[n] < usz) { g_ubo_trim_n++; g_ubo_trim_saved += (LONG64)(usz - v->cbneed[n]); usz = v->cbneed[n]; }      /* only what the stage can read */
-                g_rk = RK_UBO; buf_ref(R.ubo[s][n - 3].addr, usz, sal, b); ubo_rt_check(R.ubo[s][n - 3].addr, R.ubo[s][n - 3].size, s, n, v->spvh); }
+                g_rk = RK_UBO; buf_ref(RN.ubo[s][n - 3].addr, usz, sal, b); ubo_rt_check(RN.ubo[s][n - 3].addr, RN.ubo[s][n - 3].size, s, n, v->spvh); }
             else b->zero = 1;
         }
         for (unsigned k = 0; k < 16; k++) {
             if (!(v->ssbos >> k & 1)) continue;
             BufRef *b = &bufs[nbuf++];
-            b->zero = !(R.ssbo[s][k].addr && R.ssbo[s][k].size); b->buf = R.ring;
-            if (!b->zero) g_rk = RK_SSBO, buf_ref(R.ssbo[s][k].addr, R.ssbo[s][k].size, sal, b);
+            b->zero = !(RN.ssbo[s][k].addr && RN.ssbo[s][k].size); b->buf = R.ring;
+            if (!b->zero) g_rk = RK_SSBO, buf_ref(RN.ssbo[s][k].addr, RN.ssbo[s][k].size, sal, b);
         }
     }
     /* vertex streams: only the ones an attribute names (a stale binding of another mesh is not read, and is not copied) */
@@ -3872,19 +3879,19 @@ static int dp_capture(unsigned prim, DPkt *pk) {
     VkBuffer *vbufs = pk->vbufs;
     uint32_t streams = 0;
     int from_cb = 0;
-    for (int i = 0; i < 16 && i < R.nattr; i++) if (R.vattr[i] & 0xff) streams |= 1u << ((R.vattr[i] >> 8) & 31);
+    for (int i = 0; i < 16 && i < RN.nattr; i++) if (RN.vattr[i] & 0xff) streams |= 1u << ((RN.vattr[i] >> 8) & 31);
     for (int i = 0; i < 16; i++) {
         BufRef b;
         voff[i] = ~0ull; vbufs[i] = R.ring;
-        if (!(streams >> i & 1) || !R.vbuf[i].addr || !R.vbuf[i].size) continue;
-        g_rk = RK_VB; from_cb |= buf_ref(R.vbuf[i].addr, R.vbuf[i].size, 1, &b);
+        if (!(streams >> i & 1) || !RN.vbuf[i].addr || !RN.vbuf[i].size) continue;
+        g_rk = RK_VB; from_cb |= buf_ref(RN.vbuf[i].addr, RN.vbuf[i].size, 1, &b);
         voff[i] = b.off; vbufs[i] = b.buf;
     }
     if (nvn_front_draw_tag()) { memcpy(g_dt_voff, voff, sizeof g_dt_voff); memcpy(g_dt_vb, vbufs, sizeof g_dt_vb); }      /* round 17, test (SSBU_DRAWTAG) */
     R.cb_draws += from_cb;
     { LONG64 n_ = tk(); g_dp[1] += n_ - dp_t; dp_t = n_; }
-    if (g_ov_phase == 1) for (int i = 0; i < R.ncol; i++) if (nvn_front_tex_alive(R.col[i].tex)) vt_get(R.col[i].tex);      /* pass_begin's targets, checked now */
-    if (g_ov_phase == 1 && nvn_front_tex_alive(R.depth.tex)) vt_get(R.depth.tex);
+    if (g_ov_phase == 1) for (int i = 0; i < RN.ncol; i++) if (nvn_front_tex_alive(RN.col[i].tex)) vt_get(RN.col[i].tex);      /* pass_begin's targets, checked now */
+    if (g_ov_phase == 1 && nvn_front_tex_alive(RN.depth.tex)) vt_get(RN.depth.tex);
     pk->vs = vs; pk->fs = fs; pk->ints = ints; pk->sints = sints; pk->ib = g_dp_ib; pk->ok = 1;
     return 1;
 }
@@ -3903,11 +3910,11 @@ static int dp_record(unsigned prim, DPkt *pk) {
     if (!pass_begin()) return 0;
     PKey k;
     memset(&k, 0, sizeof k);
-    k.vs = vs->id; k.fs = fs ? fs->id : 0; k.topo_class = tclass[prim]; k.logic = R.logic; k.sshade = fs ? (uint8_t)R.prog[1]->sample_shading : 0;
+    k.vs = vs->id; k.fs = fs ? fs->id : 0; k.topo_class = tclass[prim]; k.logic = RN.logic; k.sshade = fs ? (uint8_t)RN.prog[1]->sample_shading : 0;
     if (!D.has_eds3) {                             /* without extended dynamic state 3 this state is part of the key */
-        k.chanmask = R.chanmask; k.sample_mask = R.sample_mask; k.poly = R.poly[2] < 3 ? R.poly[2] : 2;
-        k.a2c = R.ms[1] != 0; k.dclamp = R.depth_clamp && D.f2.features.depthClamp; k.blend_on = R.blend_on;
-        memcpy(k.blend, R.blend, sizeof k.blend);
+        k.chanmask = RN.chanmask; k.sample_mask = RN.sample_mask; k.poly = RN.poly[2] < 3 ? RN.poly[2] : 2;
+        k.a2c = RN.ms[1] != 0; k.dclamp = RN.depth_clamp && D.f2.features.depthClamp; k.blend_on = RN.blend_on;
+        memcpy(k.blend, RN.blend, sizeof k.blend);
     }
     if (!D.has_vids) vi_key(&k, voff, ints, sints);      /* MAC2 / V_novids */
     pkey_targets(&k);
@@ -3918,7 +3925,7 @@ static int dp_record(unsigned prim, DPkt *pk) {
     if (R.dyn_dirty) { set_dynamic_state(); R.dyn_dirty = 0; }
     if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
     DSH(28, topo, (uint32_t)topo[prim], vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]));
-    {   uint32_t pr = R.restart && ((D.has_plr && !(g_vk_test & 16)) || prim == 3 || prim == 5 || prim == 6);
+    {   uint32_t pr = RN.restart && ((D.has_plr && !(g_vk_test & 16)) || prim == 3 || prim == 5 || prim == 6);
         DSH(29, pre, pr, vkCmdSetPrimitiveRestartEnable(R.cmd, pr)); }      /* SSBU_VK_TEST bit 16 (session 14, test): no restart in list topologies */
     { LONG64 n_ = tk(); g_dp[2] += n_ - dp_t; dp_t = n_; }
     /* 4. vertex input */
@@ -3930,7 +3937,7 @@ static int dp_record(unsigned prim, DPkt *pk) {
         uint32_t nb = 0, na = 0, bmap[32], need_const = 0;
         memset(bmap, 0xff, sizeof bmap);
         for (int i = 0; i < 16; i++) {
-            uint32_t a = i < R.nattr ? R.vattr[i] : 0;
+            uint32_t a = i < RN.nattr ? RN.vattr[i] : 0;
             int nf = (int)(a & 0xff), stream = (int)((a >> 8) & 31);
             VkFormat f = nf ? vertex_vkfmt(nf) : VK_FORMAT_UNDEFINED;
             if (nf && !f) { static char msg[64]; snprintf(msg, sizeof msg, "vertex attribute format 0x%x", nf); nvn_vk_missing(msg); }
@@ -3945,8 +3952,8 @@ static int dp_record(unsigned prim, DPkt *pk) {
                 if (bmap[stream] == 0xffffffffu) {
                     bmap[stream] = nb;
                     memset(&bd[nb], 0, sizeof bd[nb]);
-                    bd[nb].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT; bd[nb].binding = nb; bd[nb].stride = R.vstream[stream].stride;
-                    bd[nb].inputRate = R.vstream[stream].divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX; bd[nb].divisor = R.vstream[stream].divisor ? R.vstream[stream].divisor : 1;
+                    bd[nb].sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT; bd[nb].binding = nb; bd[nb].stride = RN.vstream[stream].stride;
+                    bd[nb].inputRate = RN.vstream[stream].divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX; bd[nb].divisor = RN.vstream[stream].divisor ? RN.vstream[stream].divisor : 1;
                     vb[nb] = vbufs[stream]; vo[nb] = voff[stream]; nb++;
                 }
                 ad[na].binding = bmap[stream]; ad[na].format = f; ad[na].offset = a >> 14; na++;
@@ -4048,29 +4055,29 @@ static int dp_record(unsigned prim, DPkt *pk) {
     }
     g_dtm_vs = vs ? vs->spvh : 0; g_dtm_fs = fs ? fs->spvh : 0;      /* SPLAT_DRAWTIME */
     if (splat_passlog_full()) printf("splat_stages: draw %lld vertex spv %016llx fragment spv %016llx (SPLAT_GLSL_DUMP file names)\n", (long long)R.frame_draws, (unsigned long long)(vs ? vs->spvh : 0), (unsigned long long)(fs ? fs->spvh : 0));
-    if (splat_passlog_full()) { float ar; memcpy(&ar, &R.alpha_ref, 4); printf("splat_alpha: draw %lld alpha func %u ref %g blend_on %x logic %u\n", (long long)R.frame_draws, (unsigned)R.alpha_func, ar, (unsigned)R.blend_on, (unsigned)R.logic);
-        for (int st = 0; st < 2; st++) for (int b = 0; b < 16; b++) if (R.ubo[st][b].addr) {      /* vertex + fragment (NVN stage 1) UBOs, up to 48 floats each */
-            const float *u = (const float *)P(R.ubo[st][b].addr); int nf = (int)(R.ubo[st][b].size / 4), mx_ = getenv("SPLAT_UBO_FLOATS") ? atoi(getenv("SPLAT_UBO_FLOATS")) : 48; if (nf > mx_) nf = mx_;      /* E035: SPLAT_UBO_FLOATS=<n> (default 48) */
-            printf("splat_ubo: draw %lld %s ubo%d %llx size %llu:", (long long)R.frame_draws, st ? "fragment" : "vertex", b, (unsigned long long)R.ubo[st][b].addr, (unsigned long long)R.ubo[st][b].size);
+    if (splat_passlog_full()) { float ar; memcpy(&ar, &RN.alpha_ref, 4); printf("splat_alpha: draw %lld alpha func %u ref %g blend_on %x logic %u\n", (long long)R.frame_draws, (unsigned)RN.alpha_func, ar, (unsigned)RN.blend_on, (unsigned)RN.logic);
+        for (int st = 0; st < 2; st++) for (int b = 0; b < 16; b++) if (RN.ubo[st][b].addr) {      /* vertex + fragment (NVN stage 1) UBOs, up to 48 floats each */
+            const float *u = (const float *)P(RN.ubo[st][b].addr); int nf = (int)(RN.ubo[st][b].size / 4), mx_ = getenv("SPLAT_UBO_FLOATS") ? atoi(getenv("SPLAT_UBO_FLOATS")) : 48; if (nf > mx_) nf = mx_;      /* E035: SPLAT_UBO_FLOATS=<n> (default 48) */
+            printf("splat_ubo: draw %lld %s ubo%d %llx size %llu:", (long long)R.frame_draws, st ? "fragment" : "vertex", b, (unsigned long long)RN.ubo[st][b].addr, (unsigned long long)RN.ubo[st][b].size);
             for (int q = 0; q < nf; q++) printf(" %g", u[q]); printf("\n"); }
         {   /* Splat2PC, SPLAT_WATCH_DRAW=<draw>[,<byte off>[,<len>]]: write watch on that draw's vertex ubo0 (rt.log "watch") */
             static const char *wd; static int wd_read;      /* (read once: getenv per draw was 16% of the render thread's samples, 2026-12-12) */
             if (!wd_read) { wd = getenv("SPLAT_WATCH_DRAW"); wd_read = 1; }
-            if (wd && atoll(wd) == R.frame_draws && R.ubo[0][0].addr) {
+            if (wd && atoll(wd) == R.frame_draws && RN.ubo[0][0].addr) {
                 const char *c1 = strchr(wd, ','), *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
                 uint64_t off = c1 ? strtoull(c1 + 1, NULL, 0) : 64, len = c2 ? strtoull(c2 + 1, NULL, 0) : 48;
-                rt_watch_arm((uint64_t)(uintptr_t)P(R.ubo[0][0].addr) + off, len, 24);
+                rt_watch_arm((uint64_t)(uintptr_t)P(RN.ubo[0][0].addr) + off, len, 24);
             } }
-        for (int b = 0; b < 4; b++) if (R.vbuf[b].addr) {      /* the first 16 words of vertex buffers 0-3 */
-            const float *u = (const float *)P(R.vbuf[b].addr); printf("splat_vb: draw %lld vb%d %llx size %llu:", (long long)R.frame_draws, b, (unsigned long long)R.vbuf[b].addr, (unsigned long long)R.vbuf[b].size);
+        for (int b = 0; b < 4; b++) if (RN.vbuf[b].addr) {      /* the first 16 words of vertex buffers 0-3 */
+            const float *u = (const float *)P(RN.vbuf[b].addr); printf("splat_vb: draw %lld vb%d %llx size %llu:", (long long)R.frame_draws, b, (unsigned long long)RN.vbuf[b].addr, (unsigned long long)RN.vbuf[b].size);
             for (int q = 0; q < 16; q++) printf(" %g", u[q]); printf("\n"); } }
-    {   uint32_t pc[4] = {(uint32_t)R.alpha_func & 0xffu, 0, 0, 0};
-        for (int i = 0; i < R.ncol && i < 8; i++) if (R.col[i].tex && R.col[i].tex->vk) {      /* E022: integer colour targets get the shader's raw bits (no finite clamp) */
-            VTex *ct = R.col[i].tex->vk; int ex, dec; VkFormat f = ct->fmt;
-            if ((R.col[i].view.set & 0x84) == 0x84 && R.col[i].view.format) { VkFormat f2 = tex_vkfmt(R.col[i].view.format, &ex, &dec); if (f2 && !ex && !dec) f = f2; }
+    {   uint32_t pc[4] = {(uint32_t)RN.alpha_func & 0xffu, 0, 0, 0};
+        for (int i = 0; i < RN.ncol && i < 8; i++) if (RN.col[i].tex && RN.col[i].tex->vk) {      /* E022: integer colour targets get the shader's raw bits (no finite clamp) */
+            VTex *ct = RN.col[i].tex->vk; int ex, dec; VkFormat f = ct->fmt;
+            if ((RN.col[i].view.set & 0x84) == 0x84 && RN.col[i].view.format) { VkFormat f2 = tex_vkfmt(RN.col[i].view.format, &ex, &dec); if (f2 && !ex && !dec) f = f2; }
             if (vkfmt_is_int(f)) pc[0] |= 0x100u << i;
         }
-        memcpy(&pc[1], &R.alpha_ref, 4); memcpy(&pc[2], &R.point_size, 4);
+        memcpy(&pc[1], &RN.alpha_ref, 4); memcpy(&pc[2], &RN.point_size, 4);
         {   /* TEST aid: SPLAT_DBG_FRAME=<frame> sets bit 31 of mx_alpha.x on that frame only, so a hand-edited debug shader
              * (SPLAT_GLSL_OVERRIDE) can gate debugPrintfEXT to one frame */
             static long long dbg_at = -2;
@@ -4078,7 +4085,7 @@ static int dp_record(unsigned prim, DPkt *pk) {
             if (dbg_at > 0 && g_rframe == dbg_at) pc[0] |= 0x80000000u;
         }
         if (RS_TR) {                               /* track O: mx_fcs = game pixels per image pixel of this pass (fragment stages translated with screen_scale); points shrink with the image */
-            float fcs = R.pass_rs ? 1.0f / R.pass_sx : 1.0f, ps = R.pass_rs ? R.point_size * R.pass_sx : R.point_size;
+            float fcs = R.pass_rs ? 1.0f / R.pass_sx : 1.0f, ps = R.pass_rs ? RN.point_size * R.pass_sx : RN.point_size;
             memcpy(&pc[3], &fcs, 4); memcpy(&pc[2], &ps, 4);
         }
         vkCmdPushConstants(R.cmd, p->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
@@ -4121,12 +4128,12 @@ static int pkey_targets_of(PKey *k, int ncol, const TargetRef *col, const Target
     if (depth->tex) { VTex *vt = depth->tex->vk; if (!vt) all = 0; else { k->dfmt = (int32_t)vt->fmt; k->samples = (uint8_t)vt->samples; } }
     return all;
 }
-static void pkey_targets(PKey *k) { pkey_targets_of(k, R.ncol, R.col, &R.depth); }
+static void pkey_targets(PKey *k) { pkey_targets_of(k, RN.ncol, RN.col, &RN.depth); }
 #if 0   /* session 3's form */
 static void pkey_targets(PKey *k) {
-    k->ncolor = (uint8_t)R.ncol; k->samples = 1;
-    for (int i = 0; i < R.ncol; i++) if (R.col[i].tex && R.col[i].tex->vk) { VTex *vt = R.col[i].tex->vk; int ex, dec; VkFormat f = vt->fmt; if ((R.col[i].view.set & 0x84) == 0x84 && R.col[i].view.format) { VkFormat f2 = tex_vkfmt(R.col[i].view.format, &ex, &dec); if (f2 && !ex && !dec) f = f2; } k->cfmt[i] = (int32_t)f; k->samples = (uint8_t)vt->samples; }
-    if (R.depth.tex && R.depth.tex->vk) { VTex *vt = R.depth.tex->vk; k->dfmt = (int32_t)vt->fmt; k->samples = (uint8_t)vt->samples; }
+    k->ncolor = (uint8_t)RN.ncol; k->samples = 1;
+    for (int i = 0; i < RN.ncol; i++) if (RN.col[i].tex && RN.col[i].tex->vk) { VTex *vt = RN.col[i].tex->vk; int ex, dec; VkFormat f = vt->fmt; if ((RN.col[i].view.set & 0x84) == 0x84 && RN.col[i].view.format) { VkFormat f2 = tex_vkfmt(RN.col[i].view.format, &ex, &dec); if (f2 && !ex && !dec) f = f2; } k->cfmt[i] = (int32_t)f; k->samples = (uint8_t)vt->samples; }
+    if (RN.depth.tex && RN.depth.tex->vk) { VTex *vt = RN.depth.tex->vk; k->dfmt = (int32_t)vt->fmt; k->samples = (uint8_t)vt->samples; }
 }
 #endif
 /* ClearDepthStencil with a stencil mask that is not all bits: Vulkan's clears have no mask, so one triangle over the
@@ -4710,8 +4717,8 @@ static int splat_passlog_full(void) {
     static int f = -1, lo, hi;
     if (f < 0) { const char *e = getenv("SPLAT_PASSLOG_FULL"); f = 0; if (e) { if (!strcmp(e, "tiny")) f = 3; else if (!strncmp(e, "size:", 5) && sscanf(e + 5, "%dx%d", &g_szf_w, &g_szf_h) == 2) f = 4; else if (strchr(e, '-') && sscanf(e, "%d-%d", &lo, &hi) == 2) f = 2; else f = atoi(e) != 0; } }
     if (!f || !splat_passlog_on()) return 0;
-    if (f == 3) { Tex *c0 = R.ncol ? R.col[0].tex : NULL; return (c0 && (long long)c0->b.width * c0->b.height <= 256) || (g_tiny_draw == R.frame_draws && g_tiny_frame == g_rframe); }      /* =tiny: passes into targets of 256 pixels or less (exposure: 128x1, 1x1) */
-    if (f == 4) { Tex *c0 = R.ncol ? R.col[0].tex : NULL; return (c0 && c0->b.width == g_szf_w && c0->b.height == g_szf_h) || (g_szf_draw == R.frame_draws && g_szf_frame == g_rframe); }      /* =size:WxH: draws into or sampling a WxH texture (the samplers before the matching one are not printed) */
+    if (f == 3) { Tex *c0 = RN.ncol ? RN.col[0].tex : NULL; return (c0 && (long long)c0->b.width * c0->b.height <= 256) || (g_tiny_draw == R.frame_draws && g_tiny_frame == g_rframe); }      /* =tiny: passes into targets of 256 pixels or less (exposure: 128x1, 1x1) */
+    if (f == 4) { Tex *c0 = RN.ncol ? RN.col[0].tex : NULL; return (c0 && c0->b.width == g_szf_w && c0->b.height == g_szf_h) || (g_szf_draw == R.frame_draws && g_szf_frame == g_rframe); }      /* =size:WxH: draws into or sampling a WxH texture (the samplers before the matching one are not printed) */
     return f == 1 || (R.frame_draws >= lo && R.frame_draws <= hi);
 }
 /* SPLAT_PASSLOG_FRAMES=<n> (default 2): consecutive frames logged (some passes, like auto exposure, run every other frame) */
@@ -4722,8 +4729,8 @@ static int splat_passlog_on(void) {
 static void dt_vk(int fight, int idx, int ok, const Cmd *m, int indexed, const BufRef *ib) {
     const uint64_t *a = m->a;
     unsigned t = (unsigned)a[1] < 3 ? (unsigned)a[1] : 1;
-    if (indexed) dt_line("vk", fight, idx, ok, (unsigned)a[0], (int)t, (int)a[2], a[3], (long long)(int32_t)a[4], (unsigned)a[5], (unsigned)a[6], R.prog, R.nattr, R.vattr, R.vbuf, (const uint32_t *)R.vstream, R.ubo, R.ssbo, dt_host);
-    else dt_line("vk", fight, idx, ok, (unsigned)a[0], -1, (int)a[2], 0, (long long)a[1], (unsigned)a[3], (unsigned)a[4], R.prog, R.nattr, R.vattr, R.vbuf, (const uint32_t *)R.vstream, R.ubo, R.ssbo, dt_host);
+    if (indexed) dt_line("vk", fight, idx, ok, (unsigned)a[0], (int)t, (int)a[2], a[3], (long long)(int32_t)a[4], (unsigned)a[5], (unsigned)a[6], RN.prog, RN.nattr, RN.vattr, RN.vbuf, (const uint32_t *)RN.vstream, RN.ubo, RN.ssbo, dt_host);
+    else dt_line("vk", fight, idx, ok, (unsigned)a[0], -1, (int)a[2], 0, (long long)a[1], (unsigned)a[3], (unsigned)a[4], RN.prog, RN.nattr, RN.vattr, RN.vbuf, (const uint32_t *)RN.vstream, RN.ubo, RN.ssbo, dt_host);
     printf("DTV %d %d", fight, idx);
     if (indexed && ib) {
         const uint8_t *map = dt_map(ib->buf);
@@ -4732,18 +4739,18 @@ static void dt_vk(int fight, int idx, int ok, const Cmd *m, int indexed, const B
     if (ok) for (int i = 0; i < 16; i++) {
         if (g_dt_voff[i] == ~0ull) continue;
         const uint8_t *map = dt_map(g_dt_vb[i]);
-        printf(" s%d_bound=%s@%llu:%016llx", i, g_dt_vb[i] == R.ring ? "ring" : "cb", (unsigned long long)g_dt_voff[i], (unsigned long long)(map ? dt_fnv(map + g_dt_voff[i], (size_t)R.vbuf[i].size) : 0));
+        printf(" s%d_bound=%s@%llu:%016llx", i, g_dt_vb[i] == R.ring ? "ring" : "cb", (unsigned long long)g_dt_voff[i], (unsigned long long)(map ? dt_fnv(map + g_dt_voff[i], (size_t)RN.vbuf[i].size) : 0));
     }
     printf(" | vkfmt");
-    for (int i = 0; i < 16 && i < R.nattr; i++) if (R.vattr[i] & 0xff) {
-        VkFormat f = vertex_vkfmt((int)(R.vattr[i] & 0xff));
+    for (int i = 0; i < 16 && i < RN.nattr; i++) if (RN.vattr[i] & 0xff) {
+        VkFormat f = vertex_vkfmt((int)(RN.vattr[i] & 0xff));
         VkFormatProperties fp; memset(&fp, 0, sizeof fp);
         if (f) vkGetPhysicalDeviceFormatProperties(V.gpu, f, &fp);
         printf(" %d:%d%s", i, (int)f, (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) ? "" : "(NOT a vertex format on this GPU)");
     }
     printf(" | ds=%llx poly=%u,%u,%u,%u polyoff=%g,%g,%g viewport=%g,%g,%g,%g(%d) scissor=%d,%d,%d,%d(%d) drange=%g,%g dclamp=%d restart=%d discard=%d pass=%dx%d ncol=%d depth=%d chanmask=%x blend_on=%x ring_gen=%u\n",
-           (unsigned long long)R.ds, R.poly[0], R.poly[1], R.poly[2], R.poly[3], R.polyoff[0], R.polyoff[1], R.polyoff[2], R.viewport[0], R.viewport[1], R.viewport[2], R.viewport[3], R.have_viewport,
-           R.scissor[0], R.scissor[1], R.scissor[2], R.scissor[3], R.have_scissor, R.drange[0], R.drange[1], R.depth_clamp, R.restart, R.rast_discard, R.pass_w, R.pass_h, R.ncol, R.depth.tex != NULL, R.chanmask, R.blend_on, R.gen);
+           (unsigned long long)RN.ds, RN.poly[0], RN.poly[1], RN.poly[2], RN.poly[3], RN.polyoff[0], RN.polyoff[1], RN.polyoff[2], RN.viewport[0], RN.viewport[1], RN.viewport[2], RN.viewport[3], RN.have_viewport,
+           RN.scissor[0], RN.scissor[1], RN.scissor[2], RN.scissor[3], RN.have_scissor, RN.drange[0], RN.drange[1], RN.depth_clamp, RN.restart, RN.rast_discard, R.pass_w, R.pass_h, RN.ncol, RN.depth.tex != NULL, RN.chanmask, RN.blend_on, R.gen);
 }
 uint64_t g_fake_counter[17];                         /* OP_COUNTER_REPORT with SPLAT_FAKE_COUNTERS */
 static void replay(uint64_t handle, int depth);
@@ -4827,14 +4834,14 @@ static void exec_(const Cmd *m, int depth) {
     const uint64_t *a = m->a;
     switch (m->op) {
     case OP_NOP: case OP_DEBUG: case OP_DISCARD: case OP_CONSDILATE: case OP_SUBPIXEL: break;
-    case OP_TEXPOOL: R.tpool = P(a[0]); break;
-    case OP_SMPPOOL: R.spool = P(a[0]); break;
+    case OP_TEXPOOL: RN.tpool = P(a[0]); break;
+    case OP_SMPPOOL: RN.spool = P(a[0]); break;
     case OP_PROGRAM:
-        for (int s = 0; s < 6; s++) if (a[1] & (1u << s)) { Prog *p = P(a[0]); R.prog[s] = p && (!p->dead || g_ov_phase == 2) && p->st[s].state ? p : NULL; }      /* (OVERLAP 5: the game may finalize it after the capture) */
+        for (int s = 0; s < 6; s++) if (a[1] & (1u << s)) { Prog *p = P(a[0]); RN.prog[s] = p && (!p->dead || g_ov_phase == 2) && p->st[s].state ? p : NULL; }      /* (OVERLAP 5: the game may finalize it after the capture) */
         break;
     case OP_UBO: case OP_SSBO: {
         int stage = (int)a[0] % 6, first = (int)a[1], count = (int)a[2], max = m->op == OP_UBO ? 16 : 32;
-        Range *dst = m->op == OP_UBO ? R.ubo[stage] : R.ssbo[stage];
+        Range *dst = m->op == OP_UBO ? RN.ubo[stage] : RN.ssbo[stage];
         for (int i = 0; i < count && first + i < max; i++) memcpy(&dst[first + i], blob + i * 16, 16);
         break;
     }
@@ -4849,8 +4856,8 @@ static void exec_(const Cmd *m, int depth) {
             View v;
             SamplerParams sp;
             memcpy(&h, blob + i * 8, 8);
-            R.nvn_tex[stage][u] = h;
-            if (nvn_front_handle(R.tpool, R.spool, h, &t, &v, &sp) & 1) {      /* what TXQ reports, and whether the shader must use an integer sampler (resolve_handle's rules) */
+            RN.nvn_tex[stage][u] = h;
+            if (nvn_front_handle(RN.tpool, RN.spool, h, &t, &v, &sp) & 1) {      /* what TXQ reports, and whether the shader must use an integer sampler (resolve_handle's rules) */
                 int glevels = nvn_front_tex_levels(t), l0 = (v.set & 0x81) == 0x81 ? v.lvl0 : 0, nl = (v.set & 0x81) == 0x81 && v.nlvl > 0 ? v.nlvl : glevels - l0, is3d = t->b.target == 2;
                 int layers = (v.set & 0x82) == 0x82 && v.nlay > 0 ? v.nlay : nvn_front_tex_layers(t), nf = (v.set & 0x84) == 0x84 && v.format ? v.format : t->b.format, k = nf >= 0x6D ? nf - 0x6D : (nf - 1) % 12;
                 dims[0] = (uint32_t)lvl_(t->b.width, l0); dims[1] = (uint32_t)lvl_(t->b.height, l0);
@@ -4859,24 +4866,24 @@ static void exec_(const Cmd *m, int depth) {
                 if (((nf >= 1 && nf <= 0x30) || (nf >= 0x6D && nf <= 0x78)) && (k == 2 || k == 3 || k == 7 || k == 8 || k == 10 || k == 11)) isint = k == 3 || k == 8 || k == 11 ? 2 : 1;
                 if (nf == 0x3E) isint = 1;
             }
-            memcpy(&R.c2[stage][48 + 2 * u], dims, 16);
-            R.tex_int[stage] = (R.tex_int[stage] & ~(1u << u)) | ((uint32_t)(isint != 0) << u);
-            R.tex_sint[stage] = (R.tex_sint[stage] & ~(1u << u)) | ((uint32_t)(isint == 2) << u);
+            memcpy(&RN.c2[stage][48 + 2 * u], dims, 16);
+            RN.tex_int[stage] = (RN.tex_int[stage] & ~(1u << u)) | ((uint32_t)(isint != 0) << u);
+            RN.tex_sint[stage] = (RN.tex_sint[stage] & ~(1u << u)) | ((uint32_t)(isint == 2) << u);
         }
         break;
     }
-    case OP_VBUF: for (int i = 0; i < (int)a[1] && (int)a[0] + i < 32; i++) memcpy(&R.vbuf[a[0] + i], blob + i * 16, 16); break;
-    case OP_VATTR: R.nattr = (int)a[0] < 32 ? (int)a[0] : 32; memcpy(R.vattr, blob, (size_t)R.nattr * 4); break;
-    case OP_VSTREAM: for (int i = 0; i < (int)a[0] && i < 32; i++) memcpy(&R.vstream[i], blob + i * 8, 8); break;
-    case OP_BLEND: { const uint8_t *b = (const uint8_t *)&a[0]; if (b[7]) nvn_vk_missing("an advanced blend equation (nvnBlendStateSetAdvancedMode)"); memcpy(R.blend[b[0] & 7], b + 1, 6); R.dyn3_dirty = 1; break; }
-    case OP_COLOR: { const uint8_t *b = (const uint8_t *)&a[0]; R.blend_on = b[0]; R.logic = b[1]; R.alpha_func = b[2]; R.dyn3_dirty = 1; if (b[1] != 3 && !D.f2.features.logicOp) nvn_vk_missing("a logic op on a GPU without logicOp"); break; }
-    case OP_CHANMASK: R.chanmask = (uint32_t)a[0]; R.dyn3_dirty = 1; break;
-    case OP_MULTISAMPLE: { const uint8_t *b = (const uint8_t *)&a[0]; memcpy(R.ms, b, 24); R.dyn3_dirty = 1; if (b[3] || b[5]) nvn_vk_missing("a multisample state with coverage-to-colour, coverage modulation, sample locations or raster samples"); break; }
-    case OP_POLYGON: memcpy(R.poly, &a[0], 4); R.dyn_dirty = 1; R.dyn3_dirty = 1; break;
-    case OP_DEPTHSTENCIL: R.ds = a[0]; R.dyn_dirty = 1; break;
-    case OP_VIEWPORTS: if (a[0] == 0 && a[1] > 0) { memcpy(R.viewport, blob, 16); R.have_viewport = 1; R.dyn_dirty = 1; } break;
-    case OP_SCISSORS: if (a[0] == 0 && a[1] > 0) { memcpy(R.scissor, blob, 16); if (R.scissor[2] < 0) R.scissor[2] = 0; if (R.scissor[3] < 0) R.scissor[3] = 0; R.have_scissor = 1; R.dyn_dirty = 1; } break;
-    case OP_DEPTHRANGES: if (a[0] == 0 && a[1] > 0) { memcpy(R.drange, blob, 8); R.dyn_dirty = 1; } break;
+    case OP_VBUF: for (int i = 0; i < (int)a[1] && (int)a[0] + i < 32; i++) memcpy(&RN.vbuf[a[0] + i], blob + i * 16, 16); break;
+    case OP_VATTR: RN.nattr = (int)a[0] < 32 ? (int)a[0] : 32; memcpy(RN.vattr, blob, (size_t)RN.nattr * 4); break;
+    case OP_VSTREAM: for (int i = 0; i < (int)a[0] && i < 32; i++) memcpy(&RN.vstream[i], blob + i * 8, 8); break;
+    case OP_BLEND: { const uint8_t *b = (const uint8_t *)&a[0]; if (b[7]) nvn_vk_missing("an advanced blend equation (nvnBlendStateSetAdvancedMode)"); memcpy(RN.blend[b[0] & 7], b + 1, 6); R.dyn3_dirty = 1; break; }
+    case OP_COLOR: { const uint8_t *b = (const uint8_t *)&a[0]; RN.blend_on = b[0]; RN.logic = b[1]; RN.alpha_func = b[2]; R.dyn3_dirty = 1; if (b[1] != 3 && !D.f2.features.logicOp) nvn_vk_missing("a logic op on a GPU without logicOp"); break; }
+    case OP_CHANMASK: RN.chanmask = (uint32_t)a[0]; R.dyn3_dirty = 1; break;
+    case OP_MULTISAMPLE: { const uint8_t *b = (const uint8_t *)&a[0]; memcpy(RN.ms, b, 24); R.dyn3_dirty = 1; if (b[3] || b[5]) nvn_vk_missing("a multisample state with coverage-to-colour, coverage modulation, sample locations or raster samples"); break; }
+    case OP_POLYGON: memcpy(RN.poly, &a[0], 4); R.dyn_dirty = 1; R.dyn3_dirty = 1; break;
+    case OP_DEPTHSTENCIL: RN.ds = a[0]; R.dyn_dirty = 1; break;
+    case OP_VIEWPORTS: if (a[0] == 0 && a[1] > 0) { memcpy(RN.viewport, blob, 16); RN.have_viewport = 1; R.dyn_dirty = 1; } break;
+    case OP_SCISSORS: if (a[0] == 0 && a[1] > 0) { memcpy(RN.scissor, blob, 16); if (RN.scissor[2] < 0) RN.scissor[2] = 0; if (RN.scissor[3] < 0) RN.scissor[3] = 0; RN.have_scissor = 1; R.dyn_dirty = 1; } break;
+    case OP_DEPTHRANGES: if (a[0] == 0 && a[1] > 0) { memcpy(RN.drange, blob, 8); R.dyn_dirty = 1; } break;
     case OP_TARGETS: {
         const TargetRef *col = (const TargetRef *)blob, *dep = col + 8;
         int n = (int)a[0] < 8 ? (int)a[0] : 8;
@@ -4892,14 +4899,14 @@ static void exec_(const Cmd *m, int depth) {
         }
         if (g_ov_phase != 1) {      /* OVERLAP 4: Vulkan-side effects belong to the record walk */
         pass_end();
-        for (int i = 0; i < R.ncol; i++) if (R.col[i].tex && R.col[i].tex->vk) ((VTex *)R.col[i].tex->vk)->feedback = 0;
-        if (R.depth.tex && R.depth.tex->vk) { ((VTex *)R.depth.tex->vk)->feedback = 0; ((VTex *)R.depth.tex->vk)->shadow_ok = 0; }
+        for (int i = 0; i < RN.ncol; i++) if (RN.col[i].tex && RN.col[i].tex->vk) ((VTex *)RN.col[i].tex->vk)->feedback = 0;
+        if (RN.depth.tex && RN.depth.tex->vk) { ((VTex *)RN.depth.tex->vk)->feedback = 0; ((VTex *)RN.depth.tex->vk)->shadow_ok = 0; }
         }
-        memset(R.col, 0, sizeof R.col); memset(&R.depth, 0, sizeof R.depth);
-        R.ncol = 0; R.have_targets = 0;
+        memset(RN.col, 0, sizeof RN.col); memset(&RN.depth, 0, sizeof RN.depth);
+        RN.ncol = 0; RN.have_targets = 0;
         if (g_ov_phase == 2) {      /* OVERLAP 4: the targets the capture walk resolved (the live texture over a memory can change once images are made) */
             if (g_ovt_rd >= g_ovt_n) vkd_fail("overlap: SetRenderTargets of the record walk has no capture entry");
-            OvTgt *q = &g_ovt[g_ovt_rd++]; memcpy(R.col, q->col, sizeof R.col); R.depth = q->depth; R.ncol = q->ncol; R.have_targets = q->ht;
+            OvTgt *q = &g_ovt[g_ovt_rd++]; memcpy(RN.col, q->col, sizeof RN.col); RN.depth = q->depth; RN.ncol = q->ncol; RN.have_targets = q->ht;
             R.dyn_dirty = 1; break;
         }
         for (int i = 0; i < n; i++) if (col[i].tex) {      /* E016: a finalized target -> the live texture over its memory */
@@ -4910,39 +4917,39 @@ static void exec_(const Cmd *m, int depth) {
                     printf("splat_tbind: frame %lld slot %d/%d tex %p format 0x%x flags 0x%x mem %p alive %d dead %d view set 0x%x format 0x%x -> live %p format 0x%x\n", (long long)g_rframe, i, n, (void *)ot, ot->b.format, ot->b.flags, (void *)ot->mem,
                            nvn_front_tex_alive(ot), (int)ot->dead, col[i].view.set, col[i].view.format, (void *)lt, lt ? lt->b.format : 0);
             }
-            if (lt) { R.col[i] = col[i]; R.col[i].tex = lt; R.ncol = i + 1; R.have_targets = 1; if (lt != col[i].tex) g_tgt_alias++; else if (lt->dead) g_tgt_kept++; } else g_tgt_lost++;
+            if (lt) { RN.col[i] = col[i]; RN.col[i].tex = lt; RN.ncol = i + 1; RN.have_targets = 1; if (lt != col[i].tex) g_tgt_alias++; else if (lt->dead) g_tgt_kept++; } else g_tgt_lost++;
         }
         if (g_ov_phase == 1) { g_ovt = arena_grow(g_ovt, &g_ovt_cap, g_ovt_n + 1, sizeof *g_ovt); }      /* (filled below) */
-        if (dep->tex) { Tex *lt = nvn_front_tex_live(dep->tex); if (lt) { R.depth = *dep; R.depth.tex = lt; R.have_targets = 1; if (lt != dep->tex) g_tgt_alias++; else if (lt->dead) g_tgt_kept++; } else g_tgt_lost++; }
-        if (g_ov_phase == 1) { OvTgt *q = &g_ovt[g_ovt_n++]; memcpy(q->col, R.col, sizeof R.col); q->depth = R.depth; q->ncol = R.ncol; q->ht = R.have_targets; }
+        if (dep->tex) { Tex *lt = nvn_front_tex_live(dep->tex); if (lt) { RN.depth = *dep; RN.depth.tex = lt; RN.have_targets = 1; if (lt != dep->tex) g_tgt_alias++; else if (lt->dead) g_tgt_kept++; } else g_tgt_lost++; }
+        if (g_ov_phase == 1) { OvTgt *q = &g_ovt[g_ovt_n++]; memcpy(q->col, RN.col, sizeof RN.col); q->depth = RN.depth; q->ncol = RN.ncol; q->ht = RN.have_targets; }
         R.dyn_dirty = 1;                           /* default viewport / scissor follow the target size */
         break;
     }
     case OP_STENCIL_REF: case OP_STENCIL_VMASK: case OP_STENCIL_MASK: {
-        int *dst = m->op == OP_STENCIL_REF ? R.sref : m->op == OP_STENCIL_VMASK ? R.svmask : R.swmask;
+        int *dst = m->op == OP_STENCIL_REF ? RN.sref : m->op == OP_STENCIL_VMASK ? RN.svmask : RN.swmask;
         if (a[0] & 1) dst[0] = (int)a[1];
         if (a[0] & 2) dst[1] = (int)a[1];
         R.dyn_dirty = 1;
         break;
     }
-    case OP_BLENDCOLOR: memcpy(R.blendc, blob, 16); R.dyn_dirty = 1; break;
-    case OP_ALPHAREF: memcpy(&R.alpha_ref, &a[0], 4); break;
-    case OP_POINTSIZE: memcpy(&R.point_size, &a[0], 4); break;
-    case OP_LINEWIDTH: memcpy(&R.line_width, &a[0], 4); R.dyn_dirty = 1; break;
-    case OP_POLYOFFSET: memcpy(R.polyoff, &a[0], 12); R.dyn_dirty = 1; break;
-    case OP_SAMPLEMASK: R.sample_mask = (uint32_t)a[0]; R.dyn3_dirty = 1; break;
-    case OP_RASTDISCARD: R.rast_discard = a[0] & 1; R.dyn_dirty = 1; break;
-    case OP_DEPTHCLAMP: R.depth_clamp = a[0] & 1; R.dyn3_dirty = 1; if ((a[0] & 1) && !D.f2.features.depthClamp) nvn_vk_missing("depth clamp on a GPU without depthClamp"); break;
-    case OP_PRIMRESTART: R.restart = a[0] & 1; break;
+    case OP_BLENDCOLOR: memcpy(RN.blendc, blob, 16); R.dyn_dirty = 1; break;
+    case OP_ALPHAREF: memcpy(&RN.alpha_ref, &a[0], 4); break;
+    case OP_POINTSIZE: memcpy(&RN.point_size, &a[0], 4); break;
+    case OP_LINEWIDTH: memcpy(&RN.line_width, &a[0], 4); R.dyn_dirty = 1; break;
+    case OP_POLYOFFSET: memcpy(RN.polyoff, &a[0], 12); R.dyn_dirty = 1; break;
+    case OP_SAMPLEMASK: RN.sample_mask = (uint32_t)a[0]; R.dyn3_dirty = 1; break;
+    case OP_RASTDISCARD: RN.rast_discard = a[0] & 1; R.dyn_dirty = 1; break;
+    case OP_DEPTHCLAMP: RN.depth_clamp = a[0] & 1; R.dyn3_dirty = 1; if ((a[0] & 1) && !D.f2.features.depthClamp) nvn_vk_missing("depth clamp on a GPU without depthClamp"); break;
+    case OP_PRIMRESTART: RN.restart = a[0] & 1; break;
     case OP_PATCHSIZE: break;                      /* only read by tessellation, which stops at the draw */
     case OP_IMAGES: break;                         /* only read by compute programs: DispatchCompute stops with its name until M3 */
     case OP_FENCE: if (a[0]) { SyncObj *o = P(a[0]); if (!o->dead) o->s = (void *)(uintptr_t)(cmd_submit(NULL, NULL) + 1); } break;
     case OP_WAITSYNC: break;                       /* one queue: what was submitted before has run before */
     case OP_CONSRASTER: if (a[0] & 1) nvn_vk_missing("conservative rasterisation (nvnCommandBufferSetConservativeRasterEnable)"); break;
     case OP_DEPTHBOUNDS: if (a[0] & 1) nvn_vk_missing("the depth bounds test (nvnCommandBufferSetDepthBounds)"); break;
-    case OP_RENDER_ENABLE: if (!a[1]) R.render_off = !(a[0] & 1); else nvn_vk_missing("conditional rendering (nvnCommandBufferSetRenderEnableConditional)"); break;
-    case OP_ROWSTRIDE: R.row_stride = (int64_t)a[0]; break;      /* PR #14 (xtlg511): no longer read by the copies (they carry their own strides); kept as state */
-    case OP_IMAGESTRIDE: R.image_stride = (int64_t)a[0]; break;
+    case OP_RENDER_ENABLE: if (!a[1]) RN.render_off = !(a[0] & 1); else nvn_vk_missing("conditional rendering (nvnCommandBufferSetRenderEnableConditional)"); break;
+    case OP_ROWSTRIDE: RN.row_stride = (int64_t)a[0]; break;      /* PR #14 (xtlg511): no longer read by the copies (they carry their own strides); kept as state */
+    case OP_IMAGESTRIDE: RN.image_stride = (int64_t)a[0]; break;
     case OP_BARRIER: if (a[0] & 0x10) nvn_front_barrier_texmem(); break;      /* ordering bits: every draw is recorded in order; feedback is handled at the draw */
     case OP_DISPATCH: { LONG64 t0 = tk(); compute_dispatch((uint32_t)a[0], (uint32_t)a[1], (uint32_t)a[2]); g_tm[2] += tk() - t0; break; }
     case OP_COPY_BUF_BUF: if (splat_passlog_on() && a[2] >= 4096) printf("splat_bcopy: draws so far %lld: buffer %llx -> %llx, %llu bytes\n", (long long)R.frame_draws, (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);      /* E037 */
@@ -4951,17 +4958,17 @@ static void exec_(const Cmd *m, int depth) {
     case OP_CLEAR_BUF: CB_WHY(CBW_GCMD, a[0], a[1]); if (cb_gcmd_needs(a[0], a[1], 0, 0)) cb_sync(); if (g_cb_nkept) cb_kept_range(a[0], a[1], 3); if (a[0]) { uint32_t v = (uint32_t)a[2]; for (uint64_t i = 0; i + 4 <= a[1]; i += 4) memcpy((uint8_t *)P(a[0]) + i, &v, 4); } rww_wrote(a[0], a[1]); R.gen++; break;
     case OP_CLEARCOLOR: {
         unsigned i = (unsigned)a[0] & 7, mask = (unsigned)a[2] & 15;
-        if (!R.have_targets || R.render_off || (int)i >= R.ncol || !R.col[i].tex) break;
+        if (!RN.have_targets || RN.render_off || (int)i >= RN.ncol || !RN.col[i].tex) break;
         if (!pass_begin()) break;
         if (mask != 15) {                          /* a partial channel mask only matters for channels the format has */
-            Fmt f; int comps = 4, nf = R.col[i].tex->b.format;
+            Fmt f; int comps = 4, nf = RN.col[i].tex->b.format;
             if (nf >= 1 && nf <= 0x30) comps = (nf - 1) / 12 + 1;
             if (!nvn_front_fmt(nf, &f) || (mask & ((1u << comps) - 1)) != (1u << comps) - 1) { if (mask) nvn_vk_missing("ClearColor with a partial channel mask"); break; }
         }
         VkClearAttachment ca;
         VkClearRect cr;
-        int sx = R.have_scissor ? R.scissor[0] : 0, sy = R.have_scissor ? R.scissor[1] : 0, sw = R.have_scissor ? R.scissor[2] : R.pass_w, sh = R.have_scissor ? R.scissor[3] : R.pass_h;
-        if (R.pass_rs && R.have_scissor) rs_rect(&sx, &sy, &sw, &sh);
+        int sx = RN.have_scissor ? RN.scissor[0] : 0, sy = RN.have_scissor ? RN.scissor[1] : 0, sw = RN.have_scissor ? RN.scissor[2] : R.pass_w, sh = RN.have_scissor ? RN.scissor[3] : R.pass_h;
+        if (R.pass_rs && RN.have_scissor) rs_rect(&sx, &sy, &sw, &sh);
         if (sx < 0) { sw += sx; sx = 0; } if (sy < 0) { sh += sy; sy = 0; }
         if (sw > R.pass_w - sx) sw = R.pass_w - sx; if (sh > R.pass_h - sy) sh = R.pass_h - sy;
         if (sw <= 0 || sh <= 0) break;
@@ -4974,13 +4981,13 @@ static void exec_(const Cmd *m, int depth) {
         break;
     }
     case OP_CLEARDS: {
-        if (!R.have_targets || R.render_off || !R.depth.tex || !((a[0] & 1) || (uint32_t)a[2])) break;
+        if (!RN.have_targets || RN.render_off || !RN.depth.tex || !((a[0] & 1) || (uint32_t)a[2])) break;
         if (!pass_begin()) break;
-        VTex *vt = R.depth.tex->vk;
+        VTex *vt = RN.depth.tex->vk;
         VkClearAttachment ca;
         VkClearRect cr;
-        int sx = R.have_scissor ? R.scissor[0] : 0, sy = R.have_scissor ? R.scissor[1] : 0, sw = R.have_scissor ? R.scissor[2] : R.pass_w, sh = R.have_scissor ? R.scissor[3] : R.pass_h;
-        if (R.pass_rs && R.have_scissor) rs_rect(&sx, &sy, &sw, &sh);
+        int sx = RN.have_scissor ? RN.scissor[0] : 0, sy = RN.have_scissor ? RN.scissor[1] : 0, sw = RN.have_scissor ? RN.scissor[2] : R.pass_w, sh = RN.have_scissor ? RN.scissor[3] : R.pass_h;
+        if (R.pass_rs && RN.have_scissor) rs_rect(&sx, &sy, &sw, &sh);
         if (sx < 0) { sw += sx; sx = 0; } if (sy < 0) { sh += sy; sy = 0; }
         if (sw > R.pass_w - sx) sw = R.pass_w - sx; if (sh > R.pass_h - sy) sh = R.pass_h - sy;
         if (sw <= 0 || sh <= 0 || !vt) break;
@@ -5175,7 +5182,7 @@ static void exec_ov(const Cmd *m, int depth) {
         return;
     }
     if (c == OVC_REC) {      /* the capture part: the textures the command will ask for */
-        if (m->op == OP_CLEARCOLOR || m->op == OP_CLEARDS) { for (int i = 0; i < R.ncol; i++) ov_cap_tex(R.col[i].tex); ov_cap_tex(R.depth.tex); }
+        if (m->op == OP_CLEARCOLOR || m->op == OP_CLEARDS) { for (int i = 0; i < RN.ncol; i++) ov_cap_tex(RN.col[i].tex); ov_cap_tex(RN.depth.tex); }
         else if (m->op == OP_COPY_TEX_TEX) { ov_cap_tex(P(a[0])); ov_cap_tex(P(a[3])); }
         else if (m->op == OP_DOWNSAMPLE) { ov_cap_tex(P(a[0])); ov_cap_tex(P(a[1])); }
         else if (m->op == OP_FENCE) { SyncObj *o = P(a[0]); if (o && g_ov_tcur > 0 && (uint32_t)o->ov_gen == (uint32_t)a[1]) InterlockedExchange64(&o->ov_need, g_ov_tcur); }
@@ -5194,9 +5201,9 @@ static void exec_ov(const Cmd *m, int depth) {
     if (m->op == OP_COUNTER_RESET) { if (a[0] < 17) g_fake_counter[a[0]] = 0; return; }
     exec_(m, depth);
     if (m->op == OP_TARGETS) {      /* OVERLAP 5: the last pass with linear targets (written back for the game) and the command that ends it */
-        int lin = 0; for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex; if (nvn_front_tex_alive(t) && (t->b.flags & 0x50)) { lin = 1;
+        int lin = 0; for (int i = 0; i < RN.ncol; i++) { Tex *t = RN.col[i].tex; if (nvn_front_tex_alive(t) && (t->b.flags & 0x50)) { lin = 1;
             static int nl; if (nl++ < 16) printf("splat_ovwb: frame %lld linear target %dx%d f0x%x flags 0x%x stride %d mem %p storage %zu (page offset %u)%c", (long long)g_rframe, t->b.width, t->b.height, t->b.format, t->b.flags, (int)t->b.stride, (void *)t->mem, (size_t)t->storage, (unsigned)((uintptr_t)t->mem & 4095), 10); } }
-        if (lin && g_ov_wbguard) for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex;
+        if (lin && g_ov_wbguard) for (int i = 0; i < RN.ncol; i++) { Tex *t = RN.col[i].tex;
             if (nvn_front_tex_alive(t) && (t->b.flags & 0x50) && t->mem && t->b.stride > 0) { uint64_t span = (uint64_t)t->b.stride * (uint64_t)(t->b.height > 0 ? t->b.height : 1);
                 if (span <= (256u << 10) && span <= t->storage) wbg_guard(t->mem, span, -2, t->storage); } }
         if (lin) { g_ov_wb_seq = seq; g_ov_wb_end = 0x7fffffffffffffffLL; } else if (g_ov_wb_seq >= 0 && g_ov_wb_end > seq) g_ov_wb_end = seq;
@@ -5222,37 +5229,71 @@ static void replay(uint64_t handle, int depth) {
     }
 }
 /* OVERLAP 4: the NVN state block of R (tpool .. image_stride) is restored at each record walk's start */
-#define OV_ST0 ((char *)&R.tpool)
-#define OV_STN ((size_t)((char *)&R.dyn_dirty - (char *)&R.tpool))
+#define OV_ST0 ((char *)&RN)
+#define OV_STN sizeof(RNState)
 static char *g_ov_snap, *g_ov_keep; static const uint64_t *g_ov_h; static int g_ov_hn;
 static LONG64 g_ovs_batches, g_ovs_walks, g_ovs_pk, g_ovs_bad;
 static LONG64 g_ovs_rec_tk;      /* MTREC step 0: time in record walks (the rest of a batch = capture) */
 static void ov_seg_reset(LONG64 lo) { g_ov_lo = lo; memcpy(g_ov_snap, OV_ST0, OV_STN); }
+/* MTREC step 1 (SPLAT_MTREC=1, 2026-12-17): the record walks run on the record thread with its own NVN state block
+ * (g_rn_rec); the capture thread waits for each walk to end (same order as SPLAT_OVERLAP=1: no gain yet, it proves that
+ * the record walk needs nothing of the capture thread but the shared tables). */
+static void ov_rec_walk(LONG64 lo, LONG64 hi) {
+    for (LONG64 i = lo; i < hi; i++) {
+        g_ov_seq = i; exec_ov(g_ovq[i].m, g_ovq[i].depth); g_ov_rec_seq = i;
+        if (!(i & 31) && g_ov_tcap > g_ov_rel) ov_try_release(1);
+    }
+    up_flush_upto(hi - 1);
+}
+static int g_mtrec = -1; static HANDLE g_rec_go, g_rec_done, g_rec_thread; static volatile LONG64 g_rec_lo, g_rec_hi;
+static LONG64 g_mts_walks;
+static DWORD WINAPI rec_thread_main(void *arg) {
+    (void)arg; t_rn = &g_rn_rec;
+    for (;;) {
+        WaitForSingleObject(g_rec_go, INFINITE);
+        ov_rec_walk(g_rec_lo, g_rec_hi);
+        SetEvent(g_rec_done);
+    }
+    return 0;
+}
+static int mtrec_on(void) {
+    if (g_mtrec < 0) {
+        const char *e = getenv("SPLAT_MTREC"); g_mtrec = e ? atoi(e) : 0;
+        if (g_mtrec > 0) {
+            g_rec_go = CreateEventA(NULL, FALSE, FALSE, NULL); g_rec_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+            g_rec_thread = CreateThread(NULL, 1 << 20, rec_thread_main, NULL, 0, &g_rec_tid);
+            if (!g_rec_go || !g_rec_done || !g_rec_thread) { g_mtrec = 0; printf("splat_mtrec: no record thread (off)%c", 10); }
+            else { SetThreadPriority(g_rec_thread, GetThreadPriority(GetCurrentThread())); printf("splat_mtrec: on (mode %d): record walks on thread %lu%c", g_mtrec, (unsigned long)g_rec_tid, 10); }
+            fflush(stdout);
+        }
+    }
+    return g_mtrec > 0;
+}
 static void ov_flush_to(LONG64 hi) {      /* the record walk of the segment [g_ov_lo, hi); then hi starts a new one */
     if (g_ov_phase != 1) return;
     if (hi > g_ov_lo) {
         LONG64 seq = g_ov_seq, cur = g_ov_cur;
-        memcpy(g_ov_keep, OV_ST0, OV_STN); memcpy(OV_ST0, g_ov_snap, OV_STN);
+        int mt = mtrec_on();
+        char *cap, *rec;      /* the state the capture walk has now; the state the record walk ended in */
+        if (mt) { memcpy(&g_rn_rec, g_ov_snap, OV_STN); cap = OV_ST0; rec = (char *)&g_rn_rec; }
+        else { memcpy(g_ov_keep, OV_ST0, OV_STN); memcpy(OV_ST0, g_ov_snap, OV_STN); cap = g_ov_keep; rec = OV_ST0; }
         g_ov_phase = 2; g_ov_hi = hi;
         LONG64 rt0_ = tk();
-        for (LONG64 i = g_ov_lo; i < hi; i++) {
-            g_ov_seq = i; exec_ov(g_ovq[i].m, g_ovq[i].depth); g_ov_rec_seq = i;
-            if (!(i & 31) && g_ov_tcap > g_ov_rel) ov_try_release(1);
-        }
-        up_flush_upto(hi - 1);
+        if (mt) { g_rec_lo = g_ov_lo; g_rec_hi = hi; SetEvent(g_rec_go); WaitForSingleObject(g_rec_done, INFINITE); g_mts_walks++; }
+        else ov_rec_walk(g_ov_lo, hi);
         g_ovs_rec_tk += tk() - rt0_;
         g_ov_phase = 1; g_ov_seq = seq; g_ov_cur = cur;
-        if (memcmp(g_ov_keep, OV_ST0, OV_STN)) {      /* the record walk must end in the state the capture walk had */
+        if (memcmp(cap, rec, OV_STN)) {      /* the record walk must end in the state the capture walk had */
             g_ovs_bad++;
             static int nl; if (nl++ < 12) {
-                size_t o = 0; while (o < OV_STN && g_ov_keep[o] == OV_ST0[o]) o++;
-                #define OFS(f) (long)((char *)&R.f - OV_ST0)
+                size_t o = 0; while (o < OV_STN && cap[o] == rec[o]) o++;
+                #define OFS(f) (long)((char *)&RN.f - OV_ST0)
                 printf("splat_overlap: state differs after a record walk (batch %u, segment to %lld, op %d) at byte %zu; fields: prog %ld ubo %ld ssbo %ld vbuf %ld nvn_tex %ld c2 %ld tex_int %ld vattr %ld vstream %ld ds %ld sref %ld blend %ld viewport %ld scissor %ld ncol %ld col %ld depth %ld row_stride %ld%c",
                        g_ov_batch, (long long)hi, g_ov_op, o, OFS(prog), OFS(ubo), OFS(ssbo), OFS(vbuf), OFS(nvn_tex), OFS(c2), OFS(tex_int), OFS(vattr), OFS(vstream), OFS(ds), OFS(sref), OFS(blend), OFS(viewport), OFS(scissor), OFS(ncol), OFS(col), OFS(depth), OFS(row_stride), 10);
                 #undef OFS
             }
         }
-        memcpy(OV_ST0, g_ov_keep, OV_STN);
+        if (!mt) memcpy(OV_ST0, g_ov_keep, OV_STN);
         g_ovs_walks++;
     }
     ov_seg_reset(hi);
@@ -5293,7 +5334,7 @@ release:
 }
 static int ov_batch_on(void) {
     static int on = -1;
-    if (on < 0) { on = getenv("SPLAT_OVERLAP") ? atoi(getenv("SPLAT_OVERLAP")) : 0; g_ov_relmode = on >= 2; g_ov_wbguard = on >= 3; if (g_ov_relmode) { g_ov_ev = CreateEventA(NULL, FALSE, FALSE, NULL); InterlockedExchange(&g_ov_live, 1); } if (on > 0) { printf("splat_overlap: on (each batch: capture walk, then record walk)%s%c", g_ov_relmode ? "; the game's fence wait is answered after the capture" : "", 10); fflush(stdout); } }
+    if (on < 0) { on = getenv("SPLAT_OVERLAP") ? atoi(getenv("SPLAT_OVERLAP")) : 0; if (!on && getenv("SPLAT_MTREC") && atoi(getenv("SPLAT_MTREC")) > 0) on = 1; g_ov_relmode = on >= 2; g_ov_wbguard = on >= 3; if (g_ov_relmode) { g_ov_ev = CreateEventA(NULL, FALSE, FALSE, NULL); InterlockedExchange(&g_ov_live, 1); } if (on > 0) { printf("splat_overlap: on (each batch: capture walk, then record walk)%s%c", g_ov_relmode ? "; the game's fence wait is answered after the capture" : "", 10); fflush(stdout); } }
     return on && !D.has_ckpt && !splat_passlog_on() && !nvn_front_draw_tag() && !g_szf_w;
 }
 static void ov_batch(const uint64_t *h, int n, LONG64 ticket) {
@@ -6349,7 +6390,7 @@ swap: ;
         }        if (g_dp_n) {
             printf("nvn_vk_prep: frames %lld..%lld ms/frame: textures %.2f (handle %.2f, vt_get %.2f [check %.2f x%.0f, upload %.2f x%.1f], view+layout %.2f, sampler %.2f), buffers %.2f, pass+pipeline+state %.2f, vertex input %.2f, descriptors+push %.2f (%.1f draws/frame)%c",
                    (long long)frame - 300, (long long)frame, g_dp[0] * k, g_rsx[0] * k, g_rsx[1] * k, g_vtc[0] * k, g_vtc[2] / 300.0, g_vtc[1] * k, g_vtc[3] / 300.0, g_rsx[2] * k, g_rsx[3] * k, g_dp[1] * k, g_dp[2] * k, g_dp[3] * k, g_dp[4] * k, g_dp_n / 300.0, 10);
-        if (g_ovs_batches) { static LONG64 lb_tk, lr_tk; printf("nvn_vk_mtrec: frames %lld..%lld ms/frame: batch %.2f = capture %.2f + record %.2f%c", (long long)frame - 300, (long long)frame, (g_ovs_batch_tk - lb_tk) * k, (g_ovs_batch_tk - lb_tk - (g_ovs_rec_tk - lr_tk)) * k, (g_ovs_rec_tk - lr_tk) * k, 10); lb_tk = g_ovs_batch_tk; lr_tk = g_ovs_rec_tk; }
+        if (g_ovs_batches) { static LONG64 lb_tk, lr_tk; printf("nvn_vk_mtrec: frames %lld..%lld ms/frame: batch %.2f = capture %.2f + record %.2f; record walks on the record thread so far %lld%c", (long long)frame - 300, (long long)frame, (g_ovs_batch_tk - lb_tk) * k, (g_ovs_batch_tk - lb_tk - (g_ovs_rec_tk - lr_tk)) * k, (g_ovs_rec_tk - lr_tk) * k, (long long)g_mts_walks, 10); lb_tk = g_ovs_batch_tk; lr_tk = g_ovs_rec_tk; }
         if (g_ovs_batches) { printf("nvn_vk_overlap: so far %lld batches, %lld record walks, %lld packets; segment ends: ring wrap %lld, compute sync %lld, compute assembly %lld, command %lld, wrap in a record walk %lld; images first asked in a record walk %lld, not captured this batch %lld; mismatches %lld | last segment %.0f %% of the commands; released %lld at the capture end, %lld in the record walk, %lld at the batch end, %.2f ms after the batch start (batch %.2f ms); not yet: lag bits %lld, earlier frames %lld, write-back in flight %lld, write-back not recorded %lld | memo hits redone at record %lld; guards %lld, game waits at a guard %lld, render-thread opens %lld; batches with linear targets %lld: the last such pass starts at %.0f %%, ends at %.0f %% of the commands (%lld end with it open)%c",
             (long long)g_ovs_batches, (long long)g_ovs_walks, (long long)g_ovs_pk, (long long)g_ovs_flush[0], (long long)g_ovs_flush[1], (long long)g_ovs_flush[2], (long long)g_ovs_flush[3], (long long)g_ovs_flush[4], (long long)g_ov_late, (long long)g_ov_uncap, (long long)g_ovs_bad, g_ovs_ops ? 100.0 * g_ovs_last_ops / g_ovs_ops : 0.0,
             (long long)g_ovs_rel[0], (long long)g_ovs_rel[1], (long long)g_ovs_rel[2], (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) ? g_ovs_rel_tk * 1000.0 / tkf_uc() / (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) : 0.0,
@@ -6659,9 +6700,9 @@ static void vkd_init(void) {
     R.zero = vbuf_new(65536 + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &R.zero_mem);
     memset(R.zero_mem.map, 0, 65536 + 64);
     { float f1 = 1.0f; uint32_t i1 = 1; memcpy((uint8_t *)R.zero_mem.map + 65536 + 12, &f1, 4); memcpy((uint8_t *)R.zero_mem.map + 65536 + 28, &i1, 4); }
-    R.gen = 1; R.point_size = 1.0f; R.line_width = 1.0f; R.drange[1] = 1.0f; R.sample_mask = 0xffffffffu; R.chanmask = 0xffffffffu; R.logic = 3; R.poly[2] = 2; R.poly[1] = 1;
-    R.svmask[0] = R.svmask[1] = R.swmask[0] = R.swmask[1] = 0xff; R.ds = 0x10 * 2;
-    for (int i = 0; i < 8; i++) { R.blend[i][0] = 2; R.blend[i][1] = 1; R.blend[i][2] = 2; R.blend[i][3] = 1; R.blend[i][4] = 1; R.blend[i][5] = 1; }
+    R.gen = 1; RN.point_size = 1.0f; RN.line_width = 1.0f; RN.drange[1] = 1.0f; RN.sample_mask = 0xffffffffu; RN.chanmask = 0xffffffffu; RN.logic = 3; RN.poly[2] = 2; RN.poly[1] = 1;
+    RN.svmask[0] = RN.svmask[1] = RN.swmask[0] = RN.swmask[1] = 0xff; RN.ds = 0x10 * 2;
+    for (int i = 0; i < 8; i++) { RN.blend[i][0] = 2; RN.blend[i][1] = 1; RN.blend[i][2] = 2; RN.blend[i][3] = 1; RN.blend[i][4] = 1; RN.blend[i][5] = 1; }
     if ((nvn_front_clip_modes() & 0xff) != 1) nvn_vk_missing("a window origin other than upper left (nvnDeviceSetWindowOriginMode)");      /* Splat2PC: depth mode 0 (-w..w) is done in the vertex stage (mx_translate depth_minus_w) */
     cmd_begin();
     g_dummy.d2 = dummy_image(VK_IMAGE_TYPE_2D, 6, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT); g_dummy.d1 = dummy_image(VK_IMAGE_TYPE_1D, 1, 0); g_dummy.d3 = dummy_image(VK_IMAGE_TYPE_3D, 1, 0);
