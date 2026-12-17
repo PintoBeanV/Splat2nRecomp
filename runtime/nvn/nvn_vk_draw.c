@@ -32,6 +32,15 @@ VKD(X)
 static PFN_vkCmdSetVertexInputEXT vkCmdSetVertexInputEXT;
 static PFN_vkCmdBindVertexBuffers2 vkCmdBindVertexBuffers2;  /* MAC2 / V_novids: the strides of the bindings without dynamic vertex input */
 static PFN_vkCmdPushDescriptorSetKHR vkCmdPushDescriptorSetKHR;
+/* 2026-12-16 (OVERLAP_DESIGN.md steps 0-1, SPLAT_OVERLAP_CHECK=1): time and count of the replay's work that touches guest
+ * memory (what the capture phase will do), and the guard: any of it done while g_ov_phase == 2 (the record phase, from
+ * step 2 on) is counted as a miss. nvn_vk_overlap line every 300 frames. Off: nothing is timed. */
+enum { OVK_RING, OVK_BIG, OVK_TEX, OVK_CB, OVK_CBSYNC, OVK_UBOCHK, OVK_COPYBT, OVK_OPS, OVK_N };
+static const char *const g_ov_name[OVK_N] = {"ring copies", "big buffers", "textures (vt_get2, incl. image work)", "compute buffers", "compute syncs (GPU waits)", "ubo checks", "buffer->texture copies", "guest ops (copy/update/clear/report)"};
+static LONG64 g_ov_tk[OVK_N], g_ov_n[OVK_N], g_ov_miss[OVK_N]; static int g_ov_on = -1, g_ov_phase;
+static int ov_on(void) { if (g_ov_on < 0) g_ov_on = getenv("SPLAT_OVERLAP_CHECK") && atoi(getenv("SPLAT_OVERLAP_CHECK")); return g_ov_on; }
+#define OV_BEGIN() LONG64 ov_t0_ = ov_on() ? tk() : 0
+#define OV_END(k) do { if (ov_t0_) { g_ov_tk[k] += tk() - ov_t0_; g_ov_n[k]++; if (g_ov_phase == 2) g_ov_miss[k]++; } } while (0)
 static PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2;
 static PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties;
 static PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties;
@@ -739,7 +748,7 @@ static uint64_t ring_raw(const void *p, uint64_t n) {
     R.ring_pos += n;
     return off;
 }
-static uint64_t ring_put(uint64_t addr, uint64_t size) {
+static uint64_t ring_put_(uint64_t addr, uint64_t size) {
     unsigned h = (unsigned)(((addr >> 4) ^ (size * 0x9E3779B1u)) * 2654435761u) >> 19;
     for (int probe = 0; probe < 8; probe++) {
         unsigned i = (h + (unsigned)probe) & 8191;
@@ -769,6 +778,7 @@ static uint64_t ring_put(uint64_t addr, uint64_t size) {
     g_rk = RK_OTHER;
     return off;
 }
+static uint64_t ring_put(uint64_t addr, uint64_t size) { OV_BEGIN(); uint64_t r_ = ring_put_(addr, size); OV_END(OVK_RING); return r_; }
 
 /* ---------------------------------------------------------------- formats */
 static VkFormat comp_fmt(int comps, int i) {
@@ -1241,7 +1251,7 @@ static int mem_all_zero(const uint8_t *p, size_t n) {
     return 1;
 }
 static LONG64 g_vtc[4];      /* 2026-12-02: vt_get split: change check ticks, upload ticks, checks, uploads */
-static VTex *vt_get2(Tex *t, int sync) {
+static VTex *vt_get2_(Tex *t, int sync) {
     VTex *vt = t->vk;
     LONG64 tu0 = 0, ub0 = R.upload_bytes;
     long long as0 = t->ahead_seen; int created = 0, zeroed = 0;      /* SPLAT_SPIKELOG classes (uc_note); zeroed: cleared to 0 just now */
@@ -1371,6 +1381,7 @@ static VTex *vt_get2(Tex *t, int sync) {
     }
     return vt;
 }
+static VTex * vt_get2(Tex *t, int sync) { OV_BEGIN(); VTex * r_ = vt_get2_(t, sync); OV_END(OVK_TEX); return r_; }
 static VTex *vt_get(Tex *t) { return vt_get2(t, 1); }
 /* Session 8, render thread, after every present. A texture used to get its image, and its texels read out of the game's
  * memory (hash, de-swizzle, copy into the stream ring), at the first draw that sampled it: the first frame of a fight paid
@@ -3135,7 +3146,7 @@ static void cb_mid_note(int why) {                 /* cb_sync is about to land t
     }
 }
 static int g_cb_midcopy = -1;                      /* SSBU_VK_CBMIDCOPY=0: a landing inside a batch reads the buffer with the CPU as before */
-static void cb_sync(void) {                        /* guest memory must hold what compute wrote, now */
+static void cb_sync_(void) {                        /* guest memory must hold what compute wrote, now */
     int mid = g_cb_live != 0, why = g_cbw;
     g_cbw = CBW_OTHER;
     if (!g_cb_live && !g_cb_pending) { g_cbw_size = 0; return; }
@@ -3172,6 +3183,7 @@ static void cb_sync(void) {                        /* guest memory must hold wha
     }
     cb_land(mid);
 }
+static void cb_sync(void) { OV_BEGIN(); cb_sync_(); OV_END(OVK_CBSYNC); }
 /* SPLAT_SYNC_LAG=1 (2026-12-04, off by default): at a batch start the last batch's compute buffers become kept WITHOUT waiting for the GPU
  * (the wait was 3-8 ms/frame once the GPU runs a frame behind). Which ones a dispatch really wrote is unknown then, so all
  * count as written (stale: they land later, only the words compute changed). The barrier after each dispatch orders the
@@ -3259,7 +3271,7 @@ static int cb_gcmd_needs(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
     g_gcmd_skip++; g_cbw = CBW_OTHER; g_cbw_size = 0;
     return 0;
 }
-static CB *cb_new(uint64_t addr, uint64_t size) {
+static CB *cb_new_(uint64_t addr, uint64_t size) {
     CB *c = NULL, *empty = NULL, *victim = NULL;
     if (cb_keep_mode() && g_cb_nkept) {            /* SSBU_VK_CBKEEP: the buffer of the last dispatch into this very range, as the GPU left it */
         for (int i = 0; i < g_cb_hi; i++) {
@@ -3327,6 +3339,7 @@ static CB *cb_new(uint64_t addr, uint64_t size) {
     g_cb_live++;
     return c;
 }
+static CB * cb_new(uint64_t addr, uint64_t size) { OV_BEGIN(); CB * r_ = cb_new_(addr, size); OV_END(OVK_CB); return r_; }
 typedef struct { uint64_t off, size; int zero; VkBuffer buf; } BufRef;
 /* V 2026-10-21, SSBU_VK_CBASM (default 1; 0 = as before: the buffers land first): a range a draw or dispatch reads that
  * overlaps compute buffers (live in this batch, or kept) without lying inside one, or lies inside one at an offset its
@@ -3336,7 +3349,7 @@ typedef struct { uint64_t off, size; int zero; VkBuffer buf; } BufRef;
  * without the CPU reading device memory, and the buffers stay kept. Not when one of them is pending, landing, or kept
  * with a write of the game into its range: the old path then. */
 static int g_cb_asm = -1;
-static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
+static int cb_assemble_(uint64_t addr, uint64_t size, BufRef *b) {
     if (g_cb_asm < 0) g_cb_asm = !(getenv("SSBU_VK_CBASM") && !atoi(getenv("SSBU_VK_CBASM")));
     if (!g_cb_asm || g_cb_keep <= 0) return 0;
     for (int i = 0; i < g_cb_hi; i++) {                /* first, without side effects: can it be done? */
@@ -3382,11 +3395,12 @@ static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
     { static int lg; if (lg++ < 8) printf("nvn_vk_cbkeep: frame %lld: range %llx+%llu put together on the GPU from %d compute buffer(s) (first %llx+%llu) and guest memory, no landing\n", (long long)g_cur_frame, (unsigned long long)addr, (unsigned long long)size, n, (unsigned long long)g_cb[idx[0]].addr, (unsigned long long)g_cb[idx[0]].size); }
     return 1;
 }
+static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) { OV_BEGIN(); int r_ = cb_assemble_(addr, size, b); OV_END(OVK_CB); return r_; }
 /* Ranges larger than a quarter of the stream ring (seen: 128 MB in Octo station A04): up to 4 buffers of their own, kept
  * across batches. A slot used by the current batch is never overwritten; another slot is overwritten only after every
  * submitted batch has finished (rare). A range whose heap pages were not written since its copy is bound again without a copy. */
 static struct { VkBuffer buf; VMem mem; uint64_t cap, addr, size, stamp; uint32_t batch; int used; } g_big[4];
-static VkBuffer big_ref(uint64_t addr, uint64_t size, int rk) {
+static VkBuffer big_ref_(uint64_t addr, uint64_t size, int rk) {
     static const char *const kn[] = {"ubo", "ssbo", "vertex", "index", "const", "other"};
     { static int nl; if (nl++ < 6) { printf("nvn_vk_big: frame %lld: a %s range %llx+%llu MB is bound: a buffer of its own (the stream ring takes up to %llu MB)\n", (long long)g_cur_frame, rk >= 0 && rk < 6 ? kn[rk] : "?", (unsigned long long)addr, (unsigned long long)(size >> 20), (unsigned long long)(R.ring_size >> 22)); fflush(stdout); } }
     uint64_t st = g_rww_ok ? nvn_front_mem_stamp(P(addr), (size_t)size) : 0;
@@ -3409,6 +3423,7 @@ static VkBuffer big_ref(uint64_t addr, uint64_t size, int rk) {
     g_rk_bytes[rk >= 0 && rk < RK_N ? rk : RK_OTHER] += (LONG64)size;
     return g_big[s].buf;
 }
+static VkBuffer big_ref(uint64_t addr, uint64_t size, int rk) { OV_BEGIN(); VkBuffer r_ = big_ref_(addr, size, rk); OV_END(OVK_BIG); return r_; }
 /* Where a command reads the guest range from: a CB of this batch that contains it, else the stream ring. align: the offset
  * alignment the use needs (storage descriptors), 1 = none. Returns 1 when a CB is bound. */
 static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
@@ -3622,7 +3637,7 @@ static void vi_key(PKey *k, const uint64_t *voff, uint32_t ints, uint32_t sints)
 }
 /* TEST aid (E026), SPLAT_UBO_RT=1: a uniform buffer whose guest memory overlaps a texture the GPU drew into is logged once
  * per (texture memory, shader). We render into VkImages and do not write them back, so such a UBO reads stale guest bytes. */
-static void ubo_rt_check(uint64_t gaddr, uint64_t size, int s, unsigned n, uint64_t spvh) {
+static void ubo_rt_check_(uint64_t gaddr, uint64_t size, int s, unsigned n, uint64_t spvh) {
     static int on = -1;
     if (on < 0) on = getenv("SPLAT_UBO_RT") && atoi(getenv("SPLAT_UBO_RT"));
     if (!on || !gaddr || !size) return;
@@ -3666,6 +3681,7 @@ static void ubo_rt_check(uint64_t gaddr, uint64_t size, int s, unsigned n, uint6
         fflush(stdout);
     }
 }
+static void ubo_rt_check(uint64_t gaddr, uint64_t size, int s, unsigned n, uint64_t spvh) { OV_BEGIN(); ubo_rt_check_(gaddr, size, s, n, spvh); OV_END(OVK_UBOCHK); }
 /* perf 2026-11-28: draw_prepare by section (textures, buffers, pass+pipeline+state, vertex input, descriptors+push); printed with nvn_vk_perf */
 static LONG64 g_dp[5], g_dp_n;
 /* 2026-11-28: the 300-frame report block timed in parts (it held the present job 0.3 s) */
@@ -4105,7 +4121,7 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
     vkCmdCopyBufferToImage(R.cmd, R.ring, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     t->gpu_written = 1; t->uploaded = 1;
 }
-static void copy_buf_tex(const Cmd *m) {
+static void copy_buf_tex_(const Cmd *m) {
     Tex *t = P(m->a[1]);
     View v;
     int r[6];
@@ -4125,6 +4141,7 @@ static void copy_buf_tex(const Cmd *m) {
     }
     write_region(t, &v, r, P(m->a[0]), (int64_t)m->a[5], (int64_t)m->a[6]);     /* PR #14 (xtlg511): the strides of its own command buffer (nvn_gl.c cmd_copy_buf_tex) */
 }
+static void copy_buf_tex(const Cmd *m) { OV_BEGIN(); copy_buf_tex_(m); OV_END(OVK_COPYBT); }
 static void vk_write_texels(void *arg) {
     WriteJob *j = arg;
     if (V.alive && j->tex && !j->tex->dead) write_region(j->tex, j->has_view ? &j->view : NULL, j->region, j->data, j->row_stride, 0);
@@ -4690,7 +4707,7 @@ void nvn_dip_summary(void) {
     for (int i = 0; i < 15; i++) if (g_dip_worst[i].ms < 0) g_dip_worst[i].ms = -g_dip_worst[i].ms;      /* restore: the summary is written again later */
     fclose(sf);
 }
-static void exec(const Cmd *m, int depth) {
+static void exec_(const Cmd *m, int depth) {
     const uint8_t *blob = BLOB(m);
     const uint64_t *a = m->a;
     switch (m->op) {
@@ -4972,6 +4989,11 @@ static void exec(const Cmd *m, int depth) {
     } break;
     default: { static char msg[OP_COUNT][64]; snprintf(msg[m->op % OP_COUNT], 64, "nvnCommandBuffer%s", nvn_front_op_name(m->op)); nvn_vk_missing(msg[m->op % OP_COUNT]); break; }
     }
+}
+static void exec(const Cmd *m, int depth) {
+    int g = m->op == OP_COPY_BUF_BUF || m->op == OP_UPDATE_UBO || m->op == OP_CLEAR_BUF || m->op == OP_COPY_TEX_BUF || m->op == OP_COUNTER_REPORT || m->op == OP_REPORT_VALUE;
+    if (!g || !ov_on()) { exec_(m, depth); return; }
+    OV_BEGIN(); exec_(m, depth); OV_END(OVK_OPS);
 }
 static void replay(uint64_t handle, int depth) {
     size_t len = 0;
@@ -6023,6 +6045,9 @@ swap: ;
             g_ubo_trim_n = 0; g_ubo_trim_saved = 0;
             printf("nvn_vk_push: frames %lld..%lld: set-0 writes %.0f per frame; set 0 %.2f ms, set 1 %.2f ms per frame%c", (long long)frame - 300, (long long)frame, g_pd_writes / 300.0, (double)g_pd_tk0 * 1000.0 / tkf_uc() / 300.0, (double)g_pd_tk1 * 1000.0 / tkf_uc() / 300.0, 10);
             g_pd_writes = 0; g_pd_tk0 = g_pd_tk1 = 0;
+            if (ov_on()) { char b[900]; int o = snprintf(b, sizeof b, "nvn_vk_overlap: frames %lld..%lld ms/frame (calls/frame, misses):", (long long)frame - 300, (long long)frame); double sum = 0;
+                for (int k = 0; k < OVK_N; k++) { double ms = (double)g_ov_tk[k] * 1000.0 / tkf_uc() / 300.0; if (k != OVK_TEX) sum += ms; o += snprintf(b + o, sizeof b - o, " %s %.2f (%.1f, %lld);", g_ov_name[k], ms, g_ov_n[k] / 300.0, (long long)g_ov_miss[k]); g_ov_tk[k] = g_ov_n[k] = 0; }
+                printf("%s without textures %.2f%c", b, sum, 10); }
             memset(g_dp, 0, sizeof g_dp); memset(g_rsx, 0, sizeof g_rsx); memset(g_vtc, 0, sizeof g_vtc); { void nvn_front_texprot_report(void); nvn_front_texprot_report(); } g_dp_n = 0;
         }
         RPT_CK(4783);
