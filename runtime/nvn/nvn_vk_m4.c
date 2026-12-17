@@ -438,7 +438,7 @@ static int fight_recent(void);
 static int async_shaders(void) { static int a = -1; if (a < 0) { const char *e = getenv("SPLAT_ASYNC_SHADERS"); a = e ? atoi(e) != 0 : 0; } return a; }
 static int skip_active(void) { return async_shaders() || (skip_on() && fight_recent()); }
 static LONG64 g_skip_n, g_skip_frames, g_skip_fr_n, g_skip_stage, g_skip_pipe;
-static int g_skip_flag;                            /* set by vstage_get when it returned NULL because the stage is being made */
+static __declspec(thread) int g_skip_flag;                          /* set by vstage_get when it returned NULL because the stage is being made */
 static void skip_queue_stage(const SSrc *src, const uint32_t *key, uint32_t fo);
 static void skip_note(int what, uint64_t vh, uint64_t fh) {
     g_skip_n++; g_skip_fr_n++; if (what) g_skip_pipe++; else g_skip_stage++;
