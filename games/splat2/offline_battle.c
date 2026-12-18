@@ -39,6 +39,7 @@
 #include <windows.h>
 #include "../../runtime/hostrt.h"
 #include "offbat_nav.h"
+#include "offbat_debug.h"
 
 #define PLAYER_POS   0x748
 #define PLAYER_FWD   0x5d8
@@ -82,6 +83,7 @@ typedef struct {
     int nav_last;            /* walk graph: its previous node (sampling) */
     int ring[8]; float ring_y[8]; int nring; float last_p[3];      /* its last sampled nodes (fall detection) */
     int goal_node, path[8], npath; long long path_at; int via_a, via_b; int explore;
+    long long n_esc, n_ret, n_clb, mode_frames[OBD_MODES];      /* debug window counters */
 } Ob;
 static Ob g_ob[OB_MAX];
 static volatile LONG g_climbs, g_climbs_up, g_details;      /* diag counters */
@@ -146,7 +148,7 @@ static void start_escape(Ob *o, const float *p, long long fr) {
         if (ex * ex + ez * ez >= 40.0f * 40.0f) { memcpy(o->esc_to, t, sizeof o->esc_to); o->esc_back = 1; break; }
     }
     if (!o->esc_back) { float a = frand(o) * 6.2831853f; o->esc_dir[0] = sinf(a); o->esc_dir[1] = cosf(a); }
-    o->mode = M_ESCAPE; o->mode_until = fr + 120;
+    o->mode = M_ESCAPE; o->mode_until = fr + 120; o->n_esc++;
 }
 typedef struct { float home[3], ax, az, len2, tmin, tmax, lmin, lmax; } Side;      /* l = across the axis, units */
 static int in_play(const float *q, void *u) {      /* 0.1 .. 0.8 of the way from home to the enemy base (not into a spawn) */
@@ -173,6 +175,7 @@ static float pm_want(int team, const float *q) {      /* 0 = ours already .. 2 =
     return (1.0f - g_pm[team][i][j]) + g_pm[1 - team][i][j];
 }
 static void pm_reset(void) { memset(g_pm, 0, sizeof g_pm); }
+float offbat_pm_get(int team, int i, int j) { return (team < 0 || team > 1 || i < 0 || i >= PM_N || j < 0 || j >= PM_N) ? 0 : g_pm[team][i][j]; }
 
 /* Pitch to hit a target dy above (negative = below) at horizontal distance d: at its body (~6 up from the feet), plus a
  * little lift for the ink's drop over distance (shots arc down); as the aim's y (sine of the angle). */
@@ -290,7 +293,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             o->stuck++; if (o->via_a >= 0) nav_bad(o->via_a, o->via_b); o->path_at = 0;
             o->tries++; o->no_prog = 0;
             int cl = o->tries == 1 ? nav_climb_dir(nav_node_at(p), gx, gz) : -1;
-            if (cl >= 0) { nav_pos(cl, o->climb_to); o->mode = M_CLIMB_INK; o->mode_until = fr + 25; InterlockedIncrement(&g_climbs); }      /* an inkable wall: ink it, swim up */
+            if (cl >= 0) { nav_pos(cl, o->climb_to); o->mode = M_CLIMB_INK; o->mode_until = fr + 25; o->n_clb++; InterlockedIncrement(&g_climbs); }      /* an inkable wall: ink it, swim up */
             else if (o->tries == 1) { o->tries = 2; start_escape(o, p, fr); b |= BTN_B; }      /* no ink sticks there: don't try */
             else {      /* go back the way it came (where it walked is passable), then a new goal */
                 start_escape(o, p, fr); b |= BTN_B;
@@ -314,7 +317,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         if (o->npath > 0) { float q[3]; nav_pos(o->path[o->npath > 1 ? 1 : 0], q); wx = q[0]; wz = q[2]; }
         if (o->npath > 0 && cur >= 0 && o->enemy < 0 && (o->mode == M_PAINT || o->mode == M_SWIM || o->mode == M_DETAIL) && nav_climb(cur, o->path[0])) {
             float q[3]; nav_pos(o->path[0], q); float hx = q[0] - p[0], hz = q[2] - p[2];
-            if (hx * hx + hz * hz < 26.0f * 26.0f) { memcpy(o->climb_to, q, sizeof q); o->mode = M_CLIMB_INK; o->mode_until = fr + 25; InterlockedIncrement(&g_climbs); }      /* the way goes up an inkable wall */
+            if (hx * hx + hz * hz < 26.0f * 26.0f) { memcpy(o->climb_to, q, sizeof q); o->mode = M_CLIMB_INK; o->mode_until = fr + 25; o->n_clb++; InterlockedIncrement(&g_climbs); }      /* the way goes up an inkable wall */
         }
     }
     gx = wx - p[0]; gz = wz - p[2];
@@ -341,7 +344,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             if (qx * qx + qz * qz < 160.0f * 160.0f) { if (g_ob[i].team == o->team) mates++; else foes++; }
         }
         if ((ink >= 0 && ink < 0.20f) || foes >= mates + 2) {
-            o->mode = M_RETREAT; o->mode_until = fr + 80 + rnd(o) % 60; o->ret_cool = o->mode_until + 200; InterlockedIncrement(&g_retreats);
+            o->mode = M_RETREAT; o->mode_until = fr + 80 + rnd(o) % 60; o->ret_cool = o->mode_until + 200; o->n_ret++; InterlockedIncrement(&g_retreats);
         }
     }
     if (o->mode == M_RETREAT && fr >= o->mode_until) { o->mode = (ink >= 0 && ink < 0.4f) ? M_REFILL : M_PAINT; o->mode_until = fr + (o->mode == M_REFILL ? 300 : 200); }
@@ -694,8 +697,9 @@ known:;
     if (g_bots && pl == g_local && fr % 1800 == 0) nav_save();
     {   /* SPLAT_OFFBAT_VIEW=<k> (test aid): the local player is put behind bot k (1-based in seen order) every frame, so the
          * camera, which follows the local player, shows that bot */
-        static int vk = -2; if (vk == -2) { const char *e = getenv("SPLAT_OFFBAT_VIEW"); vk = e ? atoi(e) : 0; }
-        if (vk > 0 && pl == g_local && vk < g_nob && fr > 1500) {
+        static int vk0 = -2; if (vk0 == -2) { const char *e = getenv("SPLAT_OFFBAT_VIEW"); vk0 = e ? atoi(e) : 0; }
+        int vk = g_obd_follow >= 0 ? g_obd_follow : vk0;      /* the debug window's choice first */
+        if (vk > 0 && pl == g_local && vk < g_nob && g_ob[vk].obj != g_local && fr > 1500) {
             const float *bp = pos_of(g_ob[vk].obj), *bf = (const float *)(uintptr_t)(g_ob[vk].obj + PLAYER_FWD);
             static const int offs[3] = {PLAYER_POS, 0x754, 0xeb0};
             for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + offs[k]); q[0] = bp[0] - bf[0] * 90.0f; q[1] = bp[1] + 60.0f; q[2] = bp[2] - bf[2] * 90.0f; }
@@ -705,6 +709,23 @@ known:;
     }
     if (g_test) { void hid_force_pad(int on, int lx, int ly, uint64_t buttons); static int on; if (fr >= g_test && !on) { on = 1; hid_force_pad(1, 0, 30000, 0); } }
     if (g_diag && fr / g_diag_every != g_last_report / g_diag_every) { g_last_report = fr; report(fr); }
+    {   /* debug window (SPLAT_OFFBAT_DEBUG=1): a copy of what this player's brain knows, for the window thread */
+        static int dbg = -1; if (dbg < 0) { dbg = getenv("SPLAT_OFFBAT_DEBUG") && atoi(getenv("SPLAT_OFFBAT_DEBUG")); if (dbg) offbat_debug_start(); }
+        Ob *o2 = ob_find(pl); int k = o2 ? (int)(o2 - g_ob) : -1;
+        if (dbg && o2 && k < OBD_MAX) {
+            ObDbg d; memset(&d, 0, sizeof d);
+            d.valid = fr - o2->last <= 5; d.local = pl == g_local; d.team = o2->team; d.mode = o2->mode; d.fighting = o2->enemy >= 0;
+            d.enemy = o2->enemy; d.stuck = o2->stuck; d.no_prog = o2->no_prog; d.btn = d.local ? 0 : o2->held;
+            memcpy(d.p, pos_of(pl), sizeof d.p); memcpy(d.f, (const void *)(uintptr_t)(pl + PLAYER_FWD), sizeof d.f);
+            memcpy(d.goal, o2->goal, sizeof d.goal); d.ink = ink_of(pl);
+            d.npath = o2->npath > 0 ? (o2->npath < 8 ? o2->npath : 8) : 0;
+            for (int t = 0; t < d.npath; t++) nav_pos(o2->path[t], d.path[t]);
+            d.ntrail = o2->ntrail < 16 ? o2->ntrail : 16; memcpy(d.trail, o2->trail, sizeof d.trail);
+            if (!d.local) o2->mode_frames[o2->enemy >= 0 ? 9 : (o2->mode >= 0 && o2->mode < 9 ? o2->mode : 0)]++;
+            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb;
+            g_obd[k] = d; if (g_nob > g_obd_n || g_nob < g_obd_n) g_obd_n = g_nob < OBD_MAX ? g_nob : OBD_MAX; g_obd_frame = fr;
+        }
+    }
     ldump(pl, fr);
     watch(pl, fr);
 }
