@@ -194,7 +194,9 @@ static void player_calc_hook(Ctx *c) {
                 if (fabsf(p[0] - cur[0]) < 1 && fabsf(p[1] - cur[1]) < 1 && fabsf(p[2] - cur[2]) < 1) { p[0] = to[0]; p[1] = to[1]; p[2] = to[2]; } }
         }
     }
+    if (pl) { void offbat_player_tick(uint64_t); offbat_player_tick(pl); }      /* offline battles (offline_battle.c) */
     g_player_calc(c);
+    if (pl) { void offbat_player_after(uint64_t); offbat_player_after(pl); }
     if (pl) { void hid_input_player(uint64_t, float, float, float); const float *p = (const float *)(uintptr_t)(pl + PLAYER_POS); hid_input_player(pl, p[0], p[1], p[2]); }      /* drift check */
     { void hid_input_anchor(void); hid_input_anchor(); }      /* input recording/replay: the player acts from here */
     {   /* SPLAT_POSSCAN=1 (2026-12-04, search aid): the player object's first 8 KB every 30 player updates -> logs/posscan.bin */
