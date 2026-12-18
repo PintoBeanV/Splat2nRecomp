@@ -67,6 +67,7 @@ typedef struct {
     /* brain */
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
+    long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
     long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
     float aoff, aoff_t, apitch; long long aoff_at;
     float cam; int cam_ok; float cam_p[3]; float cam_sx, cam_sy; long long cam_fr;      /* the stick's frame, measured */ float trail[16][3]; int ntrail; long long trail_at;
@@ -134,6 +135,26 @@ static int in_play(const float *q, void *u) {      /* 0.1 .. 0.8 of the way from
     float l = ((q[0] - s->home[0]) * s->az - (q[2] - s->home[2]) * s->ax) / sqrtf(s->len2);
     return t > s->tmin && t < s->tmax && l >= s->lmin && l <= s->lmax;
 }
+/* Paint map (influence map): what each team has painted, as the bots know it. A firing bot marks the cells 20..60
+ * ahead of its aim for its team and takes them from the other team. Goals go where its team has not painted. */
+#define PM_N 64
+#define PM_CELL 32.0f
+static float g_pm[2][PM_N][PM_N];
+static int pm_idx(float v) { int i = (int)floorf(v / PM_CELL) + PM_N / 2; return i < 0 ? 0 : i >= PM_N ? PM_N - 1 : i; }
+static void pm_paint(int team, const float *p, float fx, float fz) {
+    if (team < 0 || team > 1) return;
+    float l = sqrtf(fx * fx + fz * fz); if (l < 1e-3f) return; fx /= l; fz /= l;
+    for (float d = 20.0f; d <= 60.0f; d += 20.0f) {
+        int i = pm_idx(p[0] + fx * d), j = pm_idx(p[2] + fz * d);
+        g_pm[team][i][j] += (1.0f - g_pm[team][i][j]) * 0.08f; g_pm[1 - team][i][j] *= 0.92f;
+    }
+}
+static float pm_want(int team, const float *q) {      /* 0 = ours already .. 2 = the enemy's */
+    int i = pm_idx(q[0]), j = pm_idx(q[2]);
+    return (1.0f - g_pm[team][i][j]) + g_pm[1 - team][i][j];
+}
+static void pm_reset(void) { memset(g_pm, 0, sizeof g_pm); }
+
 static void new_goal(Ob *o, const float *p, const float *home, const float *away, long long fr) {
     float ax = away[0] - home[0], az = away[2] - home[2];
     Side sd = {{home[0], home[1], home[2]}, ax, az, ax * ax + az * az + 1e-3f, 0.1f, 0.7f, -1e9f, 1e9f};
@@ -167,7 +188,19 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
         } else if (o->stuck < 2 && r < 0.40f) {      /* the contested middle */
             Side m = sd; m.tmin = 0.35f; m.tmax = 0.65f; g = nav_random(&o->rng, in_play, &m);
         }
-        if (g < 0) g = nav_random(&o->rng, in_play, &sd);
+        long long age = fr - o->first;
+        if (g < 0 && o->stuck < 2 && age < 1200 && !(mates >= 3 && lane == mates - 1)) {      /* opening: push the middle */
+            Side m = sd; m.tmin = 0.35f; m.tmax = 0.6f; g = nav_random(&o->rng, in_play, &m);
+        }
+        if (g < 0) {      /* utility: the best of a few reachable spots: unpainted (or the enemy's) near, over far */
+            float bs = -1e9f; int late = age > 9000;
+            for (int k = 0; k < (late ? 16 : 10); k++) {
+                int c = nav_random(&o->rng, in_play, &sd); if (c < 0) continue;
+                float q[3]; nav_pos(c, q); float ddx = q[0] - p[0], ddz = q[2] - p[2];
+                float sc = pm_want(o->team, q) * (late ? 3.0f : 1.5f) - sqrtf(ddx * ddx + ddz * ddz) / 400.0f + frand(o) * 0.3f;
+                if (sc > bs) { bs = sc; g = c; }
+            }
+        }
         if (g < 0) g = nav_random(&o->rng, in_play, &wide);
         if (g >= 0) { o->goal_node = g; nav_pos(g, o->goal); }
         else o->explore = 1;
@@ -226,7 +259,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         if (o->npath > 0) { float q[3]; nav_pos(o->path[o->npath > 1 ? 1 : 0], q); wx = q[0]; wz = q[2]; }
     }
     gx = wx - p[0]; gz = wz - p[2];
-    float ex = 0, ey = 0, ez = 0, best = 200.0f * 200.0f; o->enemy = -1;      /* the nearest enemy in range */
+    float ex = 0, ey = 0, ez = 0, best = 200.0f * 200.0f; o->last_enemy = o->enemy; o->enemy = -1;      /* the nearest enemy in range */
     for (int i = 0; i < g_nob; i++) {
         if (g_ob[i].team == o->team || g_ob[i].team < 0 || fr - g_ob[i].last > 5) continue;
         const float *q = pos_of(g_ob[i].obj); float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz;
@@ -266,7 +299,13 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     else if (o->mode == M_CLIMB_SWIM) { fx = dx; fz = dz; fy = 0; b |= BTN_ZL; }
     else if (o->enemy >= 0) {
         float d = sqrtf(best);
-        fx = ex; fz = ez; fy = clampf(ey / (d + 1.0f), -0.6f, 0.6f);
+        /* like a player: a moment to react to a new enemy before firing, and an aim error that shrinks while tracking */
+        if (o->enemy != o->last_enemy) { o->react_until = fr + 12 + rnd(o) % 11; o->anoise = (frand(o) * 2 - 1) * 0.25f; o->anoise_at = 0; }
+        if (fr >= o->anoise_at) { float tr = (float)(fr - (o->react_until - 15)); float amp = 0.25f * expf(-tr / 50.0f) + 0.04f;
+                                  o->anoise_t = (frand(o) * 2 - 1) * amp; o->anoise_at = fr + 12; }
+        o->anoise += (o->anoise_t - o->anoise) * 0.15f;
+        { float c = cosf(o->anoise), sn = sinf(o->anoise); fx = ex * c + ez * sn; fz = ez * c - ex * sn; }
+        fy = clampf(ey / (d + 1.0f), -0.6f, 0.6f);
         /* move: far or blocked = along the walk graph toward it (wx/wz is the planned waypoint); near = strafe across
          * its line of fire, the other way when the strafe stalls; too near = back off along its own trail */
         if (fr >= o->fstall_at) {
@@ -280,7 +319,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         else if (d > 40.0f) { float s = (float)o->fside; dx = -ez * s + ex * 0.2f; dz = ex * s + ez * 0.2f; }
         else { int k = o->ntrail > 2 ? 2 : o->ntrail - 1; const float *t = o->trail[(o->ntrail - 1 - (k > 0 ? k : 0)) & 15];
                dx = t[0] - p[0]; dz = t[2] - p[2]; if (dx * dx + dz * dz < 4.0f) { dx = -ex; dz = -ez; } }
-        b |= BTN_ZR;
+        if (fr >= o->react_until) b |= BTN_ZR;
     }
     else if (o->mode == M_SPIN) {      /* stand and spray all around */
         /* stand and paint an arc: one side, then the other (about +-60 deg around the way it is going) */
@@ -345,6 +384,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     }
     if (fr - o->cam_fr == 0 || (o->cam_sx == 0 && o->cam_sy == 0)) { o->cam_sx = *lx; o->cam_sy = *ly; }      /* the stick of this sample */
     *btn = b;
+    if (b & BTN_ZR) pm_paint(o->team, p, nx, nz);
     {   /* SPLAT_OFFBAT_TRACE=<k> (test aid): bot k (1-based in seen order) every 10 frames: position, wanted direction,
          * facing, stick, mode, next waypoint */
         static int tk = -2; if (tk == -2) { const char *e = getenv("SPLAT_OFFBAT_TRACE"); tk = e ? atoi(e) : 0; }
@@ -449,7 +489,7 @@ void offbat_player_tick(uint64_t pl) {
     long long fr = frame_now();
     if (*(volatile int32_t *)(uintptr_t)(pl + PLAYER_CTL) == 0 && g_local != pl) {
         g_local = pl; g_nob = 0;      /* a new local player = a new scene: forget the old list */
-        if (g_bots) { nav_save(); nav_load(getenv("SPLAT_SCENE_MAP")); }
+        if (g_bots) { nav_save(); nav_load(getenv("SPLAT_SCENE_MAP")); pm_reset(); }
         printf("offbat: frame %lld: local player %llx%c", fr, (unsigned long long)pl, 10); fflush(stdout);
     }
     Ob *o = ob_find(pl);
