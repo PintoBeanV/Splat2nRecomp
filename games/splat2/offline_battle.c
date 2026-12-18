@@ -136,7 +136,19 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
     o->goal_node = -1; o->npath = 0; o->path_at = 0; o->via_a = o->via_b = -1;
     o->explore = nav_count() < 300 || frand(o) < 0.05f;
     if (!o->explore) {
-        int g = nav_random(&o->rng, in_play, &sd);
+        int g = -1; float r = frand(o);
+        if (o->stuck < 2 && r < 0.35f) {      /* hunt: the node under the nearest live enemy */
+            float bd = 1e30f; const float *bq = NULL;
+            for (int i = 0; i < g_nob; i++) {
+                if (g_ob[i].team == o->team || g_ob[i].team < 0 || fr - g_ob[i].last > 5) continue;
+                const float *q = pos_of(g_ob[i].obj); if (fabsf(q[0]) > 2000 || fabsf(q[2]) > 2000) continue;      /* dead: parked */
+                float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz; if (d < bd) { bd = d; bq = q; }
+            }
+            if (bq) g = nav_node_at(bq);
+        } else if (o->stuck < 2 && r < 0.60f) {      /* the contested middle */
+            Side m = sd; m.tmin = 0.35f; m.tmax = 0.65f; g = nav_random(&o->rng, in_play, &m);
+        }
+        if (g < 0) g = nav_random(&o->rng, in_play, &sd);
         if (g >= 0) { o->goal_node = g; nav_pos(g, o->goal); }
         else o->explore = 1;
     }
@@ -188,7 +200,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         if (o->npath > 0) { float q[3]; nav_pos(o->path[o->npath > 2 ? 2 : o->npath - 1], q); wx = q[0]; wz = q[2]; }
     }
     gx = wx - p[0]; gz = wz - p[2];
-    float ex = 0, ey = 0, ez = 0, best = 150.0f * 150.0f; o->enemy = -1;      /* the nearest enemy in range */
+    float ex = 0, ey = 0, ez = 0, best = 200.0f * 200.0f; o->enemy = -1;      /* the nearest enemy in range */
     for (int i = 0; i < g_nob; i++) {
         if (g_ob[i].team == o->team || g_ob[i].team < 0 || fr - g_ob[i].last > 5) continue;
         const float *q = pos_of(g_ob[i].obj); float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz;
