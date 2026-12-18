@@ -122,9 +122,13 @@ static void draw(HDC dc, int w, int h) {
         HBRUSH bb = CreateSolidBrush(tc); HPEN bp = CreatePen(PS_SOLID, 2, d.mode == 4 || d.stuck >= 2 ? RGB(255, 40, 40) : d.local ? RGB(255, 255, 255) : tc);
         HBRUSH obb = SelectObject(dc, (d.btn & 0x4) ? GetStockObject(NULL_BRUSH) : bb); HPEN opp = SelectObject(dc, bp);
         Ellipse(dc, x - 6, y - 6, x + 6, y + 6); SelectObject(dc, obb); SelectObject(dc, opp); DeleteObject(bb); DeleteObject(bp);
+        if (d.blk_run > 0 && !d.local) {      /* blocked now: orange ring */
+            HPEN kp = CreatePen(PS_SOLID, 2, RGB(255, 140, 0)); HPEN o3 = SelectObject(dc, kp); HBRUSH nb = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, x - 9, y - 9, x + 9, y + 9); SelectObject(dc, nb); SelectObject(dc, o3); DeleteObject(kp);
+        }
         if (k == g_obd_follow) { HPEN fp = CreatePen(PS_SOLID, 1, RGB(255, 255, 255)); SelectObject(dc, fp); HBRUSH nb = SelectObject(dc, GetStockObject(NULL_BRUSH)); Ellipse(dc, x - 11, y - 11, x + 11, y + 11); SelectObject(dc, nb); SelectObject(dc, opp); DeleteObject(fp); }
         float pitch = asinf(d.f[1] < -1 ? -1 : d.f[1] > 1 ? 1 : d.f[1]) * 57.3f;
-        snprintf(s, sizeof s, "%d %s %+.0f", k + 1, d.local ? "YOU" : d.fighting ? "FIGHT" : k_mode[d.mode < 9 && d.mode >= 0 ? d.mode : 0], pitch);
+        snprintf(s, sizeof s, "%d %s %+.0f", k + 1, d.local ? "YOU" : d.down ? "down" : d.fighting ? "FIGHT" : k_mode[d.mode < 9 && d.mode >= 0 ? d.mode : 0], pitch);
         text(dc, x + 9, y - 7, RGB(235, 235, 235), s);
     }
     /* panel */
@@ -134,7 +138,8 @@ static void draw(HDC dc, int w, int h) {
     text(dc, px, py, RGB(150, 150, 160), "P paint  N ground  T trails  C cones  H heights"); py += 16;
     text(dc, px, py, RGB(150, 150, 160), "dot circle = enemy notice radius (200)"); py += 16;
     text(dc, px, py, RGB(150, 150, 160), "white aim line = firing; ring body = swimming"); py += 16;
-    text(dc, px, py, RGB(150, 150, 160), "green line = planned path, x = goal; red = stuck"); py += 24;
+    text(dc, px, py, RGB(150, 150, 160), "green line = planned path, x = goal; red = escaping"); py += 16;
+    text(dc, px, py, RGB(150, 150, 160), "orange ring = blocked (pushes, does not move)"); py += 24;
     for (int k = 0; k < n; k++) {
         ObDbg d = g_obd[k]; if (!d.valid) continue;
         COLORREF tc = d.team >= 0 && d.team < 2 ? k_team[d.team] : RGB(200, 200, 200);
@@ -143,7 +148,9 @@ static void draw(HDC dc, int w, int h) {
                  d.local ? "you" : d.fighting ? "FIGHT" : k_mode[d.mode < 9 && d.mode >= 0 ? d.mode : 0], d.ink * 100, pitch);
         text(dc, px, py, tc, s); py += 16;
         if (d.local) { py += 6; continue; }
-        snprintf(s, sizeof s, "   stuck %d noprog %d path %d esc %lld ret %lld clb %lld", d.stuck, d.no_prog, d.npath, d.escapes, d.retreats, d.climbs);
+        long long alive = d.brain_frames > 0 ? d.brain_frames : 1;      /* counted only while up */
+        snprintf(s, sizeof s, "   BLOCKED %2lld%%%s dead %lld esc %lld new-goal %lld ret %lld clb %lld", d.blk_frames * 100 / alive,
+                 d.down ? " (DOWN)" : d.blk_run ? " (now) " : "       ", d.deaths, d.escapes, d.regoals, d.retreats, d.climbs);
         text(dc, px, py, RGB(190, 190, 190), s); py += 16;
         /* time per mode */
         long long tot = 0; for (int m = 0; m < OBD_MODES; m++) tot += d.mode_frames[m];

@@ -11,6 +11,8 @@ typedef struct {
     float p[3], f[3], goal[3], path[8][3], trail[16][3], ink;
     uint32_t btn;
     long long frames, mode_frames[OBD_MODES], escapes, retreats, climbs;
+    int blk_run; long long blk_frames, brain_frames;
+    int down; long long deaths, down_frames, regoals;      /* down = splatted (or intro / end) */      /* blocked: pushes the stick, hardly moves */
 } ObDbg;
 
 extern ObDbg g_obd[OBD_MAX];
