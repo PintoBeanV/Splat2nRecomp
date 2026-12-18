@@ -66,7 +66,8 @@ typedef struct {
     int team;                /* 0 = the local player's team, -1 unknown */
     /* brain */
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
-    int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back; float trail[16][3]; int ntrail; long long trail_at;
+    int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
+    float cam; int cam_ok; float cam_p[3]; float cam_sx, cam_sy; long long cam_fr;      /* the stick's frame, measured */ float trail[16][3]; int ntrail; long long trail_at;
     int nav_last;            /* walk graph: its previous node (sampling) */
     int ring[8]; float ring_y[8]; int nring; float last_p[3];      /* its last sampled nodes (fall detection) */
     int goal_node, path[8], npath; long long path_at; int via_a, via_b; int explore;
@@ -261,10 +262,38 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     float turn = clampf(err, -TURN_RATE, TURN_RATE), yaw = atan2f(ux, uz) + turn, nx = sinf(yaw), nz = cosf(yaw);
     uint64_t aim = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
     if (aim) { float *a = (float *)(uintptr_t)(aim + 0x284), h = sqrtf(1.0f - fy * fy); a[0] = nx * h; a[1] = fy; a[2] = nz * h; }
-    /* left stick: the world direction in the bot's frame (forward = aim; screen right = forward x up) */
+    /* left stick. The game reads it in a frame of its own (a camera-like yaw that does NOT follow the aim we write; it
+     * lags and jumps now and then), so the frame is measured: every 8 frames, the way the bot really moved against the
+     * stick it held gives the frame's yaw (world angle = yaw + atan2(-sx, sy)); smoothed. Until the first measurement,
+     * the aim is used (right at spawn they agree). */
+    if (fr - o->cam_fr >= 8) {
+        float vx = p[0] - o->cam_p[0], vz = p[2] - o->cam_p[2], sm = o->cam_sx * o->cam_sx + o->cam_sy * o->cam_sy;
+        if (o->cam_fr && sm > 0.8f && vx * vx + vz * vz > 4.0f * 4.0f && vx * vx + vz * vz < 60.0f * 60.0f) {
+            float c = atan2f(vx, vz) - atan2f(-o->cam_sx, o->cam_sy);
+            if (!o->cam_ok) { o->cam = wrap_pi(c); o->cam_ok = 1; } else o->cam = wrap_pi(o->cam + 0.5f * wrap_pi(c - o->cam));
+        }
+        memcpy(o->cam_p, p, sizeof o->cam_p); o->cam_fr = fr; o->cam_sx = o->cam_sy = 0;
+    }
     float dl = sqrtf(dx * dx + dz * dz);
-    if (dl > 1e-3f) { dx /= dl; dz /= dl; *ly = dx * nx + dz * nz; *lx = dz * nx - dx * nz; }
+    if (dl > 1e-3f) {
+        dx /= dl; dz /= dl;
+        float th = atan2f(dx, dz) - (o->cam_ok ? o->cam : atan2f(nx, nz));
+        *lx = -sinf(th); *ly = cosf(th);
+    }
+    if (fr - o->cam_fr == 0 || (o->cam_sx == 0 && o->cam_sy == 0)) { o->cam_sx = *lx; o->cam_sy = *ly; }      /* the stick of this sample */
     *btn = b;
+    {   /* SPLAT_OFFBAT_TRACE=<k> (test aid): bot k (1-based in seen order) every 10 frames: position, wanted direction,
+         * facing, stick, mode, next waypoint */
+        static int tk = -2; if (tk == -2) { const char *e = getenv("SPLAT_OFFBAT_TRACE"); tk = e ? atoi(e) : 0; }
+        if (tk > 0 && o == &g_ob[tk - 1] && fr % 10 == 0) {
+            float w[3] = {0, 0, 0}; if (o->npath > 0) nav_pos(o->path[o->npath < 3 ? o->npath - 1 : 2], w);
+            printf("offbat_trace %lld: cam %.0f%s p %.1f %.1f %.1f want %.2f %.2f face %.2f %.2f stick %.2f %.2f m%d e%d np%d wp %.0f %.0f %.0f btn %x%c",
+                   fr, o->cam * 57.2958f, o->cam_ok ? "" : "?", p[0], p[1], p[2], dx, dz, nx, nz, *lx, *ly, o->mode, o->enemy, o->npath, w[0], w[1], w[2], b, 10);
+            const float *ac = aim ? (const float *)(uintptr_t)(aim + 0x120) : NULL; const float *pf = (const float *)(uintptr_t)(pl + 0x5d8);
+            if (ac) printf("offbat_trace2 %lld: f %.2f %.2f %.2f f5e8 %.2f %.2f %.2f f5f4 %.2f ac120 %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f%c", fr, pf[0], pf[1], pf[2], pf[4], pf[5], pf[6], pf[7],
+                           ac[0], ac[1], ac[2], ac[3], ac[4], ac[5], ac[6], ac[7], 10);
+        }
+    }
 }
 
 static void input_step_hook(Ctx *c) {
