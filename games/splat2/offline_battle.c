@@ -67,6 +67,7 @@ typedef struct {
     /* brain */
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
+    long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
     float cam; int cam_ok; float cam_p[3]; float cam_sx, cam_sy; long long cam_fr;      /* the stick's frame, measured */ float trail[16][3]; int ntrail; long long trail_at;
     int nav_last;            /* walk graph: its previous node (sampling) */
     int ring[8]; float ring_y[8]; int nring; float last_p[3];      /* its last sampled nodes (fall detection) */
@@ -112,7 +113,7 @@ static int base_of(int team, float *out) {      /* a team's spawn (average of it
  * Goals are known cells on the far side of the stage (A* over ways players really took), or, a quarter of the time and
  * while the graph is small, a straight run to a random point (exploring: that is how the graph grows). Stuck on a way:
  * the way is marked bad, a jump, a new goal. */
-enum { M_PAINT, M_SWIM, M_CLIMB_INK, M_CLIMB_SWIM, M_ESCAPE, M_REFILL };
+enum { M_PAINT, M_SWIM, M_CLIMB_INK, M_CLIMB_SWIM, M_ESCAPE, M_REFILL, M_SPIN };
 static float frand(Ob *o);
 /* Escape: back to the newest trail point at least 40 away (it walked there, so the way is open); a random direction
  * when it has no such point. ~2 s at most. */
@@ -169,7 +170,13 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     if (!base_of(o->team, home) || !base_of(1 - o->team, away)) return;
     if (!o->rng) o->rng = (uint32_t)(pl >> 4) * 2654435761u + 1;
     float gx = o->goal[0] - p[0], gz = o->goal[2] - p[2];
-    if (o->mode != M_ESCAPE && (!o->goal_until || fr >= o->goal_until || gx * gx + gz * gz < 30.0f * 30.0f || o->stuck >= 3)) new_goal(o, p, home, away, fr);
+    if (o->enemy >= 0 && fr >= o->fight_goal_at) {      /* fighting: the goal is the enemy, reached over the walk graph */
+        const float *q = pos_of(g_ob[o->enemy].obj); int n = nav_node_at(q);
+        if (n >= 0) { if (n != o->goal_node) o->path_at = 0; o->goal_node = n; nav_pos(n, o->goal); o->goal_until = fr + 120; o->explore = 0; }
+        o->fight_goal_at = fr + 30;
+        gx = o->goal[0] - p[0]; gz = o->goal[2] - p[2];
+    }
+    if (o->mode != M_ESCAPE && o->enemy < 0 && (!o->goal_until || fr >= o->goal_until || gx * gx + gz * gz < 30.0f * 30.0f || o->stuck >= 3)) new_goal(o, p, home, away, fr);
     uint32_t b = 0;
     int navigating = o->enemy < 0 && (o->mode == M_PAINT || o->mode == M_SWIM);      /* last frame's state */
     if (!navigating) { memcpy(o->check_p, p, sizeof o->check_p); o->check_at = fr + 45; o->best_gd = 0; o->no_prog = 0; }
@@ -220,9 +227,11 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     if (o->mode == M_REFILL) {}
     else if (fr >= o->mode_until && o->mode == M_CLIMB_INK) { o->mode = M_CLIMB_SWIM; o->mode_until = fr + 90; }
     else if (fr >= o->mode_until && o->mode == M_ESCAPE) { o->mode = M_PAINT; o->mode_until = fr + 200; new_goal(o, p, home, away, fr); }
-    else if (fr >= o->mode_until) {      /* paint-walk most of the time, swim (refill, speed) now and then */
-        o->mode = (o->mode == M_PAINT) ? M_SWIM : M_PAINT;
-        o->mode_until = fr + (o->mode == M_PAINT ? 240 + rnd(o) % 180 : 60 + rnd(o) % 40);
+    else if (fr >= o->mode_until) {      /* paint-walk most of the time, swim (refill, speed) now and then, and now and
+                                          * then stop and spray all around */
+        if (o->mode == M_SWIM && ink > 0.5f && frand(o) < 0.3f) { o->mode = M_SPIN; o->mode_until = fr + 70; o->spin = frand(o) < 0.5f ? 1.0f : -1.0f; }
+        else { o->mode = (o->mode == M_PAINT) ? M_SWIM : M_PAINT;
+               o->mode_until = fr + (o->mode == M_PAINT ? 240 + rnd(o) % 180 : 60 + rnd(o) % 40); }
     }
     float dx = gx, dz = gz, fx, fz, fy = 0;      /* where to go, where to face */
     if (o->mode == M_REFILL) {      /* swim back along its trail (painted by itself) until the tank is full again */
@@ -242,15 +251,30 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     else if (o->enemy >= 0) {
         float d = sqrtf(best);
         fx = ex; fz = ez; fy = clampf(ey / (d + 1.0f), -0.6f, 0.6f);
-        if (d > 40.0f) {      /* keep ~70 units away, strafe a little; but go on along the way when far */
-            float s = (fr / 50) & 1 ? 1.0f : -1.0f, k = (d - 70.0f) / d;
-            dx = ex * k - ez * 0.5f * s; dz = ez * k + ex * 0.5f * s;
+        /* move: far or blocked = along the walk graph toward it (wx/wz is the planned waypoint); near = strafe across
+         * its line of fire, the other way when the strafe stalls; too near = back off along its own trail */
+        if (fr >= o->fstall_at) {
+            float mx = p[0] - o->fstall_p[0], mz = p[2] - o->fstall_p[2];
+            if (o->fstall_at && mx * mx + mz * mz < 4.0f * 4.0f) { o->fside = -o->fside; if (++o->fstalls >= 2) { o->fnav_until = fr + 45; o->fstalls = 0; } }
+            else o->fstalls = 0;
+            memcpy(o->fstall_p, p, sizeof o->fstall_p); o->fstall_at = fr + 20;
         }
+        if (!o->fside) o->fside = 1;
+        if (d > 80.0f || fr < o->fnav_until) { dx = wx - p[0]; dz = wz - p[2]; }
+        else if (d > 40.0f) { float s = (float)o->fside; dx = -ez * s + ex * 0.2f; dz = ex * s + ez * 0.2f; }
+        else { int k = o->ntrail > 2 ? 2 : o->ntrail - 1; const float *t = o->trail[(o->ntrail - 1 - (k > 0 ? k : 0)) & 15];
+               dx = t[0] - p[0]; dz = t[2] - p[2]; if (dx * dx + dz * dz < 4.0f) { dx = -ex; dz = -ez; } }
         b |= BTN_ZR;
+    }
+    else if (o->mode == M_SPIN) {      /* stand and spray all around */
+        dx = dz = 0; float a = atan2f(o->goal[0] - p[0], o->goal[2] - p[2]) + o->spin * (float)(fr % 70) * 0.09f;
+        fx = sinf(a); fz = cosf(a); fy = -0.2f + 0.15f * sinf((float)fr * 0.2f); b |= BTN_ZR;
     } else {
         /* paint and swim: shoot ahead a little down (the shots land nearer and paint the way), then swim through the
          * fresh ink (faster, and it refills the tank) */
-        fx = dx; fz = dz; fy = -0.15f;
+        /* sweep the aim side to side (about +-50 deg) and a little up and down while walking: paints a wide path */
+        float sw = 0.9f * sinf((float)fr * (6.2831853f / 64.0f) + (float)(o->rng & 255) * 0.1f), c = cosf(sw), sn = sinf(sw);
+        fx = dx * c + dz * sn; fz = dz * c - dx * sn; fy = -0.15f + 0.1f * sinf((float)fr * 0.11f);
         int ph = (int)((fr + (long long)(o->rng & 63)) % 80);
         b |= (o->mode == M_SWIM || ph >= 45) ? BTN_ZL : BTN_ZR;
     }
