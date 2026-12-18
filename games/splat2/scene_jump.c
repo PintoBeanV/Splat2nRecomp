@@ -182,7 +182,7 @@ static void build_names(Ctx *c) {     /* asks the game for every scene's name on
         testing_set_scenes(list, g_n, n_main);
     }
 }
-static const char *scene_name(uint32_t id) { return (int)id < g_n ? g_names[id] : "?"; }
+static const char *scene_name(uint32_t id) { return g_n > 0 && id < (uint32_t)g_n ? g_names[id] : "?"; }      /* id -1 (0xffffffff): the Versus scene asks for it with no match set up (2026-12-17) */
 static int scene_id(const char *name) { for (int id = 0; id < g_n; id++) if (!_stricmp(g_names[id], name)) return id; return -1; }
 static void reserve_probe(Ctx *c, uint64_t target) {
     (void)target;
