@@ -22,7 +22,7 @@
 #define NAV_EDGES  12
 #define HASH_SIZE  (1 << 17)
 
-typedef struct { int16_t cx, cz, cy; uint16_t ne; float p[3]; uint32_t seen; int32_t to[NAV_EDGES]; int16_t cnt[NAV_EDGES]; } Node;
+typedef struct { int16_t cx, cz, cy; uint16_t ne; float p[3]; uint32_t seen; int32_t to[NAV_EDGES]; int16_t cnt[NAV_EDGES]; uint8_t kind[NAV_EDGES]; uint8_t noink; } Node;      /* kind 1 = climb (swim up an inked wall); noink = its floor takes no ink */
 static Node *g_n; static int g_nn;
 static int32_t *g_hash;
 static char g_path[MAX_PATH], g_stage[64];
@@ -54,7 +54,7 @@ static void edge_add(int a, int b, int d) {
     Node *n = &g_n[a];
     for (int k = 0; k < n->ne; k++) if (n->to[k] == b) { int c = n->cnt[k] + d; n->cnt[k] = (int16_t)(c > 30000 ? 30000 : c < -30000 ? -30000 : c); g_dirty = 1; return; }
     if (d <= 0 || n->ne >= NAV_EDGES) return;
-    n->to[n->ne] = b; n->cnt[n->ne] = (int16_t)d; n->ne++; g_dirty = 1;
+    n->to[n->ne] = b; n->cnt[n->ne] = (int16_t)d; n->kind[n->ne] = 0; n->ne++; g_dirty = 1;
 }
 
 void nav_save(void) {
@@ -89,14 +89,14 @@ int nav_load(const char *stage) {
         static int32_t map[NAV_MAX];      /* file node index -> loaded node (two file nodes in one cell become one) */
         char line[160];
         while (fgets(line, sizeof line, f)) {
-            int cx, cz, cy, a, b, c; float p[3]; unsigned seen;
+            int cx, cz, cy, a, b, c, k = 0, fi = 1; float p[3]; unsigned seen;
             if (!strncmp(line, "offbat_nav gen", 14)) g_fixed = 1;      /* built from the stage collision (tools/70) */
-            else if (sscanf(line, "N %d %d %d %f %f %f %u", &cx, &cz, &cy, &p[0], &p[1], &p[2], &seen) == 7) {
-                int i = add(cx, cz, cy, p); if (i >= 0) g_n[i].seen = seen;
+            else if (sscanf(line, "N %d %d %d %f %f %f %u %d", &cx, &cz, &cy, &p[0], &p[1], &p[2], &seen, &fi) >= 7) {
+                int i = add(cx, cz, cy, p); if (i >= 0) { g_n[i].seen = seen; g_n[i].noink = fi ? 0 : 1; }
                 if (nf < NAV_MAX) map[nf++] = i;
-            } else if (sscanf(line, "E %d %d %d", &a, &b, &c) == 3 && a >= 0 && b >= 0 && a < nf && b < nf && map[a] >= 0 && map[b] >= 0 && map[a] != map[b]) {
-                Node *n = &g_n[map[a]]; int k = 0; while (k < n->ne && n->to[k] != map[b]) k++;
-                if (k == n->ne && n->ne < NAV_EDGES) { n->to[n->ne] = map[b]; n->cnt[n->ne] = (int16_t)c; n->ne++; ne++; } }
+            } else if (sscanf(line, "E %d %d %d %d", &a, &b, &c, &k) >= 3 && a >= 0 && b >= 0 && a < nf && b < nf && map[a] >= 0 && map[b] >= 0 && map[a] != map[b]) {
+                Node *n = &g_n[map[a]]; int k2 = 0; while (k2 < n->ne && n->to[k2] != map[b]) k2++;
+                if (k2 == n->ne && n->ne < NAV_EDGES) { n->to[n->ne] = map[b]; n->cnt[n->ne] = (int16_t)c; n->kind[n->ne] = (uint8_t)k; n->ne++; ne++; } }
         }
         fclose(f);
     }
@@ -143,6 +143,21 @@ int nav_node_at(const float *p) {      /* the node of this cell, else a known ne
     ReleaseSRWLockShared(&g_lock);
     return i;
 }
+int nav_ink(int i) { return g_n && i >= 0 && i < g_nn && !g_n[i].noink; }
+int nav_climb(int a, int b) {
+    if (!g_n || a < 0 || a >= g_nn) return 0;
+    for (int k = 0; k < g_n[a].ne; k++) if (g_n[a].to[k] == b) return g_n[a].kind[k] == 1;
+    return 0;
+}
+int nav_climb_dir(int a, float dx, float dz) {      /* a climb out of a roughly this way (dot > 0.5), its target; else -1 */
+    if (!g_n || a < 0 || a >= g_nn) return -1;
+    float l = sqrtf(dx * dx + dz * dz); if (l < 1e-3f) return -1;
+    for (int k = 0; k < g_n[a].ne; k++) if (g_n[a].kind[k] == 1 && g_n[a].cnt[k] > 0) {
+        Node *m = &g_n[g_n[a].to[k]]; float ex = m->p[0] - g_n[a].p[0], ez = m->p[2] - g_n[a].p[2], el = sqrtf(ex * ex + ez * ez);
+        if (el > 1e-3f && (ex * dx + ez * dz) / (el * l) > 0.5f) return g_n[a].to[k];
+    }
+    return -1;
+}
 void nav_pos(int i, float *out) { if (g_n && i >= 0 && i < g_nn) memcpy(out, g_n[i].p, 3 * sizeof(float)); }
 int nav_count(void) { return g_nn; }
 int nav_degree(int i) { return g_n && i >= 0 && i < g_nn ? g_n[i].ne : 0; }
@@ -186,7 +201,7 @@ int nav_path(int a, int b, int *path, int max) {
         Node *n = &g_n[i];
         for (int k = 0; k < n->ne; k++) {
             int j = n->to[k]; if (n->cnt[k] <= 0 || g_st[j] == 2) continue;
-            float c = g_gs[i] + h_est(i, j) * (n->cnt[k] < 3 ? 1.5f : 1.0f);      /* ways walked only once or twice cost more */
+            float c = g_gs[i] + h_est(i, j) * (n->cnt[k] < 3 ? 1.5f : 1.0f) * (n->kind[k] ? 3.0f : 1.0f);      /* ways walked only once or twice cost more; climbs (ink + swim up) too */
             if (!g_st[j] || c < g_gs[j]) { g_gs[j] = c; g_fs[j] = c + h_est(j, b); g_from[j] = i; g_st[j] = 1; if (g_hn < NAV_MAX * NAV_EDGES) hpush(j); }
         }
     }

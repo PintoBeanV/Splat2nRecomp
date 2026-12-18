@@ -67,6 +67,7 @@ typedef struct {
     /* brain */
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
+    float prev_p[3]; long long prev_fr; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
     float dbg_ey, dbg_d, dbg_fy; long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
     long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
     float aoff, aoff_t, apitch; long long aoff_at;
@@ -76,6 +77,7 @@ typedef struct {
     int goal_node, path[8], npath; long long path_at; int via_a, via_b; int explore;
 } Ob;
 static Ob g_ob[OB_MAX];
+static volatile LONG g_climbs, g_climbs_up, g_details;      /* diag counters */
 static int g_nob;
 
 static long long frame_now(void) { long long nvn_front_frame_next(void); return nvn_front_frame_next(); }
@@ -115,7 +117,7 @@ static int base_of(int team, float *out) {      /* a team's spawn (average of it
  * Goals are known cells on the far side of the stage (A* over ways players really took), or, a quarter of the time and
  * while the graph is small, a straight run to a random point (exploring: that is how the graph grows). Stuck on a way:
  * the way is marked bad, a jump, a new goal. */
-enum { M_PAINT, M_SWIM, M_CLIMB_INK, M_CLIMB_SWIM, M_ESCAPE, M_REFILL, M_SPIN };
+enum { M_PAINT, M_SWIM, M_CLIMB_INK, M_CLIMB_SWIM, M_ESCAPE, M_REFILL, M_SPIN, M_DETAIL };
 static float frand(Ob *o);
 /* Escape: back to the newest trail point at least 40 away (it walked there, so the way is open); a random direction
  * when it has no such point. ~2 s at most. */
@@ -205,7 +207,7 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
             for (int k = 0; k < (late ? 16 : 10); k++) {
                 int c = nav_random(&o->rng, in_play, &sd); if (c < 0) continue;
                 float q[3]; nav_pos(c, q); float ddx = q[0] - p[0], ddz = q[2] - p[2];
-                float sc = pm_want(o->team, q) * (late ? 3.0f : 1.5f) - sqrtf(ddx * ddx + ddz * ddz) / 400.0f + frand(o) * 0.3f;
+                float sc = pm_want(o->team, q) * (nav_ink(c) ? 1.0f : 0.1f) * (late ? 3.0f : 1.5f) - sqrtf(ddx * ddx + ddz * ddz) / 400.0f + frand(o) * 0.3f;
                 if (sc > bs) { bs = sc; g = c; }
             }
         }
@@ -220,12 +222,37 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
     o->goal_until = fr + 360 + (rnd(o) % 360); o->stuck = 0; o->best_gd = 0; o->no_prog = 0;
     if (o->mode != M_ESCAPE) o->tries = 0;
 }
+/* Detail painting: a lawn-mower pattern over a small patch ahead: 5 rows 14 apart, 60 long, only over inkable floor at
+ * about its own height. Returns 0 if too little of it is inkable. */
+static int plan_detail(Ob *o, const float *p, float ax, float az) {
+    float l = sqrtf(ax * ax + az * az); if (l < 1e-3f) { float a = frand(o) * 6.2831853f; ax = sinf(a); az = cosf(a); l = 1; }
+    ax /= l; az /= l; float px = -az, pz = ax; o->ndet = 0; o->idet = 0;
+    for (int k = 0; k < 5; k++) {
+        float off = (float)(k - 2) * 14.0f;
+        for (int e = 0; e < 2; e++) {
+            float along = ((k & 1) ? (e ? 0.0f : 60.0f) : (e ? 60.0f : 0.0f)) + 6.0f;
+            float q[3] = {p[0] + ax * along + px * off, p[1], p[2] + az * along + pz * off};
+            int n = nav_node_at(q); float np[3];
+            if (n < 0 || !nav_ink(n)) continue;
+            nav_pos(n, np); if (fabsf(np[1] - p[1]) > 8.0f) continue;
+            memcpy(o->det[o->ndet++], q, sizeof q);
+        }
+    }
+    return o->ndet >= 6;
+}
 static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float *rx, float *ry, uint32_t *btn) {
     const float *p = pos_of(pl);
     float home[3], away[3];
     *lx = *ly = *rx = *ry = 0; *btn = 0;
     if (!base_of(o->team, home) || !base_of(1 - o->team, away)) return;
     if (!o->rng) o->rng = (uint32_t)(pl >> 4) * 2654435761u + 1;
+    {   /* respawned (or super-jumped): a jump of 50+ between frames ends whatever it was doing */
+        float jx = p[0] - o->prev_p[0], jz = p[2] - o->prev_p[2];
+        if (o->prev_fr && fr - o->prev_fr < 10 && jx * jx + jz * jz > 50.0f * 50.0f) {
+            o->mode = M_PAINT; o->mode_until = fr + 200; o->tries = 0; o->stuck = 0; o->goal_until = 0; o->enemy = -1; o->ndet = o->idet = 0;
+        }
+        memcpy(o->prev_p, p, sizeof o->prev_p); o->prev_fr = fr;
+    }
     float gx = o->goal[0] - p[0], gz = o->goal[2] - p[2];
     if (o->enemy >= 0 && fr >= o->fight_goal_at) {      /* fighting: the goal is the enemy, reached over the walk graph */
         const float *q = pos_of(g_ob[o->enemy].obj); int n = nav_node_at(q);
@@ -235,7 +262,8 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     }
     if (o->mode != M_ESCAPE && o->enemy < 0 && (!o->goal_until || fr >= o->goal_until || gx * gx + gz * gz < 30.0f * 30.0f || o->stuck >= 3)) new_goal(o, p, home, away, fr);
     uint32_t b = 0;
-    int navigating = o->enemy < 0 && (o->mode == M_PAINT || o->mode == M_SWIM);      /* last frame's state */
+    float bx = p[0] - home[0], bz = p[2] - home[2];      /* on the spawn pad the game holds players still at times */
+    int navigating = o->enemy < 0 && (o->mode == M_PAINT || o->mode == M_SWIM) && bx * bx + bz * bz > 40.0f * 40.0f;      /* last frame's state */
     if (!navigating) { memcpy(o->check_p, p, sizeof o->check_p); o->check_at = fr + 25; o->best_gd = 0; o->no_prog = 0; }
     if (fr >= o->check_at) {      /* stuck check every 45 frames, only while it is walking somewhere */
         float mx = p[0] - o->check_p[0], mz = p[2] - o->check_p[2];
@@ -244,7 +272,9 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         if (o->check_at && (mx * mx + mz * mz < 5.0f * 5.0f || o->no_prog >= 6)) {
             o->stuck++; if (o->via_a >= 0) nav_bad(o->via_a, o->via_b); o->path_at = 0;
             o->tries++; o->no_prog = 0;
-            if (o->tries == 1) { o->mode = M_CLIMB_INK; o->mode_until = fr + 40; }      /* ink the wall, then swim up it */
+            int cl = o->tries == 1 ? nav_climb_dir(nav_node_at(p), gx, gz) : -1;
+            if (cl >= 0) { nav_pos(cl, o->climb_to); o->mode = M_CLIMB_INK; o->mode_until = fr + 25; InterlockedIncrement(&g_climbs); }      /* an inkable wall: ink it, swim up */
+            else if (o->tries == 1) { o->tries = 2; start_escape(o, p, fr); b |= BTN_B; }      /* no ink sticks there: don't try */
             else {      /* go back the way it came (where it walked is passable), then a new goal */
                 start_escape(o, p, fr); b |= BTN_B;
                 if (o->tries > 4) o->tries = 1;
@@ -265,6 +295,10 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             } else o->replan = 0;
         }
         if (o->npath > 0) { float q[3]; nav_pos(o->path[o->npath > 1 ? 1 : 0], q); wx = q[0]; wz = q[2]; }
+        if (o->npath > 0 && cur >= 0 && o->enemy < 0 && (o->mode == M_PAINT || o->mode == M_SWIM || o->mode == M_DETAIL) && nav_climb(cur, o->path[0])) {
+            float q[3]; nav_pos(o->path[0], q); float hx = q[0] - p[0], hz = q[2] - p[2];
+            if (hx * hx + hz * hz < 26.0f * 26.0f) { memcpy(o->climb_to, q, sizeof q); o->mode = M_CLIMB_INK; o->mode_until = fr + 25; InterlockedIncrement(&g_climbs); }      /* the way goes up an inkable wall */
+        }
     }
     gx = wx - p[0]; gz = wz - p[2];
     float ex = 0, ey = 0, ez = 0, best = 200.0f * 200.0f; o->last_enemy = o->enemy; o->enemy = -1;      /* the nearest enemy in range */
@@ -282,11 +316,15 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     if (o->mode != M_REFILL && ink >= 0 && ink < 0.10f) { o->mode = M_REFILL; o->mode_until = fr + 400; }
     if (o->mode == M_REFILL && (ink > 0.85f || fr >= o->mode_until)) { o->mode = M_PAINT; o->mode_until = fr + 240; }
     if (o->mode == M_REFILL) {}
-    else if (fr >= o->mode_until && o->mode == M_CLIMB_INK) { o->mode = M_CLIMB_SWIM; o->mode_until = fr + 90; }
+    else if (fr >= o->mode_until && o->mode == M_CLIMB_INK) { o->mode = M_CLIMB_SWIM; o->mode_until = fr + 120; }
+    else if (o->mode == M_CLIMB_SWIM && p[1] >= o->climb_to[1] - 4.0f) { o->mode = M_PAINT; o->mode_until = fr + 200; o->path_at = 0; InterlockedIncrement(&g_climbs_up); }      /* up */
+    else if (o->mode == M_DETAIL && (o->idet >= o->ndet || fr >= o->mode_until)) { o->mode = M_PAINT; o->mode_until = fr + 200; }
     else if (fr >= o->mode_until && o->mode == M_ESCAPE) { o->mode = M_PAINT; o->mode_until = fr + 200; new_goal(o, p, home, away, fr); }
     else if (fr >= o->mode_until) {      /* paint-walk most of the time, swim (refill, speed) now and then, and now and
                                           * then stop and spray all around */
-        if (o->mode == M_SWIM && ink > 0.5f && frand(o) < 0.3f) { o->mode = M_SPIN; o->mode_until = fr + 70; o->spin = frand(o) < 0.5f ? 1.0f : -1.0f; }
+        float r = frand(o);
+        if (o->mode == M_SWIM && ink > 0.5f && r < 0.15f) { o->mode = M_SPIN; o->mode_until = fr + 70; o->spin = frand(o) < 0.5f ? 1.0f : -1.0f; }
+        else if (o->mode == M_SWIM && ink > 0.5f && r < 0.40f && plan_detail(o, p, gx, gz)) { o->mode = M_DETAIL; o->mode_until = fr + 420; o->det_wp_at = fr + 50; InterlockedIncrement(&g_details); }
         else { o->mode = (o->mode == M_PAINT) ? M_SWIM : M_PAINT;
                o->mode_until = fr + (o->mode == M_PAINT ? 240 + rnd(o) % 180 : 60 + rnd(o) % 40); }
     }
@@ -303,8 +341,11 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         if (o->esc_back) { float ex2 = o->esc_to[0] - p[0], ez2 = o->esc_to[2] - p[2], l = sqrtf(ex2 * ex2 + ez2 * ez2);
                            if (l < 8.0f) o->mode_until = fr; else { o->esc_dir[0] = ex2 / l; o->esc_dir[1] = ez2 / l; } }
         dx = o->esc_dir[0]; dz = o->esc_dir[1]; fx = dx; fz = dz; }
-    else if (o->mode == M_CLIMB_INK) { fx = dx; fz = dz; fy = 0.35f; b |= BTN_ZR; dx = dz = 0; }      /* stand, paint the wall ahead */
-    else if (o->mode == M_CLIMB_SWIM) { fx = dx; fz = dz; fy = 0; b |= BTN_ZL; }
+    else if (o->mode == M_CLIMB_INK) {      /* stand at the wall, paint it from the floor up */
+        float cx2 = o->climb_to[0] - p[0], cz2 = o->climb_to[2] - p[2];
+        fx = cx2; fz = cz2; fy = 0.2f + 0.5f * (float)((o->mode_until - fr) % 25) / 25.0f; b |= BTN_ZR; dx = dz = 0;
+    }
+    else if (o->mode == M_CLIMB_SWIM) { dx = o->climb_to[0] - p[0]; dz = o->climb_to[2] - p[2]; fx = dx; fz = dz; fy = 0; b |= BTN_ZL; }
     else if (o->enemy >= 0) {
         float d = sqrtf(best);
         /* like a player: a moment to react to a new enemy before firing, and an aim error that shrinks while tracking */
@@ -329,6 +370,14 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         else { int k = o->ntrail > 2 ? 2 : o->ntrail - 1; const float *t = o->trail[(o->ntrail - 1 - (k > 0 ? k : 0)) & 15];
                dx = t[0] - p[0]; dz = t[2] - p[2]; if (dx * dx + dz * dz < 4.0f) { dx = -ex; dz = -ez; } }
         if (fr >= o->react_until) b |= BTN_ZR;
+    }
+    else if (o->mode == M_DETAIL) {      /* go over a small patch row by row, shooting near its feet: fills the gaps */
+        const float *t = o->det[o->idet < o->ndet ? o->idet : o->ndet - 1];
+        dx = t[0] - p[0]; dz = t[2] - p[2];
+        if (dx * dx + dz * dz < 6.0f * 6.0f || fr >= o->det_wp_at) { o->idet++; o->det_wp_at = fr + 50; }
+        if (fr >= o->aoff_at) { o->aoff_t = (frand(o) * 2 - 1) * 0.35f; o->aoff_at = fr + 15 + rnd(o) % 20; }
+        o->aoff += (o->aoff_t - o->aoff) * 0.15f;
+        float c = cosf(o->aoff), sn = sinf(o->aoff); fx = dx * c + dz * sn; fz = dz * c - dx * sn; fy = -0.45f; b |= BTN_ZR;
     }
     else if (o->mode == M_SPIN) {      /* stand and spray all around */
         /* stand and paint an arc: one side, then the other (about +-60 deg around the way it is going) */
@@ -439,7 +488,7 @@ static void input_step_hook(Ctx *c) {
 static void report(long long fr) {
     int live = 0;
     for (int i = 0; i < g_nob; i++) if (fr - g_ob[i].last < 5) live++;
-    { int nf, nn; nav_stats(&nf, &nn); printf("offbat: frame %lld: %d players updating (%d seen) paths %d/%d failed", fr, live, g_nob, nn, nf + nn); }
+    { int nf, nn; nav_stats(&nf, &nn); printf("offbat: frame %lld: %d players updating (%d seen) paths %d/%d failed climbs %ld/%ld up details %ld", fr, live, g_nob, nn, nf + nn, g_climbs_up, g_climbs, g_details); }
     for (int i = 0; i < g_nob; i++) {
         if (fr - g_ob[i].last >= 5) continue;
         const float *p = pos_of(g_ob[i].obj);
