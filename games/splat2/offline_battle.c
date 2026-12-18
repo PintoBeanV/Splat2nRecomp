@@ -4,7 +4,7 @@
  * Phase 0 (2026-12-17): jumped straight to scene 2 "Versus", the game runs a full Turf War offline with placeholder
  * players of its own ("Player1".."Player8"; 3 v 3 when jumped). They stand still: nothing drives them.
  *
- * How a player is driven (found 2026-12-17, version 5.5.2; logs/off0/*):
+ * How a player is driven (found 2026-12-17, version 5.5.2; logs/off0/...):
  *   - Player object (0x2FC8 bytes): +0x358 control type (0 = the pad drives it = the local player; placeholders 1 or 2),
  *     +0x35c player index, +0x748 position (copies +0x754, +0xeb0), +0x5d8 forward (aim) vector x y z, +0x5e8 its side
  *     vector, +0x498 stick block (x, y, magnitude x2; written by the input step), +0xef0 controller wrapper ([0] = the
@@ -38,11 +38,14 @@
 #include <math.h>
 #include <windows.h>
 #include "../../runtime/hostrt.h"
+#include "offbat_nav.h"
 
 #define PLAYER_POS   0x748
 #define PLAYER_FWD   0x5d8
+#define PLAYER_AIMC  0x11e8      /* aim component: +0x284 aim direction */
 #define PLAYER_CTL   0x358
 #define PLAYER_SIZE  0x2FC8
+#define PLAYER_INK   0xF80     /* ink tank object (cheats.c): +0 its player, +48 fill (obfuscated), +52 / +60 plain copies 0..1 */
 #define INPUT_STEP   0x7100ff3994ull
 #define CTRL_G       0x7102cff5e8ull
 #define BTN_A  0x1u
@@ -50,8 +53,9 @@
 #define BTN_ZL 0x4u
 #define BTN_ZR 0x20u
 #define OB_MAX 16
+#define TURN_RATE 0.10f      /* radians a frame (~6 degrees) */
 
-static int g_init, g_diag, g_bots, g_test;
+static int g_init, g_diag, g_bots, g_test, g_diag_every = 300;
 static long long g_last_report = -1;
 static uint64_t g_local;
 static void (*g_input_step)(Ctx *c);
@@ -62,13 +66,21 @@ typedef struct {
     int team;                /* 0 = the local player's team, -1 unknown */
     /* brain */
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
-    int stuck; int enemy; float aim_err;
+    int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries; float esc_dir[2]; float trail[16][3]; int ntrail; long long trail_at;
+    int nav_last;            /* walk graph: its previous node (sampling) */
+    int ring[8]; float ring_y[8]; int nring; float last_p[3];      /* its last sampled nodes (fall detection) */
+    int goal_node, path[8], npath; long long path_at; int via_a, via_b; int explore;
 } Ob;
 static Ob g_ob[OB_MAX];
 static int g_nob;
 
 static long long frame_now(void) { long long nvn_front_frame_next(void); return nvn_front_frame_next(); }
 static const float *pos_of(uint64_t pl) { return (const float *)(uintptr_t)(pl + PLAYER_POS); }
+static float ink_of(uint64_t pl) {      /* 0..1, -1 = unknown */
+    uint64_t t = *(volatile uint64_t *)(uintptr_t)(pl + PLAYER_INK);
+    if (!t || *(volatile uint64_t *)(uintptr_t)t != pl) return -1;
+    return *(volatile float *)(uintptr_t)(t + 52);
+}
 static uint64_t ctrl_state(void) {
     uint64_t p = *(volatile uint64_t *)(uintptr_t)CTRL_G; if (!p) return 0;
     uint64_t ct = *(volatile uint64_t *)(uintptr_t)p; if (!ct) return 0;
@@ -93,9 +105,35 @@ static int base_of(int team, float *out) {      /* a team's spawn (average of it
     return 1;
 }
 
-/* ---- Brain v0 (2026-12-17): paint toward the enemy side, fight what is near, swim now and then ----
- * No map knowledge yet: goals are random points between the two bases; when stuck, a jump, then a new goal. */
-enum { M_PAINT, M_SWIM };
+/* ---- Brain v1 (2026-12-18): walk graph navigation (offbat_nav.c), fight what is near, swim now and then ----
+ * Goals are known cells on the far side of the stage (A* over ways players really took), or, a quarter of the time and
+ * while the graph is small, a straight run to a random point (exploring: that is how the graph grows). Stuck on a way:
+ * the way is marked bad, a jump, a new goal. */
+enum { M_PAINT, M_SWIM, M_CLIMB_INK, M_CLIMB_SWIM, M_ESCAPE, M_REFILL };
+typedef struct { float home[3], ax, az, len2, tmin, tmax; } Side;
+static int in_play(const float *q, void *u) {      /* 0.1 .. 0.8 of the way from home to the enemy base (not into a spawn) */
+    const Side *s = u; float t = ((q[0] - s->home[0]) * s->ax + (q[2] - s->home[2]) * s->az) / s->len2;
+    return t > s->tmin && t < s->tmax;
+}
+static void new_goal(Ob *o, const float *p, const float *home, const float *away, long long fr) {
+    float ax = away[0] - home[0], az = away[2] - home[2];
+    Side sd = {{home[0], home[1], home[2]}, ax, az, ax * ax + az * az + 1e-3f, 0.1f, 0.7f};
+    float tp = ((p[0] - home[0]) * ax + (p[2] - home[2]) * az) / sd.len2;      /* where it is now */
+    if (o->stuck >= 2) { if (tp > 0.45f) sd.tmax = tp - 0.15f; else sd.tmin = tp + 0.15f; }      /* stuck: back the other way */
+    o->goal_node = -1; o->npath = 0; o->path_at = 0; o->via_a = o->via_b = -1;
+    o->explore = nav_count() < 300 || frand(o) < 0.25f;
+    if (!o->explore) {
+        int g = nav_random(&o->rng, in_play, &sd);
+        if (g >= 0) { o->goal_node = g; nav_pos(g, o->goal); }
+        else o->explore = 1;
+    }
+    if (o->explore) {
+        float t = sd.tmin + (sd.tmax - sd.tmin) * frand(o), side = (frand(o) * 2 - 1) * 0.5f;
+        o->goal[0] = home[0] + ax * t - az * side; o->goal[2] = home[2] + az * t + ax * side; o->goal[1] = p[1];
+    }
+    o->goal_until = fr + 360 + (rnd(o) % 360); o->stuck = 0; o->best_gd = 0; o->no_prog = 0;
+    if (o->mode != M_ESCAPE) o->tries = 0;
+}
 static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float *rx, float *ry, uint32_t *btn) {
     const float *p = pos_of(pl);
     float home[3], away[3];
@@ -103,48 +141,90 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     if (!base_of(o->team, home) || !base_of(1 - o->team, away)) return;
     if (!o->rng) o->rng = (uint32_t)(pl >> 4) * 2654435761u + 1;
     float gx = o->goal[0] - p[0], gz = o->goal[2] - p[2];
-    if (fr >= o->goal_until || gx * gx + gz * gz < 40.0f * 40.0f || o->stuck >= 2) {      /* a new goal */
-        float t = 0.3f + 0.6f * frand(o), side = (frand(o) * 2 - 1) * 0.35f;
-        float ax = away[0] - home[0], az = away[2] - home[2];
-        o->goal[0] = home[0] + ax * t - az * side; o->goal[2] = home[2] + az * t + ax * side; o->goal[1] = p[1];
-        o->goal_until = fr + 300 + (rnd(o) % 300); o->stuck = 0;
-        gx = o->goal[0] - p[0]; gz = o->goal[2] - p[2];
-    }
+    if (o->mode != M_ESCAPE && (!o->goal_until || fr >= o->goal_until || gx * gx + gz * gz < 30.0f * 30.0f || o->stuck >= 3)) new_goal(o, p, home, away, fr);
     uint32_t b = 0;
     if (fr >= o->check_at) {      /* stuck check every 45 frames */
         float mx = p[0] - o->check_p[0], mz = p[2] - o->check_p[2];
-        if (o->check_at && mx * mx + mz * mz < 8.0f * 8.0f) { o->stuck++; b |= BTN_B; } else o->stuck = 0;
+        float gd = sqrtf(gx * gx + gz * gz);      /* progress toward the goal (no progress in 4 checks = stuck too) */
+        if (gd < o->best_gd - 10.0f || o->best_gd <= 0) { o->best_gd = gd; o->no_prog = 0; } else o->no_prog++;
+        if (o->check_at && (mx * mx + mz * mz < 8.0f * 8.0f || o->no_prog >= 4)) {
+            o->stuck++; if (o->via_a >= 0) nav_bad(o->via_a, o->via_b); o->path_at = 0;
+            o->tries++; o->no_prog = 0;
+            if (o->tries == 1) { o->mode = M_CLIMB_INK; o->mode_until = fr + 40; }      /* ink the wall, then swim up it */
+            else {      /* walk off in a random direction for a while (finds the way out of pits), then a new goal */
+                float a = frand(o) * 6.2831853f; o->esc_dir[0] = sinf(a); o->esc_dir[1] = cosf(a);
+                o->mode = M_ESCAPE; o->mode_until = fr + 70; b |= BTN_B;
+                if (o->tries > 4) o->tries = 1;
+            }
+        } else o->stuck = 0;
         memcpy(o->check_p, p, sizeof o->check_p); o->check_at = fr + 45;
     }
-    float ex = 0, ez = 0, best = 140.0f * 140.0f; o->enemy = -1;      /* the nearest enemy in range */
+    /* where to go next: a few cells ahead on the planned way, else straight at the goal */
+    float wx = o->goal[0], wz = o->goal[2];
+    if (o->goal_node >= 0) {
+        int cur = nav_node_at(p);
+        if (cur >= 0 && (fr >= o->path_at || o->npath <= 0 || cur == o->path[0] || cur == o->path[1])) {
+            o->npath = nav_path(cur, o->goal_node, o->path, 8); o->path_at = fr + 30;
+            o->via_a = o->npath > 0 ? cur : -1; o->via_b = o->npath > 0 ? o->path[0] : -1;
+            if (o->npath < 0) { o->explore = 1; o->goal_node = -1; }      /* no known way: run straight at it */
+        }
+        if (o->npath > 0) { float q[3]; nav_pos(o->path[o->npath > 2 ? 2 : o->npath - 1], q); wx = q[0]; wz = q[2]; }
+    }
+    gx = wx - p[0]; gz = wz - p[2];
+    float ex = 0, ey = 0, ez = 0, best = 150.0f * 150.0f; o->enemy = -1;      /* the nearest enemy in range */
     for (int i = 0; i < g_nob; i++) {
         if (g_ob[i].team == o->team || g_ob[i].team < 0 || fr - g_ob[i].last > 5) continue;
         const float *q = pos_of(g_ob[i].obj); float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz;
-        if (d < best && fabsf(q[1] - p[1]) < 60) { best = d; ex = dx; ez = dz; o->enemy = i; }
+        if (d < best && fabsf(q[1] - p[1]) < 70) { best = d; ex = dx; ey = q[1] - p[1]; ez = dz; o->enemy = i; }
     }
-    if (fr >= o->mode_until) {      /* paint-walk most of the time, swim (refill, speed) now and then */
+    if (fr >= o->trail_at) { memcpy(o->trail[o->ntrail & 15], p, 3 * sizeof(float)); o->ntrail++; o->trail_at = fr + 15; }      /* where it went (its own ink) */
+    float ink = ink_of(pl);
+    if (o->mode != M_REFILL && ink >= 0 && ink < 0.10f) { o->mode = M_REFILL; o->mode_until = fr + 400; }
+    if (o->mode == M_REFILL && (ink > 0.85f || fr >= o->mode_until)) { o->mode = M_PAINT; o->mode_until = fr + 240; }
+    if (o->mode == M_REFILL) {}
+    else if (fr >= o->mode_until && o->mode == M_CLIMB_INK) { o->mode = M_CLIMB_SWIM; o->mode_until = fr + 90; }
+    else if (fr >= o->mode_until && o->mode == M_ESCAPE) { o->mode = M_PAINT; o->mode_until = fr + 200; new_goal(o, p, home, away, fr); }
+    else if (fr >= o->mode_until) {      /* paint-walk most of the time, swim (refill, speed) now and then */
         o->mode = (o->mode == M_PAINT) ? M_SWIM : M_PAINT;
         o->mode_until = fr + (o->mode == M_PAINT ? 240 + rnd(o) % 180 : 60 + rnd(o) % 40);
     }
-    float dx = gx, dz = gz, fx, fz;      /* where to go, where to face */
-    if (o->enemy >= 0) {
-        fx = ex; fz = ez;
-        float d = sqrtf(best), s = (fr / 50) & 1 ? 1.0f : -1.0f;      /* keep ~70 units away, strafe a little */
-        dx = ex * (d - 70.0f) / d - ez * 0.5f * s; dz = ez * (d - 70.0f) / d + ex * 0.5f * s;
+    float dx = gx, dz = gz, fx, fz, fy = 0;      /* where to go, where to face */
+    if (o->mode == M_REFILL) {      /* swim back along its trail (painted by itself) until the tank is full again */
+        int k = o->ntrail > 8 ? 8 : o->ntrail - 1;
+        const float *t = o->trail[(o->ntrail - 1 - (k > 0 ? k : 0)) & 15];
+        dx = t[0] - p[0]; dz = t[2] - p[2];
+        if (dx * dx + dz * dz < 12.0f * 12.0f) { dx = dz = 0; }      /* there: stay submerged */
+        fx = dx; fz = dz; b |= BTN_ZL;
+        if (o->enemy >= 0 && ink > 0.3f) { fx = ex; fz = ez; b = (b & ~BTN_ZL) | BTN_ZR; }
+    }
+    else if (o->mode == M_ESCAPE) { dx = o->esc_dir[0]; dz = o->esc_dir[1]; fx = dx; fz = dz; fy = -0.2f; b |= BTN_ZR; }
+    else if (o->mode == M_CLIMB_INK) { fx = dx; fz = dz; fy = 0.35f; b |= BTN_ZR; dx = dz = 0; }      /* stand, paint the wall ahead */
+    else if (o->mode == M_CLIMB_SWIM) { fx = dx; fz = dz; fy = 0; b |= BTN_ZL; }
+    else if (o->enemy >= 0) {
+        float d = sqrtf(best);
+        fx = ex; fz = ez; fy = clampf(ey / (d + 1.0f), -0.6f, 0.6f);
+        if (d > 40.0f) {      /* keep ~70 units away, strafe a little; but go on along the way when far */
+            float s = (fr / 50) & 1 ? 1.0f : -1.0f, k = (d - 70.0f) / d;
+            dx = ex * k - ez * 0.5f * s; dz = ez * k + ex * 0.5f * s;
+        }
         b |= BTN_ZR;
     } else {
-        fx = dx; fz = dz;
+        fx = dx; fz = dz; fy = -0.15f;      /* a little down: the shots land nearer and paint the way */
         b |= o->mode == M_SWIM ? BTN_ZL : BTN_ZR;
     }
-    /* left stick: the world direction in the player's own frame (forward = +0x5d8; screen right = forward x up) */
+    /* aim: the right stick only turns the camera (the local player's), so the bot's aim is turned directly, at most
+     * TURN_RATE a frame. The input step takes the aim from the player's aim component: [player + 0x11e8] + 0x284 (x y z;
+     * +0x128 = a second value it copies to +0x5f4) -> +0x5d8 (and +0x5f8). Writing +0x5d8 itself did nothing. */
     const float *f = (const float *)(uintptr_t)(pl + PLAYER_FWD);
     float fl = sqrtf(f[0] * f[0] + f[2] * f[2]), ux = fl > 1e-3f ? f[0] / fl : 0, uz = fl > 1e-3f ? f[2] / fl : 1;
-    float dl = sqrtf(dx * dx + dz * dz);
-    if (dl > 1e-3f) { dx /= dl; dz /= dl; *ly = dx * ux + dz * uz; *lx = dz * ux - dx * uz; }
-    /* right stick: turn toward the facing goal (+x lowers yaw) */
     float err = wrap_pi(atan2f(fx, fz) - atan2f(ux, uz));
     o->aim_err = err;
-    *rx = clampf(-err * 2.5f, -1.0f, 1.0f);
+    float turn = clampf(err, -TURN_RATE, TURN_RATE), yaw = atan2f(ux, uz) + turn, nx = sinf(yaw), nz = cosf(yaw);
+    uint64_t aim = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
+    if (aim) { float *a = (float *)(uintptr_t)(aim + 0x284), h = sqrtf(1.0f - fy * fy); a[0] = nx * h; a[1] = fy; a[2] = nz * h; }
+    /* left stick: the world direction in the bot's frame (forward = aim; screen right = forward x up) */
+    float dl = sqrtf(dx * dx + dz * dz);
+    if (dl > 1e-3f) { dx /= dl; dz /= dl; *ly = dx * nx + dz * nz; *lx = dz * nx - dx * nz; }
     *btn = b;
 }
 
@@ -164,6 +244,14 @@ static void input_step_hook(Ctx *c) {
     *ctl = 0;
     g_input_step(c);
     *ctl = ctl0;
+    if (g_diag && (o->steps % 300) == 7) {      /* research: why a bot ignores its pad */
+        static void (*nopad)(Ctx *); if (!nopad) nopad = rt_guest_fn(0x710135cee4ull);
+        Ctx c2 = *c; c2.x[0] = pl; c2.x[30] = 0; uint64_t np = 9; if (nopad) { nopad(&c2); np = c2.x[0] & 1; }
+        const float *sb = (const float *)(uintptr_t)(pl + 0x498);
+        printf("offbat_why: %llx state %d +0x354 %x +0x430 %d +0x10e0 %d nopad %llu stick in %.2f %.2f -> block %.2f %.2f btn %x ink %.2f%c", (unsigned long long)(pl & 0xffffff),
+            *(int *)(uintptr_t)(pl + 0x10e4), *(uint32_t *)(uintptr_t)(pl + 0x354), *(uint8_t *)(uintptr_t)(pl + 0x430), *(uint8_t *)(uintptr_t)(pl + 0x10e0),
+            (unsigned long long)np, lx, ly, sb[0], sb[1], btn, ink_of(pl), 10); fflush(stdout);
+    }
     *(volatile uint32_t *)(uintptr_t)(st + 0x10) = sb; memcpy((void *)(uintptr_t)(st + 0xa0), ss, sizeof ss);
 }
 
@@ -174,8 +262,10 @@ static void report(long long fr) {
     for (int i = 0; i < g_nob; i++) {
         if (fr - g_ob[i].last >= 5) continue;
         const float *p = pos_of(g_ob[i].obj);
-        printf(" | %s%llx t%d s%lld (%.0f %.0f %.0f) moved %.0f%s", g_ob[i].obj == g_local ? "*" : "", (unsigned long long)(g_ob[i].obj & 0xffffff), g_ob[i].team, g_ob[i].steps,
-               p[0], p[1], p[2], fabsf(p[0] - g_ob[i].p0[0]) + fabsf(p[2] - g_ob[i].p0[2]), g_ob[i].enemy >= 0 ? " fighting" : "");
+        const float *f = (const float *)(uintptr_t)(g_ob[i].obj + PLAYER_FWD);
+        printf(" | %s%llx t%d ink %.2f/%.2f (%.0f %.0f %.0f) moved %.0f yaw %.0f err %.0f%s", g_ob[i].obj == g_local ? "*" : "", (unsigned long long)(g_ob[i].obj & 0xffffff), g_ob[i].team, ink_of(g_ob[i].obj),
+               *(volatile uint64_t *)(uintptr_t)(g_ob[i].obj + PLAYER_INK) ? *(volatile float *)(uintptr_t)(*(volatile uint64_t *)(uintptr_t)(g_ob[i].obj + PLAYER_INK) + 60) : -1.0f,
+               p[0], p[1], p[2], fabsf(p[0] - g_ob[i].p0[0]) + fabsf(p[2] - g_ob[i].p0[2]), atan2f(f[0], f[2]) * 57.3f, g_ob[i].aim_err * 57.3f, g_ob[i].enemy >= 0 ? " fighting" : "");
     }
     printf("%c", 10); fflush(stdout);
 }
@@ -206,36 +296,63 @@ static void watch(uint64_t pl, long long fr) {
     fld = -1;
 }
 
+static void at_exit_save(const char *d) { (void)d; nav_save(); }
 void offbat_player_tick(uint64_t pl) {
     if (!g_init) {
         g_init = 1;
         const char *e;
-        g_diag = (e = getenv("SPLAT_OFFBAT_DIAG")) && atoi(e);
+        g_diag = (e = getenv("SPLAT_OFFBAT_DIAG")) && atoi(e); if (g_diag && atoi(e) > 1) g_diag_every = atoi(e);
         g_bots = (e = getenv("SPLAT_OFFBAT_BOTS")) && atoi(e);
         g_test = (e = getenv("SPLAT_OFFBAT_TEST")) ? atoi(e) : 0;
         if (g_bots || g_diag) {
             g_input_step = rt_hook_direct(INPUT_STEP, input_step_hook);
             printf("offbat: bots %s, input step hook %s%c", g_bots ? "on" : "off", g_input_step ? "on" : "NOT available", 10); fflush(stdout);
             if (!g_input_step) g_bots = 0;
+            if (g_bots) rt_at_exit(at_exit_save);
         }
     }
     if (!pl || !(g_bots || g_diag || g_test)) return;
     long long fr = frame_now();
     if (*(volatile int32_t *)(uintptr_t)(pl + PLAYER_CTL) == 0 && g_local != pl) {
         g_local = pl; g_nob = 0;      /* a new local player = a new scene: forget the old list */
+        if (g_bots) { nav_save(); nav_load(getenv("SPLAT_SCENE_MAP")); }
         printf("offbat: frame %lld: local player %llx%c", fr, (unsigned long long)pl, 10); fflush(stdout);
     }
     Ob *o = ob_find(pl);
     if (!o) {
         if (g_nob == OB_MAX) return;
         o = &g_ob[g_nob++]; memset(o, 0, sizeof *o);
-        o->obj = pl; o->first = fr; o->team = -1; o->enemy = -1;
+        o->obj = pl; o->first = fr; o->team = -1; o->enemy = -1; o->nav_last = -1; o->goal_node = -1; o->via_a = o->via_b = -1;
         memcpy(o->p0, pos_of(pl), sizeof o->p0);
     }
     if (o->team < 0 && g_local) o->team = team_of_spawn(o->p0);
     o->last = fr; o->n++;
+    if (g_bots && (o->n & 3) == 0) {      /* every player teaches the walk graph */
+        const float *p = pos_of(pl);
+        float jx = p[0] - o->last_p[0], jz = p[2] - o->last_p[2];
+        if (o->nring && jx * jx + jz * jz > 60.0f * 60.0f) {      /* teleported (respawn, super jump) */
+            int k0 = (o->nring - 1) & 7; float drop = 0;
+            for (int k = 1; k < 8 && k < o->nring; k++) { float d = o->ring_y[(o->nring - 1 - k) & 7] - o->ring_y[k0]; if (d > drop) drop = d; }
+            if (drop > 40.0f)      /* it fell before: the ways into the fall are not ways */
+                for (int k = 1; k < 6 && k < o->nring; k++) for (int t = 0; t < 4; t++) nav_bad(o->ring[(o->nring - 1 - k) & 7], o->ring[(o->nring - k) & 7]);
+            o->nav_last = -1; o->nring = 0;
+        }
+        nav_observe(&o->nav_last, p);
+        if (o->nav_last >= 0) { o->ring[o->nring & 7] = o->nav_last; o->ring_y[o->nring & 7] = p[1]; o->nring++; }
+        memcpy(o->last_p, p, sizeof o->last_p);
+    }
+    if (g_bots && pl == g_local && fr % 1800 == 0) nav_save();
+    {   /* SPLAT_OFFBAT_VIEW=<k> (test aid): the local player is put behind bot k (1-based in seen order) every frame, so the
+         * camera, which follows the local player, shows that bot */
+        static int vk = -2; if (vk == -2) { const char *e = getenv("SPLAT_OFFBAT_VIEW"); vk = e ? atoi(e) : 0; }
+        if (vk > 0 && pl == g_local && vk < g_nob && fr > 1500) {
+            const float *bp = pos_of(g_ob[vk].obj), *bf = (const float *)(uintptr_t)(g_ob[vk].obj + PLAYER_FWD);
+            static const int offs[3] = {PLAYER_POS, 0x754, 0xeb0};
+            for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + offs[k]); q[0] = bp[0] - bf[0] * 90.0f; q[1] = bp[1] + 60.0f; q[2] = bp[2] - bf[2] * 90.0f; }
+        }
+    }
     if (g_test) { void hid_force_pad(int on, int lx, int ly, uint64_t buttons); static int on; if (fr >= g_test && !on) { on = 1; hid_force_pad(1, 0, 30000, 0); } }
-    if (g_diag && fr / 300 != g_last_report / 300) { g_last_report = fr; report(fr); }
+    if (g_diag && fr / g_diag_every != g_last_report / g_diag_every) { g_last_report = fr; report(fr); }
     ldump(pl, fr);
     watch(pl, fr);
 }
