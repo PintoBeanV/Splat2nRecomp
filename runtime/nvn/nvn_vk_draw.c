@@ -2564,10 +2564,27 @@ static LONG64 g_rsx[4];      /* 2026-12-02: resolve_sampler split (nvn_vk_prep l
  * layout the memo saw and not a bound target of the pass, gives the same view, layout and sampler again: no pool lookup,
  * no change check, no view search, no sampler hash. Only plain sampled reads are kept (no depth copy, no feedback, no
  * dummy). Off with diagnostics (passlog, device-loss markers); E039's skipped-draw targets take the slow path. SPLAT_RS_MEMO=0: off. */
-typedef struct { uint64_t nh; const void *tp, *sp; LONG64 pgen; uint32_t gen; int dim; Tex *t; VTex *vt; VkImageView view; VkImageLayout layout; VkSampler smp; View nview; SamplerParams nsp; int nr; } RsMemo;      /* nview / nsp / nr: what the handle gave (OVERLAP: a capture-walk hit re-checked at record) */
-static RsMemo g_rsm[1024];
+typedef struct { volatile LONG seq; uint64_t nh; const void *tp, *sp; LONG64 pgen; uint32_t gen; int dim; Tex *t; VTex *vt; VkImageView view; VkImageLayout layout; VkSampler smp; View nview; SamplerParams nsp; int nr; } RsMemo;      /* nview / nsp / nr: what the handle gave (OVERLAP: a capture-walk hit re-checked at record) */
+/* 2026-12-17 (MTREC 5b): 8192 entries (1024 missed ~1,550 a frame on A07 by collisions alone), and a sequence count per
+ * entry: with the record thread (MTREC 2) rs_rec stores entries while the capture walk reads them. A writer (under
+ * g_rsm_wlock) makes seq odd, writes, makes it even; a reader copies the entry and keeps the copy only if seq was even and
+ * unchanged. */
+#define RSM_BITS 13
+static RsMemo g_rsm[1 << RSM_BITS];
+static SRWLOCK g_rsm_wlock = SRWLOCK_INIT;
+static void rsm_wbegin(RsMemo *m) { AcquireSRWLockExclusive(&g_rsm_wlock); m->seq = m->seq + 1; _ReadWriteBarrier(); }
+static void rsm_wend(RsMemo *m) { _ReadWriteBarrier(); m->seq = m->seq + 1; ReleaseSRWLockExclusive(&g_rsm_wlock); }
+static void rsm_clear(RsMemo *m) { rsm_wbegin(m); m->t = NULL; rsm_wend(m); }
+/* the pools are as the memo saw them: the whole generation unchanged, or (SPLAT_RSM_STAMP=1, 2026-12-17; off by default) only
+ * the two entries the handle names (the game rewrites other entries many times a frame: ~1,100 misses a frame on A07) */
+static int g_rsm_stamp = -1; static const volatile LONG64 *g_rsm_pgen;
+static int rsm_pool_ok(const RsMemo *m, uint64_t nh) {
+    if (m->pgen == *g_rsm_pgen) return 1;
+    if (g_rsm_stamp < 0) { const char *e = getenv("SPLAT_RSM_STAMP"); g_rsm_stamp = e && *e == '1'; }      /* A07 2 pairs: hits 42 -> 67 %, capture not shorter -> off */
+    return g_rsm_stamp && nvn_front_handle_stamp((const TexPool *)m->tp, (const SamplerPool *)m->sp, nh) <= m->pgen;
+}
 static int g_rsm_on = -1;
-static LONG64 g_rsm_hit, g_rsm_miss;
+static LONG64 g_rsm_hit, g_rsm_miss, g_rsm_why[12], g_rsm_rck;
 static const volatile LONG64 *g_rsm_pgen; static const uint32_t *g_rsm_serial;
 /* OVERLAP step 2b (2026-12-16): resolve_sampler in two halves. rs_cap (capture): memo, handle -> Tex, vt_get (texel reads
  * staged; their copies wait in the upload queue while g_up_defer is held). rs_rec (record): layouts, feedback barriers,
@@ -2586,9 +2603,18 @@ static void resolve_sampler(int s, VStage *v, int i) {
     LONG64 pg0 = 0; uint32_t gen0 = 0;   /* the generations BEFORE the lookup (a change during it: not memoed as current) */
     if (g_rsm_on && u < 32 && !D.has_ckpt && !g_szf_w && !splat_passlog_full()) {
         uint64_t nh = RN.nvn_tex[s][u];
-        m = &g_rsm[(unsigned)((nh ^ (nh >> 20) ^ (nh >> 37) ^ ((uintptr_t)RN.tpool >> 6)) * 0x9E3779B1u) >> 22];
+        m = &g_rsm[(unsigned)((nh ^ (nh >> 20) ^ (nh >> 37) ^ ((uintptr_t)RN.tpool >> 6)) * 0x9E3779B1u) >> (32 - RSM_BITS)];
+        RsMemo mc_; LONG sq_ = m->seq; _ReadWriteBarrier(); mc_ = *m; _ReadWriteBarrier();
+        if ((sq_ & 1) || m->seq != sq_) mc_.t = NULL;      /* being written: a miss */
+        RsMemo *const mr_ = m; m = &mc_;                   /* the checks and the hit read the copy */
         Tex *mt = m->t; VTex *mv = m->vt;
-        if (mt && m->nh == nh && m->tp == RN.tpool && m->sp == RN.spool && m->dim == v->smp[i].dim && m->gen == g_rsm_gen && m->pgen == *g_rsm_pgen &&
+        /* 2026-12-17 (5b): an entry valid but for this batch's change check of its texture: run only that check (vt_get),
+         * then the memo stands if the image is still the same (SPLAT_RSM_RECHECK=1; off by default) */
+        { static int rck = -1; if (rck < 0) { const char *e = getenv("SPLAT_RSM_RECHECK"); rck = e && *e == '1'; }      /* with STAMP: 87 %, no measured gain -> off */
+          if (rck && mt && mt->checked != *g_rsm_serial && m->nh == nh && m->tp == RN.tpool && m->sp == RN.spool && m->dim == v->smp[i].dim && m->gen == g_rsm_gen &&
+              rsm_pool_ok(m, nh) && !mt->dead && mt->vk == mv && RN.depth.tex != mt) {
+              LONG64 tc_ = STK(); (void)vt_get(mt); g_rsx[1] += STK() - tc_; g_rsm_rck++; } }
+        if (mt && m->nh == nh && m->tp == RN.tpool && m->sp == RN.spool && m->dim == v->smp[i].dim && m->gen == g_rsm_gen && rsm_pool_ok(m, nh) &&
             !mt->dead && mt->vk == mv && (g_ov_phase == 1 || (!mv->upq && mv->layout == m->layout)) && mt->checked == *g_rsm_serial && RN.depth.tex != mt) {      /* (capture walk: layout re-checked at record) */
             int attached = 0;
             for (int k = 0; k < RN.ncol; k++) attached |= RN.col[k].tex == mt;
@@ -2607,6 +2633,11 @@ static void resolve_sampler(int s, VStage *v, int i) {
             }
         }
         g_rsm_miss++; pg0 = *g_rsm_pgen; gen0 = g_rsm_gen;
+        {   /* 5b diagnostic: why the memo missed (first failing test) */
+            int w = !mt ? 0 : m->nh != nh ? 1 : (m->tp != RN.tpool || m->sp != RN.spool) ? 2 : m->dim != v->smp[i].dim ? 3 : m->gen != g_rsm_gen ? 4 : !rsm_pool_ok(m, nh) ? 5 :
+                    (mt->dead || mt->vk != mv) ? 6 : !(g_ov_phase == 1 || (!mv->upq && mv->layout == m->layout)) ? 7 : mt->checked != *g_rsm_serial ? 8 : RN.depth.tex == mt ? 9 : 10;
+            g_rsm_why[w]++; }
+        m = mr_;
     }
     Tex *t = NULL;
     View view;
@@ -2649,7 +2680,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
         rs_rec(&p_);
         return;
     }
-    else if (m) m->t = NULL;
+    else if (m) rsm_clear(m);
     g_ndtex++;
 }
 static void rs_rec(RsPend *p) {
@@ -2707,10 +2738,12 @@ static void rs_rec(RsPend *p) {
         if (r & 2) g_dtex[g_ndtex].smp = sampler_get(&sp);
         g_rsx[3] += STK() - rs_t;
         if (m && cand && t->vk == vt && vt->layout == g_dtex[g_ndtex].layout && t->checked == *g_rsm_serial) {      /* a plain sampled read: remember it */
+            rsm_wbegin(m);
             m->nview = p->view; m->nsp = p->sp; m->nr = p->r;
             m->nh = RN.nvn_tex[s][u]; m->vt = vt; m->tp = RN.tpool; m->sp = RN.spool; m->pgen = pg0; m->gen = gen0; m->dim = dim; m->t = t;
             m->view = g_dtex[g_ndtex].view; m->layout = g_dtex[g_ndtex].layout; m->smp = g_dtex[g_ndtex].smp;
-        } else if (m) m->t = NULL;
+            rsm_wend(m);
+        } else if (m) rsm_clear(m);
 }
 static int have_targets_live(void);
 /* 2026-12-15 (PERF_PLAN step 2, A07: the stream ring copied 23.6 MB of uniform buffers a frame, ~1,200 ranges of ~20 KB,
@@ -6548,6 +6581,8 @@ swap: ;
             (long long)g_ovs_batches, (long long)g_ovs_walks, (long long)g_ovs_pk, (long long)g_ovs_flush[0], (long long)g_ovs_flush[1], (long long)g_ovs_flush[2], (long long)g_ovs_flush[3], (long long)g_ovs_flush[4], (long long)g_ov_late, (long long)g_ov_uncap, (long long)g_ovs_bad, g_ovs_ops ? 100.0 * g_ovs_last_ops / g_ovs_ops : 0.0,
             (long long)g_ovs_rel[0], (long long)g_ovs_rel[1], (long long)g_ovs_rel[2], (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) ? g_ovs_rel_tk * 1000.0 / tkf_uc() / (g_ovs_rel[0] + g_ovs_rel[1] + g_ovs_rel[2]) : 0.0,
             g_ovs_batches ? g_ovs_batch_tk * 1000.0 / tkf_uc() / g_ovs_batches : 0.0, (long long)g_ovs_norel[0], (long long)g_ovs_norel[1], (long long)g_ovs_norel[2], (long long)g_ovs_norel[3], (long long)g_ovs_memo_redo, (long long)g_wbg_guards, (long long)g_wbg_waits, (long long)g_wbg_render_opens, (long long)g_ovs_wb_n, g_ovs_wb_n ? g_ovs_wb_pos / 10.0 / g_ovs_wb_n : 0.0, g_ovs_wb_n > g_ovs_wb_open ? g_ovs_wb_endpos / 10.0 / (g_ovs_wb_n - g_ovs_wb_open) : 0.0, (long long)g_ovs_wb_open, 10); }
+            { static const char *wn[] = {"empty", "other handle", "pools", "dim", "image dropped", "pool gen", "dead/new image", "layout/upload", "not checked this batch", "depth target", "bound target"};
+              printf("nvn_vk_rsm_why: (rechecked %.0f)", g_rsm_rck / 300.0); g_rsm_rck = 0; for (int q = 0; q < 11; q++) printf(" %s %.0f", wn[q], g_rsm_why[q] / 300.0); printf("%c", 10); memset(g_rsm_why, 0, sizeof g_rsm_why); }
             if (g_rsm_hit + g_rsm_miss) printf("nvn_vk_rsm: frames %lld..%lld: sampler memo %.0f hits + %.0f misses per frame (%.0f %%)%c", (long long)frame - 300, (long long)frame, g_rsm_hit / 300.0, g_rsm_miss / 300.0, 100.0 * (double)g_rsm_hit / (double)(g_rsm_hit + g_rsm_miss), 10);
             g_rsm_hit = g_rsm_miss = 0;
             if (g_pw_on > 0 && frame % 600 == 0) { char b[600]; int o = snprintf(b, sizeof b, "splat_passwhy: frames ..%lld: small passes ended at lines:", (long long)frame);
