@@ -206,7 +206,11 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         const float *q = pos_of(g_ob[i].obj); float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz;
         if (d < best && fabsf(q[1] - p[1]) < 70) { best = d; ex = dx; ey = q[1] - p[1]; ez = dz; o->enemy = i; }
     }
-    if (fr >= o->trail_at) { memcpy(o->trail[o->ntrail & 15], p, 3 * sizeof(float)); o->ntrail++; o->trail_at = fr + 15; }      /* where it went (its own ink) */
+    if (fr >= o->trail_at) {      /* where it went (its own ink); only when it moved, so standing stuck keeps the way back */
+        const float *t = o->trail[(o->ntrail - 1) & 15]; float tx = p[0] - t[0], tz = p[2] - t[2];
+        if (!o->ntrail || tx * tx + tz * tz > 12.0f * 12.0f) { memcpy(o->trail[o->ntrail & 15], p, 3 * sizeof(float)); o->ntrail++; }
+        o->trail_at = fr + 15;
+    }      /* where it went (its own ink) */
     float ink = ink_of(pl);
     if (o->mode != M_REFILL && ink >= 0 && ink < 0.10f) { o->mode = M_REFILL; o->mode_until = fr + 400; }
     if (o->mode == M_REFILL && (ink > 0.85f || fr >= o->mode_until)) { o->mode = M_PAINT; o->mode_until = fr + 240; }
