@@ -88,6 +88,7 @@ typedef struct {
 } Ob;
 static Ob g_ob[OB_MAX];
 static volatile LONG g_climbs, g_climbs_up, g_details;      /* diag counters */
+static int g_spectating;      /* the camera follows a bot (debug window / SPLAT_OFFBAT_VIEW): the local player is parked */
 static int g_specials_on;      /* SPLAT_OFFBAT_SPECIALS=1: research, bots press their special (E071: it does not start yet) */
 static volatile LONG g_specials, g_specials_ok, g_retreats, g_ownswim, g_dmg_pos, g_dmg_heal, g_dmg_n; static float g_dmg_max;
 #define BTN_SPECIAL 0x40u      /* right-stick click (game bit 6) */
@@ -178,6 +179,10 @@ static float pm_want(int team, const float *q) {      /* 0 = ours already .. 2 =
     int i = pm_idx(q[0]), j = pm_idx(q[2]);
     return (1.0f - g_pm[team][i][j]) + g_pm[1 - team][i][j];
 }
+static float pm_want_area(int team, const float *q) {      /* the 3 x 3 cells around q (96 units): big blank areas score high */
+    float sum = 0; for (int di = -1; di <= 1; di++) for (int dj = -1; dj <= 1; dj++) { float r[3] = {q[0] + di * PM_CELL, q[1], q[2] + dj * PM_CELL}; sum += pm_want(team, r); }
+    return sum / 9.0f;
+}
 static void pm_reset(void) { memset(g_pm, 0, sizeof g_pm); }
 float offbat_pm_get(int team, int i, int j) { return (team < 0 || team > 1 || i < 0 || i >= PM_N || j < 0 || j >= PM_N) ? 0 : g_pm[team][i][j]; }
 
@@ -231,7 +236,7 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
             for (int k = 0; k < (late ? 16 : 10); k++) {
                 int c = nav_random(&o->rng, in_play, &sd); if (c < 0) continue;
                 float q[3]; nav_pos(c, q); float ddx = q[0] - p[0], ddz = q[2] - p[2];
-                float sc = pm_want(o->team, q) * (nav_ink(c) ? 1.0f : 0.1f) * (late ? 3.0f : 1.5f) - sqrtf(ddx * ddx + ddz * ddz) / 400.0f + frand(o) * 0.3f;
+                float sc = (0.4f * pm_want(o->team, q) + 0.6f * pm_want_area(o->team, q)) * (nav_ink(c) ? 1.0f : 0.1f) * (late ? 3.0f : 1.5f) - sqrtf(ddx * ddx + ddz * ddz) / 400.0f + frand(o) * 0.3f;
                 if (sc > bs) { bs = sc; g = c; }
             }
         }
@@ -369,6 +374,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         int cool = fr < o->fight_cool;
         for (int i = 0; i < g_nob; i++) {
             if (g_ob[i].team == o->team || g_ob[i].team < 0 || fr - g_ob[i].last > 5) continue;
+            if (g_ob[i].obj == g_local && g_spectating) continue;      /* the parked spectator is not there */
             const float *q = pos_of(g_ob[i].obj); float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz;
             if (fabsf(q[1] - p[1]) >= 120) continue;
             float dd = sqrtf(d) + 1e-6f, front = (dx * ff[0] + dz * ff[2]) / (dd * fl2);
@@ -763,12 +769,15 @@ known:;
          * camera, which follows the local player, shows that bot */
         static int vk0 = -2; if (vk0 == -2) { const char *e = getenv("SPLAT_OFFBAT_VIEW"); vk0 = e ? atoi(e) : 0; }
         int vk = g_obd_follow >= 0 ? g_obd_follow : vk0;      /* the debug window's choice first */
+        if (pl == g_local) g_spectating = vk > 0 && vk < g_nob && g_ob[vk].obj != g_local && fr > 1500;
         if (vk > 0 && pl == g_local && vk < g_nob && g_ob[vk].obj != g_local && fr > 1500) {
             const float *bp = pos_of(g_ob[vk].obj), *bf = (const float *)(uintptr_t)(g_ob[vk].obj + PLAYER_FWD);
             static const int offs[3] = {PLAYER_POS, 0x754, 0xeb0};
-            for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + offs[k]); q[0] = bp[0] - bf[0] * 90.0f; q[1] = bp[1] + 60.0f; q[2] = bp[2] - bf[2] * 90.0f; }
-            uint64_t aim = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);      /* look down at the bot */
-            if (aim) { float v[3] = {bf[0] * 90.0f, -60.0f, bf[2] * 90.0f}, l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); float *a = (float *)(uintptr_t)(aim + 0x284); a[0] = v[0] / l; a[1] = v[1] / l; a[2] = v[2] / l; }
+            /* over the shoulder: 55 behind, 22 up, looking the way the bot aims (its pitch too, a bit down) */
+            float hl = sqrtf(bf[0] * bf[0] + bf[2] * bf[2]) + 1e-6f, hx = bf[0] / hl, hz = bf[2] / hl;
+            for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + offs[k]); q[0] = bp[0] - hx * 55.0f; q[1] = bp[1] + 22.0f; q[2] = bp[2] - hz * 55.0f; }
+            uint64_t aim = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
+            if (aim) { float v[3] = {hx, bf[1] - 0.25f, hz}, l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); float *a = (float *)(uintptr_t)(aim + 0x284); a[0] = v[0] / l; a[1] = v[1] / l; a[2] = v[2] / l; }
         }
     }
     if (g_test) { void hid_force_pad(int on, int lx, int ly, uint64_t buttons); static int on; if (fr >= g_test && !on) { on = 1; hid_force_pad(1, 0, 30000, 0); } }
