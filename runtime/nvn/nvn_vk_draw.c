@@ -758,6 +758,25 @@ static struct { uint64_t addr, size, off, stamp; LONG64 wrap; } g_wc[WC_N];
 static void cb_ring_wrap(void);
 static void up_flush(void); static void up_flush_upto(LONG64 lim); static volatile int g_upq_n; static __declspec(thread) int g_ov_phase, g_ov_op; static __declspec(thread) LONG64 g_ov_cur;
 static void ov_flush_to(LONG64 hi); static LONG64 g_ovs_flush[5];      /* OVERLAP 4: segment ends by cause: wrap, cb_sync, cb_assemble, op, record-walk wrap */
+static LONG64 g_rr_tk, g_rr_b;      /* 5b: time and bytes of the ring memcpy */
+/* 2026-12-17 (MTREC 5b): the ring is write-combined GPU memory; streaming stores (16 bytes, SSE2, every x64 CPU) skip
+ * the read-for-ownership a plain copy may do. dst is RING_ALIGN-aligned. SPLAT_RING_NT=0: plain memcpy. */
+#include <emmintrin.h>
+static int g_ring_nt = -1;
+static void ring_copy(uint8_t *dst, const uint8_t *src, size_t n) {
+    if (g_ring_nt < 0) { const char *e = getenv("SPLAT_RING_NT"); g_ring_nt = !(e && *e == '0'); }
+    if (!g_ring_nt || n < 128 || ((uintptr_t)dst & 15)) { memcpy(dst, src, n); return; }
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(src + i)), b = _mm_loadu_si128((const __m128i *)(src + i + 16));
+        __m128i c = _mm_loadu_si128((const __m128i *)(src + i + 32)), d = _mm_loadu_si128((const __m128i *)(src + i + 48));
+        _mm_stream_si128((__m128i *)(dst + i), a); _mm_stream_si128((__m128i *)(dst + i + 16), b);
+        _mm_stream_si128((__m128i *)(dst + i + 32), c); _mm_stream_si128((__m128i *)(dst + i + 48), d);
+    }
+    for (; i + 16 <= n; i += 16) _mm_stream_si128((__m128i *)(dst + i), _mm_loadu_si128((const __m128i *)(src + i)));
+    if (i < n) memcpy(dst + i, src + i, n - i);
+    _mm_sfence();                                  /* the stores are visible before anything that follows (submits, other threads) */
+}
 static uint64_t ring_raw(const void *p, uint64_t n) {
     R.ring_pos = (R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
     if (n > R.ring_size) vkd_fail("a range of %llu bytes does not fit the stream ring (%llu MB)", (unsigned long long)n, (unsigned long long)(R.ring_size >> 20));
@@ -768,7 +787,7 @@ static uint64_t ring_raw(const void *p, uint64_t n) {
     }
     if (R.ring_pos + n > R.ring_size) { if (g_ov_phase == 1) { ov_flush_to(g_ov_cur); g_ovs_flush[0]++; } if (g_ov_phase == 2) { g_ovs_flush[4]++; up_flush_upto(g_ov_cur); } else if (g_upq_n) up_flush(); cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; R.ring_wraps++; }     /* everything that reads the ring has finished */
     uint64_t off = R.ring_pos;
-    if (p) { memcpy((uint8_t *)R.ring_mem.map + off, p, (size_t)n); g_rk_bytes[g_rk] += (LONG64)n; g_rk_n[g_rk]++; if ((LONG64)n > g_rk_max[g_rk]) g_rk_max[g_rk] = (LONG64)n; }
+    if (p) { LONG64 tm_ = tk(); ring_copy((uint8_t *)R.ring_mem.map + off, (const uint8_t *)p, (size_t)n); g_rr_tk += tk() - tm_; g_rr_b += (LONG64)n; g_rk_bytes[g_rk] += (LONG64)n; g_rk_n[g_rk]++; if ((LONG64)n > g_rk_max[g_rk]) g_rk_max[g_rk] = (LONG64)n; }
     R.ring_pos += n;
     return off;
 }
@@ -6523,6 +6542,7 @@ swap: ;
         if (g_ovs_batches) { const char *const *nvn_front_op_names(void); const char *const *nm = nvn_front_op_names(); printf("nvn_vk_mtrec_ends: so far, segment ends per command:");
             for (int o = 0; o < OP_COUNT; o++) if (g_ovs_fop[o]) printf(" %s %lld", nm ? nm[o] : "?", (long long)g_ovs_fop[o]);
             printf(" (batches %lld)%c", (long long)g_ovs_batches, 10); }
+        { static LONG64 a0, b0; printf("nvn_vk_ringcopy: frames %lld..%lld: memcpy into the ring %.2f ms/frame, %.2f MB/frame%c", (long long)frame - 300, (long long)frame, (g_rr_tk - a0) * k, (double)(g_rr_b - b0) / 1048576.0 / 300.0, 10); a0 = g_rr_tk; b0 = g_rr_b; }
         if (g_ovs_batches) { static LONG64 lb_tk, lr_tk, lm[3]; printf("nvn_vk_mtrec: frames %lld..%lld ms/frame: batch %.2f = capture %.2f + record %.2f; segments on the record thread so far %lld | mode 2: record thread busy %.2f, drain waits %.2f, catch-up waits %.2f (%lld so far), record-thread sleeps %lld so far%c", (long long)frame - 300, (long long)frame, (g_ovs_batch_tk - lb_tk) * k, (g_ovs_batch_tk - lb_tk - (g_ovs_rec_tk - lr_tk)) * k, (g_ovs_rec_tk - lr_tk) * k, (long long)g_mts_walks, (g_mts_rec_tk - lm[0]) * k, (g_mts_drain_tk - lm[1]) * k, (g_mts_catch_tk - lm[2]) * k, (long long)g_mts_viol, (long long)g_mts_sleeps, 10); lb_tk = g_ovs_batch_tk; lr_tk = g_ovs_rec_tk; lm[0] = g_mts_rec_tk; lm[1] = g_mts_drain_tk; lm[2] = g_mts_catch_tk; }
         if (g_ovs_batches) { printf("nvn_vk_overlap: so far %lld batches, %lld record walks, %lld packets; segment ends: ring wrap %lld, compute sync %lld, compute assembly %lld, command %lld, wrap in a record walk %lld; images first asked in a record walk %lld, not captured this batch %lld; mismatches %lld | last segment %.0f %% of the commands; released %lld at the capture end, %lld in the record walk, %lld at the batch end, %.2f ms after the batch start (batch %.2f ms); not yet: lag bits %lld, earlier frames %lld, write-back in flight %lld, write-back not recorded %lld | memo hits redone at record %lld; guards %lld, game waits at a guard %lld, render-thread opens %lld; batches with linear targets %lld: the last such pass starts at %.0f %%, ends at %.0f %% of the commands (%lld end with it open)%c",
             (long long)g_ovs_batches, (long long)g_ovs_walks, (long long)g_ovs_pk, (long long)g_ovs_flush[0], (long long)g_ovs_flush[1], (long long)g_ovs_flush[2], (long long)g_ovs_flush[3], (long long)g_ovs_flush[4], (long long)g_ov_late, (long long)g_ov_uncap, (long long)g_ovs_bad, g_ovs_ops ? 100.0 * g_ovs_last_ops / g_ovs_ops : 0.0,

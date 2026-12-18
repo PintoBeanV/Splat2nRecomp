@@ -878,7 +878,42 @@ uint64_t nvn_front_mem_newest(const void *p, size_t n) { return ww_newest(p, n);
  * frame (boot check). A chunk marked for the first time has no cached range yet, and its first refresh stamps everything
  * written before as new, so nothing stale is kept. */
 #define RWW_CHUNK 21
-static uint8_t *g_rww_mark; static uint64_t g_rww_nchunk;
+static uint8_t *g_rww_mark; static uint64_t g_rww_nchunk; static LONG64 g_rws[6];      /* MTREC 5b: refresh cost split (syscall, stamping, pages, calls, chunks, refreshes) */
+/* MTREC 5b (2026-12-17): the GetWriteWatch calls of a refresh (~80 a frame on A07, 1.1-1.7 ms: all of the refresh's cost)
+ * run on SPLAT_RWW_THREADS helper threads (default 4; 0 = on the calling thread as before). Each takes every n-th run of
+ * marked chunks and collects the written pages; the caller stamps them all (one stamp: the order does not matter). */
+typedef struct { HANDLE go, done, th; uint64_t (*runs)[2]; int nrun, first, step; void **pg; size_t npg, cap; int fail; } RwwW;
+static RwwW g_rwwk[8]; static int g_rwwk_n = -1;
+static DWORD WINAPI rww_worker(void *arg) {
+    RwwW *w = arg; static __declspec(thread) void *buf[16384];
+    for (;;) {
+        WaitForSingleObject(w->go, INFINITE);
+        w->npg = 0; w->fail = 0;
+        for (int r = w->first; r < w->nrun; r += w->step) {
+            uint64_t a = w->runs[r][0], e = w->runs[r][1]; int round = 0;
+            for (; round < 64; round++) {
+                ULONG_PTR count = 16384; DWORD gran = 0;
+                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)(uintptr_t)a, (SIZE_T)(e - a), buf, &count, &gran)) { w->fail = 1; break; }
+                if (w->npg + count > w->cap) { size_t nc = w->cap ? w->cap * 2 : 65536; while (nc < w->npg + count) nc *= 2; void **np = realloc(w->pg, nc * sizeof *np); if (!np) { w->fail = 1; break; } w->pg = np; w->cap = nc; }
+                memcpy(w->pg + w->npg, buf, count * sizeof *buf); w->npg += count;
+                if (count < 16384) break;
+            }
+            if (w->fail) break;
+            if (round == 64) { w->fail = 2; break; }
+        }
+        SetEvent(w->done);
+    }
+    return 0;
+}
+static int rww_threads(void) {
+    if (g_rwwk_n < 0) {
+        const char *e = getenv("SPLAT_RWW_THREADS"); int n = e ? atoi(e) : 0;      /* 4 helpers: 1.6-2.1 ms vs 1.1-1.7 ms alone (the calls serialize in the kernel) -> off */ if (n > 8) n = 8; if (n < 0) n = 0;
+        int k = 0;
+        for (; k < n; k++) { RwwW *w = &g_rwwk[k]; w->go = CreateEventA(NULL, FALSE, FALSE, NULL); w->done = CreateEventA(NULL, FALSE, FALSE, NULL); w->th = w->go && w->done ? CreateThread(NULL, 256 << 10, rww_worker, w, 0, NULL) : NULL; if (!w->th) break; }
+        g_rwwk_n = k; printf("splat_rww: write-watch refresh on %d helper threads%c", k, 10);
+    }
+    return g_rwwk_n;
+}
 int nvn_front_mem_refresh(void) {
     static void *pages[16384];
     uint64_t hb = 0, hs = 0; os_heap_range(&hb, &hs);
@@ -887,6 +922,30 @@ int nvn_front_mem_refresh(void) {
     if (g_ww_off) return 0;
     if (!g_rww_mark) { g_rww_nchunk = (hs >> RWW_CHUNK) + 1; g_rww_mark = calloc((size_t)g_rww_nchunk, 1); if (!g_rww_mark) return 0; }
     uint64_t stamp = ++g_ww_stamp;
+    if (rww_threads() > 1) {      /* MTREC 5b: the runs of marked chunks, spread over the helpers */
+        static uint64_t (*runs)[2]; static int rcap; int nrun = 0;
+        for (uint64_t c = 0; c < g_rww_nchunk; c++) {
+            if (!g_rww_mark[c]) continue;
+            uint64_t c1 = c; while (c1 + 1 < g_rww_nchunk && g_rww_mark[c1 + 1]) c1++;
+            uint64_t a = hb + (c << RWW_CHUNK), e = hb + ((c1 + 1) << RWW_CHUNK); if (e > hb + hs) e = hb + hs;
+            if (nrun == rcap) { rcap = rcap ? rcap * 2 : 256; runs = realloc(runs, (size_t)rcap * sizeof *runs); if (!runs) return 0; }
+            runs[nrun][0] = a; runs[nrun][1] = e; nrun++; c = c1;
+        }
+        LARGE_INTEGER q0, q1, q2; QueryPerformanceCounter(&q0);
+        int nw = g_rwwk_n < nrun ? g_rwwk_n : nrun, fail = 0;
+        for (int k = 0; k < nw; k++) { RwwW *w = &g_rwwk[k]; w->runs = runs; w->nrun = nrun; w->first = k; w->step = nw; SetEvent(w->go); }
+        for (int k = 0; k < nw; k++) { WaitForSingleObject(g_rwwk[k].done, INFINITE); if (g_rwwk[k].fail > fail) fail = g_rwwk[k].fail; }
+        QueryPerformanceCounter(&q1);
+        if (fail == 1) return 0;
+        if (fail == 2) goto flood;
+        LONG64 np = 0;
+        for (int k = 0; k < nw; k++) { RwwW *w = &g_rwwk[k]; for (size_t i = 0; i < w->npg; i++) ww_stamp_page((uint64_t)(uintptr_t)w->pg[i] >> 12, stamp); np += (LONG64)w->npg; }
+        QueryPerformanceCounter(&q2); g_rws[0] += q1.QuadPart - q0.QuadPart; g_rws[1] += q2.QuadPart - q1.QuadPart; g_rws[2] += np; g_rws[3] += nrun;
+        if (++g_rws[5] % 300 == 0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); double k = 1000.0 / (double)f.QuadPart / 300.0;
+            printf("splat_rww2: per refresh (%d helpers): GetWriteWatch %.3f ms, stamping %.3f ms, %.0f pages written, %.1f runs%c", nw, (double)g_rws[0] * k, (double)g_rws[1] * k, g_rws[2] / 300.0, g_rws[3] / 300.0, 10);
+            g_rws[0] = g_rws[1] = g_rws[2] = g_rws[3] = g_rws[4] = 0; }
+        return 1;
+    }
     { static LONG64 nr; uint64_t nm = 0; for (uint64_t c = 0; c < g_rww_nchunk; c++) nm += g_rww_mark[c]; if (++nr % 3000 == 0) printf("splat_rww: %llu of %llu 2 MB chunks of the heap are asked at each refresh%c", (unsigned long long)nm, (unsigned long long)g_rww_nchunk, 10); }
     for (uint64_t c = 0; c < g_rww_nchunk; c++) {
         if (!g_rww_mark[c]) continue;
@@ -895,13 +954,19 @@ int nvn_front_mem_refresh(void) {
         int round = 0;
         for (; round < 64; round++) {
             ULONG_PTR count = 16384; DWORD gran = 0;
+            LARGE_INTEGER q0, q1, q2; QueryPerformanceCounter(&q0);
             if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)(uintptr_t)a, (SIZE_T)(e - a), pages, &count, &gran)) return 0;
+            QueryPerformanceCounter(&q1);
             for (ULONG_PTR i = 0; i < count; i++) ww_stamp_page((uint64_t)(uintptr_t)pages[i] >> 12, stamp);
+            QueryPerformanceCounter(&q2); g_rws[0] += q1.QuadPart - q0.QuadPart; g_rws[1] += q2.QuadPart - q1.QuadPart; g_rws[2] += (LONG64)count; g_rws[3]++; g_rws[4] += (LONG64)((e - a) >> RWW_CHUNK);
             if (count < 16384) break;
         }
         if (round == 64) goto flood;
         c = c1;
     }
+    if (++g_rws[5] % 300 == 0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); double k = 1000.0 / (double)f.QuadPart / 300.0;
+        printf("splat_rww2: per refresh: GetWriteWatch %.3f ms, stamping %.3f ms, %.0f pages written, %.1f calls over %.1f chunks of 2 MB%c", (double)g_rws[0] * k, (double)g_rws[1] * k, g_rws[2] / 300.0, g_rws[3] / 300.0, g_rws[4] / 300.0, 10);
+        g_rws[0] = g_rws[1] = g_rws[2] = g_rws[3] = g_rws[4] = 0; }
     return 1;
 flood:
     ResetWriteWatch((void *)(uintptr_t)hb, (SIZE_T)hs);
@@ -6781,3 +6846,4 @@ static const char *gw_name(void (*fn)(void *)) {
     snprintf(o, 32, "fn+%llx", (unsigned long long)((uintptr_t)fn - (uintptr_t)GetModuleHandleA(NULL)));
     return o;
 }
+
