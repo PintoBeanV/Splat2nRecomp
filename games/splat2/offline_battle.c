@@ -84,11 +84,12 @@ typedef struct {
     int ring[8]; float ring_y[8]; int nring; float last_p[3];      /* its last sampled nodes (fall detection) */
     int goal_node, path[8], npath; long long path_at; int via_a, via_b; int explore;
     long long n_esc, n_ret, n_clb, mode_frames[OBD_MODES];      /* debug window counters */
-    float last_stick, mv[2], blk_p[3]; long long cam_upd; int was_down, still_n; long long deaths, down_frames, n_regoal; int blk_run; long long blk_frames, brain_frames, fight_since, fight_cool;
+    float last_stick, mv[2], blk_p[3]; long long cam_upd; int was_down, still_n; long long deaths, down_frames, n_regoal; int blk_run, los; long long corner_until, n_reroute; long long n_nolos; long long blk_frames, brain_frames, fight_since, fight_cool;
 } Ob;
 static Ob g_ob[OB_MAX];
 static volatile LONG g_climbs, g_climbs_up, g_details;      /* diag counters */
-static int g_spectating;      /* the camera follows a bot (debug window / SPLAT_OFFBAT_VIEW): the local player is parked */
+static int g_spectating;
+static float g_perch[3]; static int g_perch_ok;      /* SPLAT_OFFBAT_PERCH test aid */      /* the camera follows a bot (debug window / SPLAT_OFFBAT_VIEW): the local player is parked */
 static int g_specials_on;      /* SPLAT_OFFBAT_SPECIALS=1: research, bots press their special (E071: it does not start yet) */
 static volatile LONG g_specials, g_specials_ok, g_retreats, g_ownswim, g_dmg_pos, g_dmg_heal, g_dmg_n; static float g_dmg_max;
 #define BTN_SPECIAL 0x40u      /* right-stick click (game bit 6) */
@@ -188,6 +189,19 @@ float offbat_pm_get(int team, int i, int j) { return (team < 0 || team > 1 || i 
 
 /* Pitch to hit a target dy above (negative = below) at horizontal distance d: at its body (~6 up from the feet), plus a
  * little lift for the ink's drop over distance (shots arc down); as the aim's y (sine of the angle). */
+/* line of fire over the learned ground: from its gun (p, +8) to the enemy's body (q, +8), is any known floor in between
+ * higher than the line (the edge of a ledge it stands below)? Unknown ground counts as open. */
+static int los_clear(const float *p, const float *q) {
+    float hx = q[0] - p[0], hz = q[2] - p[2], hd = sqrtf(hx * hx + hz * hz);
+    if (hd < 45.0f) return 1;      /* close: always worth a shot */
+    for (int k = 1; k < 10; k++) {
+        float t = k / 10.0f, r[3] = {p[0] + hx * t, 0, p[2] + hz * t};
+        if (hd * t < 20.0f || hd * (1 - t) < 20.0f) continue;      /* its own ground / the enemy's own ground */
+        float ly = p[1] + 8.0f + (q[1] - p[1]) * t;
+        if (nav_floor_in(r, ly + 3.0f, ly + 25.0f)) return 0;      /* ground just above the line: a ledge edge (higher = a bridge) */
+    }
+    return 1;
+}
 static float pitch_to(float dy, float d) {
     float a = atan2f(dy + 6.0f, d) + (d > 30.0f ? (d - 30.0f) * 0.0012f : 0.0f);
     a = clampf(a, -1.0f, 1.0f);
@@ -295,6 +309,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             float bx2 = p[0] - o->blk_p[0], bz2 = p[2] - o->blk_p[2];
             if (o->last_stick > 0.5f && bx2 * bx2 + bz2 * bz2 < 2.0f * 2.0f && o->mode != M_CLIMB_INK && o->mode != M_SPIN &&
                 (p[0] - o->p0[0]) * (p[0] - o->p0[0]) + (p[2] - o->p0[2]) * (p[2] - o->p0[2]) > 40.0f * 40.0f) o->blk_run += 8; else o->blk_run = 0;      /* not on the spawn pad (countdown, respawn) */
+            if (o->blk_run == 16 && o->enemy < 0 && o->via_a >= 0) { nav_bad(o->via_a, o->via_b); o->path_at = 0; o->corner_until = fr + 60; o->n_reroute++; }
             if (o->blk_run == 24 && g_diag) {
                 float a2[3] = {p[0] + o->mv[0] * 20.0f, p[1], p[2] + o->mv[1] * 20.0f}; int na = nav_node_at(a2), nh = nav_node_at(p); float qa[3] = {0, -999, 0}, qh[3] = {0, -999, 0};
                 if (na >= 0) nav_pos(na, qa); if (nh >= 0) nav_pos(nh, qh);
@@ -360,7 +375,14 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
                 if (++o->replan < 4) { o->goal_until = 0; o->npath = 0; } else { o->explore = 1; o->goal_node = -1; o->replan = 0; }
             } else o->replan = 0;
         }
-        if (o->npath > 0) { float q[3]; nav_pos(o->path[o->npath > 1 ? 1 : 0], q); wx = q[0]; wz = q[2]; }
+        if (o->npath > 0) {
+            int k = o->npath > 1 ? 1 : 0; float q0[3]; nav_pos(o->path[0], q0);
+            if (k && fr < o->corner_until) k = 0;
+            else if (k) { float q1[3]; nav_pos(o->path[1], q1); float ax = q0[0] - p[0], az = q0[2] - p[2], bx2 = q1[0] - q0[0], bz2 = q1[2] - q0[2];
+                          float la = sqrtf(ax * ax + az * az), lb = sqrtf(bx2 * bx2 + bz2 * bz2);
+                          if (la > 4.0f && lb > 1e-3f && (ax * bx2 + az * bz2) / (la * lb) < 0.7f) k = 0; }      /* a corner: its near cell first */
+            float q[3]; nav_pos(o->path[k], q); wx = q[0]; wz = q[2];
+        }
         if (o->npath > 0 && cur >= 0 && o->enemy < 0 && (o->mode == M_PAINT || o->mode == M_SWIM || o->mode == M_DETAIL) && nav_climb(cur, o->path[0])) {
             float q[3]; nav_pos(o->path[0], q); float hx = q[0] - p[0], hz = q[2] - p[2];
             if (hx * hx + hz * hz < 26.0f * 26.0f) { memcpy(o->climb_to, q, sizeof q); o->mode = M_CLIMB_INK; o->mode_until = fr + 25; o->n_clb++; InterlockedIncrement(&g_climbs); }      /* the way goes up an inkable wall */
@@ -467,11 +489,17 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         if (!o->fside) o->fside = 1;
         if (o->blk_run >= 24 && o->blk_run < 32) { o->fside = -o->fside; o->fnav_until = fr + 60; }      /* blocked: other way, by the graph */
         if (o->blk_run >= 56) { o->blk_run = 0; o->fight_cool = fr + 120; start_escape(o, p, fr); }      /* still: get out */
+        float eq[3] = {p[0] + ex, p[1] + ey, p[2] + ez};
+        int los = (fr & 3) ? o->los : (o->los = los_clear(p, eq));
+        if (!los || d > 110.0f) o->fnav_until = fr + 20;      /* nothing to hit from here: get there (up the ramp) */
         if (d > 80.0f || fr < o->fnav_until) { dx = wx - p[0]; dz = wz - p[2]; }
         else if (d > 40.0f) { float s = (float)o->fside; dx = -ez * s + ex * 0.2f; dz = ex * s + ez * 0.2f; }
         else { int k = o->ntrail > 2 ? 2 : o->ntrail - 1; const float *t = o->trail[(o->ntrail - 1 - (k > 0 ? k : 0)) & 15];
                dx = t[0] - p[0]; dz = t[2] - p[2]; if (dx * dx + dz * dz < 4.0f) { dx = -ex; dz = -ez; } }
-        if (fr >= o->react_until) b |= BTN_ZR;
+        if (fr >= o->react_until && los && d <= 110.0f) b |= BTN_ZR;
+        else if (!los || d > 110.0f) {      /* on the way: paint the ground ahead instead of the wall in between */
+            o->n_nolos += !los; if (ink > 0.35f && (dx != 0 || dz != 0)) { fx = dx; fz = dz; fy = -0.35f; b |= BTN_ZR; }
+        }
     }
     else if (o->mode == M_DETAIL) {      /* go over a small patch row by row, shooting near its feet: fills the gaps */
         const float *t = o->det[o->idet < o->ndet ? o->idet : o->ndet - 1];
@@ -528,13 +556,60 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     /* aim: the right stick only turns the camera (the local player's), so the bot's aim is turned directly, at most
      * TURN_RATE a frame. The input step takes the aim from the player's aim component: [player + 0x11e8] + 0x284 (x y z;
      * +0x128 = a second value it copies to +0x5f4) -> +0x5d8 (and +0x5f8). Writing +0x5d8 itself did nothing. */
+    {   /* SPLAT_OFFBAT_PITCHTEST=<k> research: bot k-1 stands and fires: up 0.8 (t 2400-2520), down -0.8 (2520-2640),
+         * level (2640-2760) */
+        static int pk = -2; if (pk == -2) { const char *e = getenv("SPLAT_OFFBAT_PITCHTEST"); pk = e ? atoi(e) : 0; }
+        long long t = fr - o->first;
+        if (pk > 0 && o == &g_ob[pk - 1] && t >= 2340 && t < 2760) {
+            dx = dz = 0; b = BTN_ZR; fy = t < 2400 ? 0.0f : t < 2520 ? 0.8f : t < 2640 ? -0.8f : 0.0f; fx = o->goal[0] - p[0]; fz = o->goal[2] - p[2];
+            if (t % 30 == 0) printf("offbat_pitchtest: t %lld fr %lld fy %.1f%c", t, fr, fy, 10);
+            if (!(t & 3)) {      /* the player and its components (blocks whose [0] points back at it), 0x400 each */
+                static FILE *pf; static int comp[64], nc = -1;
+                if (nc < 0) { nc = 0; for (int k = 0; k + 8 <= PLAYER_SIZE && nc < 64; k += 8) { uint64_t v = *(const uint64_t *)(uintptr_t)(pl + k); MEMORY_BASIC_INFORMATION mi;
+                    if (v < 0x10000 || !VirtualQuery((void *)(uintptr_t)v, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
+                    if ((uintptr_t)mi.BaseAddress + mi.RegionSize < v + 0x400) continue;
+                    if (*(const uint64_t *)(uintptr_t)v == pl) comp[nc++] = k; } }
+                if (!pf) pf = fopen("logs\\run\\pitchscan.bin", "wb");
+                if (pf) { float hd[2] = {(float)t, fy}; int32_t n2 = nc; fwrite(hd, sizeof hd, 1, pf); fwrite(&n2, 4, 1, pf); fwrite((const void *)(uintptr_t)pl, 1, PLAYER_SIZE, pf);
+                    for (int c = 0; c < nc; c++) { int32_t off = comp[c]; fwrite(&off, 4, 1, pf); fwrite((const void *)(uintptr_t)*(const uint64_t *)(uintptr_t)(pl + comp[c]), 1, 0x400, pf); } fflush(pf); }
+            }
+        }
+    }
     const float *f = (const float *)(uintptr_t)(pl + PLAYER_FWD);
     float fl = sqrtf(f[0] * f[0] + f[2] * f[2]), ux = fl > 1e-3f ? f[0] / fl : 0, uz = fl > 1e-3f ? f[2] / fl : 1;
     float err = wrap_pi(atan2f(fx, fz) - atan2f(ux, uz));
     o->aim_err = err;
     float turn = clampf(err, -TURN_RATE, TURN_RATE), yaw = atan2f(ux, uz) + turn, nx = sinf(yaw), nz = cosf(yaw);
-    uint64_t aim = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
+    {   /* SPLAT_OFFBAT_UPTEST=<k> (with PERCH): bot k-1 is held 55-80 from the perch and 25+ below it, firing at the perched
+         * player (SPLAT_OFFBAT_UPTEST_FLAT=1: level, for comparison) */
+        static int uk = -2, flat; static float sp[3]; static int sp_ok;
+        if (uk == -2) { const char *e = getenv("SPLAT_OFFBAT_UPTEST"); uk = e ? atoi(e) : 0; flat = getenv("SPLAT_OFFBAT_UPTEST_FLAT") ? 1 : 0; }
+        if (uk > 0 && o == &g_ob[uk - 1] && g_perch_ok && fr - o->first >= 2400 && !is_down(pl)) {
+            if (!sp_ok) { float bd = 1e9f; for (int i = 0; i < nav_count(); i++) { float q[3]; nav_pos(i, q); float hx2 = q[0] - g_perch[0], hz2 = q[2] - g_perch[2], hd = sqrtf(hx2 * hx2 + hz2 * hz2);
+                              if (g_perch[1] - q[1] >= 25.0f && hd >= 55.0f && hd <= 80.0f && fabsf(hd - 65.0f) < bd) { bd = fabsf(hd - 65.0f); memcpy(sp, q, sizeof sp); sp_ok = 1; } }
+                          printf("offbat_uptest: spot %.0f %.0f %.0f ok %d%c", sp[0], sp[1], sp[2], sp_ok, 10); if (!sp_ok) sp_ok = -1; }
+            if (sp_ok > 0) {
+                static const int po[3] = {PLAYER_POS, 0x754, 0xeb0}; for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + po[k]); q[0] = sp[0]; q[1] = sp[1] + 1.0f; q[2] = sp[2]; }
+                fx = g_perch[0] - sp[0]; fz = g_perch[2] - sp[2]; float hd = sqrtf(fx * fx + fz * fz);
+                fy = flat ? 0.0f : pitch_to(g_perch[1] + 8.0f - sp[1], hd); dx = dz = 0; b = BTN_ZR;
+                if ((fr - o->first) % 60 == 0) printf("offbat_uptest: t %lld fy %.2f dy %.0f d %.0f%c", fr - o->first, fy, g_perch[1] - sp[1], hd, 10);
+            }
+        }
+    }
+    static int ryk = -2; if (ryk == -2) { const char *e = getenv("SPLAT_OFFBAT_RYTEST"); ryk = e ? atoi(e) : 0; }
+    int rytest = ryk > 0 && o == &g_ob[ryk - 1] && fr - o->first >= 2900 && fr - o->first < 3400;
+    if (rytest) { dx = dz = 0; b = BTN_ZR; }
+    if (rytest && fr - o->first == 2950 && getenv("SPLAT_OFFBAT_WATCHOFF")) {      /* who reads this player field while it fires */
+        uint64_t wo = strtoull(getenv("SPLAT_OFFBAT_WATCHOFF"), NULL, 16), wb = pl;
+        if (getenv("SPLAT_OFFBAT_WATCHAIM")) wb = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
+        rt_watch_arm(wb + wo, 4, 400); printf("offbat: watching +%llx%c", (unsigned long long)wo, 10);
+    }
+    uint64_t aim = rytest ? 0 : *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
     if (aim) { float *a = (float *)(uintptr_t)(aim + 0x284), h = sqrtf(1.0f - fy * fy); a[0] = nx * h; a[1] = fy; a[2] = nz * h; }
+    if (getenv("SPLAT_OFFBAT_CAMPITCH")) {      /* research: the hidden camera's pitch (angle from straight down; 0.96 .. 1.92 seen) */
+        float cp = 1.5707963f + asinf(clampf(fy, -0.99f, 0.99f)); cp = clampf(cp, 0.96f, 1.92f);
+        *(float *)(uintptr_t)(pl + 0x958) = cp; *(float *)(uintptr_t)(pl + 0xb54) = cp;
+    }
     /* left stick. The game reads it in a frame of its own (a camera-like yaw that does NOT follow the aim we write; it
      * lags and jumps now and then), so the frame is measured: every 8 frames, the way the bot really moved against the
      * stick it held gives the frame's yaw (world angle = yaw + atan2(-sx, sy)); smoothed. Until the first measurement,
@@ -573,6 +648,19 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         /* a few presses in a row (on, off, on ...): one single-frame press was often missed */
         if (fr < o->sp_pulse_until) { b &= ~(BTN_ZR | BTN_ZL); if (!(fr & 1)) b |= BTN_SPECIAL; }      /* hands off the triggers */
     }
+    {   /* SPLAT_OFFBAT_RYTEST=<k> research: bot k-1's right stick up (t 3000-3060) then down (3200-3260); its player
+         * object and aim component every 2 frames (t 2900-3400) -> logs\run\rytest.bin */
+        static int rk = -2; static FILE *rf; if (rk == -2) { const char *e = getenv("SPLAT_OFFBAT_RYTEST"); rk = e ? atoi(e) : 0; }
+        if (rk > 0 && o == &g_ob[rk - 1]) {
+            long long t = fr - o->first;
+            if (t >= 3000 && t < 3060) *ry = 1.0f; else if (t >= 3200 && t < 3260) *ry = -1.0f;
+            if (t >= 2900 && t < 3400 && !(t & 1)) {
+                if (!rf) rf = fopen("logs\\run\\rytest.bin", "wb");
+                uint64_t ac = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC); float hd[2] = {(float)t, *ry};
+                if (rf && ac) { fwrite(hd, sizeof hd, 1, rf); fwrite((const void *)(uintptr_t)pl, 1, PLAYER_SIZE, rf); fwrite((const void *)(uintptr_t)ac, 1, 0x400, rf); fflush(rf); }
+            }
+        }
+    }
     *btn = b;
     if (b & BTN_ZR) pm_paint(o->team, p, nx, nz);
     {   /* SPLAT_OFFBAT_TRACE=<k> (test aid): bot k (1-based in seen order) every 10 frames: position, wanted direction,
@@ -580,7 +668,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         static int tk = -2; if (tk == -2) { const char *e = getenv("SPLAT_OFFBAT_TRACE"); tk = e ? atoi(e) : 0; }
         if (tk > 0 && o == &g_ob[tk - 1] && fr % 10 == 0) {
             float w[3] = {0, 0, 0}; if (o->npath > 0) nav_pos(o->path[o->npath < 3 ? o->npath - 1 : 2], w);
-            if (o->enemy >= 0) printf("offbat_aim %lld: ey %.0f d %.0f fy %.2f mode %d%c", fr, o->dbg_ey, o->dbg_d, o->dbg_fy, o->mode, 10);
+            if (o->enemy >= 0) printf("offbat_aim %lld: ey %.0f d %.0f fy %.2f mode %d los %d zr %d en_local %d pos %.0f %.0f %.0f np %d%c", fr, o->dbg_ey, o->dbg_d, o->dbg_fy, o->mode, o->los, (b & BTN_ZR) != 0, g_ob[o->enemy].obj == g_local, p[0], p[1], p[2], o->npath, 10);
             printf("offbat_trace %lld: cam %.0f%s p %.1f %.1f %.1f want %.2f %.2f face %.2f %.2f stick %.2f %.2f m%d e%d np%d wp %.0f %.0f %.0f btn %x%c",
                    fr, o->cam * 57.2958f, o->cam_ok ? "" : "?", p[0], p[1], p[2], dx, dz, nx, nz, *lx, *ly, o->mode, o->enemy, o->npath, w[0], w[1], w[2], b, 10);
             const float *ac = aim ? (const float *)(uintptr_t)(aim + 0x120) : NULL; const float *pf = (const float *)(uintptr_t)(pl + 0x5d8);
@@ -765,6 +853,47 @@ known:;
         memcpy(o->last_p, p, sizeof o->last_p);
     }
     if (g_bots && pl == g_local && fr % 1800 == 0) nav_save();
+    if (pl == g_local) {   /* test runs: SPLAT_OFFBAT_EXIT_AT_END=1 quits once the match is over (every player down together for
+                            * 2 s after frame 9000: the end screen); SPLAT_OFFBAT_EXIT_FRAME=<n> quits at frame n */
+        static int ea = -1; static long long ef = -1, all_since;
+        if (ea < 0) { ea = getenv("SPLAT_OFFBAT_EXIT_AT_END") ? 1 : 0; const char *e = getenv("SPLAT_OFFBAT_EXIT_FRAME"); ef = e ? atoll(e) : 0; }
+        int quit = ef > 0 && fr >= ef;
+        if (ea && fr > 9000 && g_nob >= 2) {
+            int all = 1; for (int i = 0; i < g_nob && all; i++) if (fr - g_ob[i].last <= 5 && !is_down(g_ob[i].obj)) all = 0;
+            if (!all) all_since = 0; else if (!all_since) all_since = fr; else if (fr - all_since >= 120) quit = 1;
+        }
+        if (quit) { if (g_bots) nav_save(); printf("offbat: test run over at frame %lld, exiting%c", fr, 10); fflush(stdout); Sleep(100); ExitProcess(0); }
+    }
+    {   /* SPLAT_OFFBAT_PERCH=1 (test aid): from frame 1500 the local player is held on the highest walk-graph point within
+         * 400 of the map centre (Humpback: the middle hill) facing down at the field; its splats are counted (bots shooting up) */
+        static int on = -1; static float hp[3]; static int downs, was;
+        if (on < 0) on = getenv("SPLAT_OFFBAT_PERCH") ? 1 : 0;
+        if (on && pl == g_local && fr > 1500) {
+            if (on == 1) { float best = -1e9f, pr = getenv("SPLAT_OFFBAT_PERCH_R") ? (float)atof(getenv("SPLAT_OFFBAT_PERCH_R")) : 150.0f; for (int i = 0; i < nav_count(); i++) { float q[3]; nav_pos(i, q); if (q[0] * q[0] + q[2] * q[2] < pr * pr && q[1] > best) { best = q[1]; memcpy(hp, q, sizeof hp); } }
+                           on = 2; memcpy(g_perch, hp, sizeof hp); g_perch_ok = 1; printf("offbat_perch: at %.0f %.0f %.0f%c", hp[0], hp[1], hp[2], 10); }
+            if (getenv("SPLAT_OFFBAT_LSCAN") && !(fr & 3)) {      /* research: the perched player's object every 4 frames */
+                static FILE *lf; if (!lf) lf = fopen("logs\\run\\lscan.bin", "wb");
+                static int comp[96], nc = -1;      /* plus every pointed-to block of 0x400 that is readable */
+                if (nc < 0) { nc = 0; for (int k = 0; k + 8 <= PLAYER_SIZE && nc < 96; k += 8) { uint64_t v = *(const uint64_t *)(uintptr_t)(pl + k); MEMORY_BASIC_INFORMATION mi;
+                    if (v < 0x10000 || (v & 7) || !VirtualQuery((void *)(uintptr_t)v, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mi.Protect & (PAGE_READWRITE))) continue;
+                    if ((uintptr_t)mi.BaseAddress + mi.RegionSize < v + 0x400) continue;
+                    comp[nc++] = k; } printf("offbat_lscan: %d blocks%c", nc, 10); }
+                if (lf) { float hd[2] = {(float)fr, (float)is_down(pl)}; int32_t n2 = nc; fwrite(hd, sizeof hd, 1, lf); fwrite(&n2, 4, 1, lf); fwrite((const void *)(uintptr_t)pl, 1, PLAYER_SIZE, lf);
+                          for (int c = 0; c < nc; c++) { int32_t off = comp[c]; fwrite(&off, 4, 1, lf); fwrite((const void *)(uintptr_t)*(const uint64_t *)(uintptr_t)(pl + comp[c]), 1, 0x400, lf); } fflush(lf); }
+            }
+            int dn = is_down(pl);
+            if (dn && !was) { downs++; printf("offbat_perch: splatted #%d at frame %lld%c", downs, fr, 10); }
+            was = dn;
+            static int uk = -2; if (uk == -2) { const char *e = getenv("SPLAT_OFFBAT_UPTEST"); uk = e ? atoi(e) : 0; }
+            int tk = uk > 0 && uk - 1 < g_nob ? uk - 1 : -1;
+            if (tk < 0) { int lt = -1; float bd = 1e30f; for (int i = 0; i < g_nob; i++) if (g_ob[i].obj == pl) lt = g_ob[i].team;      /* else: the nearest enemy */
+                          for (int i = 0; i < g_nob; i++) { if (g_ob[i].obj == pl || g_ob[i].team == lt || fr - g_ob[i].last > 5 || is_down(g_ob[i].obj)) continue;
+                              const float *q = pos_of(g_ob[i].obj); float ddx = q[0] - hp[0], ddz = q[2] - hp[2], dd = ddx * ddx + ddz * ddz; if (dd < bd) { bd = dd; tk = i; } } }
+            if (tk >= 0) { uint64_t aimc = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC); const float *bq = pos_of(g_ob[tk].obj);
+                if (aimc) { float v[3] = {bq[0] - hp[0], bq[1] - hp[1] - 10.0f, bq[2] - hp[2]}, l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) + 1e-6f; float *a = (float *)(uintptr_t)(aimc + 0x284); a[0] = v[0] / l; a[1] = v[1] / l; a[2] = v[2] / l; } }
+            if (!dn) { static const int po[3] = {PLAYER_POS, 0x754, 0xeb0}; for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + po[k]); q[0] = hp[0]; q[1] = hp[1] + 2.0f; q[2] = hp[2]; } }
+        }
+    }
     {   /* SPLAT_OFFBAT_VIEW=<k> (test aid): the local player is put behind bot k (1-based in seen order) every frame, so the
          * camera, which follows the local player, shows that bot */
         static int vk0 = -2; if (vk0 == -2) { const char *e = getenv("SPLAT_OFFBAT_VIEW"); vk0 = e ? atoi(e) : 0; }
@@ -775,9 +904,19 @@ known:;
             static const int offs[3] = {PLAYER_POS, 0x754, 0xeb0};
             /* over the shoulder: 55 behind, 22 up, looking the way the bot aims (its pitch too, a bit down) */
             float hl = sqrtf(bf[0] * bf[0] + bf[2] * bf[2]) + 1e-6f, hx = bf[0] / hl, hz = bf[2] / hl;
-            for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + offs[k]); q[0] = bp[0] - hx * 55.0f; q[1] = bp[1] + 22.0f; q[2] = bp[2] - hz * 55.0f; }
+            static int high = -1; if (high < 0) high = getenv("SPLAT_OFFBAT_VIEWHIGH") ? 1 : 0;
+            static int side = -1; if (side < 0) side = getenv("SPLAT_OFFBAT_VIEWSIDE") ? 1 : 0;
+            float back = high ? 90.0f : 55.0f, up = high ? 60.0f : 22.0f;
+            if (side) {      /* research: from its side, 110 away, looking at it (shot arcs cross the picture) */
+                for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + offs[k]); q[0] = bp[0] + hz * 110.0f; q[1] = bp[1] + 10.0f; q[2] = bp[2] - hx * 110.0f; }
+                uint64_t aim2 = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
+                if (aim2) { float *a = (float *)(uintptr_t)(aim2 + 0x284); float v[3] = {-hz, -0.05f, hx}, l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); a[0] = v[0] / l; a[1] = v[1] / l; a[2] = v[2] / l; }
+                goto view_done;
+            }
+            for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + offs[k]); q[0] = bp[0] - hx * back; q[1] = bp[1] + up; q[2] = bp[2] - hz * back; }
             uint64_t aim = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
-            if (aim) { float v[3] = {hx, bf[1] - 0.25f, hz}, l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); float *a = (float *)(uintptr_t)(aim + 0x284); a[0] = v[0] / l; a[1] = v[1] / l; a[2] = v[2] / l; }
+            if (aim) { float v[3] = {hx, high ? -0.67f : bf[1] - 0.25f, hz}, l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); float *a = (float *)(uintptr_t)(aim + 0x284); a[0] = v[0] / l; a[1] = v[1] / l; a[2] = v[2] / l; }
+            view_done:;
         }
     }
     if (g_test) { void hid_force_pad(int on, int lx, int ly, uint64_t buttons); static int on; if (fr >= g_test && !on) { on = 1; hid_force_pad(1, 0, 30000, 0); } }
@@ -795,7 +934,7 @@ known:;
             for (int t = 0; t < d.npath; t++) nav_pos(o2->path[t], d.path[t]);
             d.ntrail = o2->ntrail < 16 ? o2->ntrail : 16; memcpy(d.trail, o2->trail, sizeof d.trail);
             if (!d.local) o2->mode_frames[o2->enemy >= 0 ? 9 : (o2->mode >= 0 && o2->mode < 9 ? o2->mode : 0)]++;
-            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb; d.blk_run = o2->blk_run; d.blk_frames = o2->blk_frames; d.brain_frames = o2->brain_frames; d.down = is_down(pl); d.deaths = o2->deaths; d.down_frames = o2->down_frames; d.regoals = o2->n_regoal;
+            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb; d.blk_run = o2->blk_run; d.blk_frames = o2->blk_frames; d.brain_frames = o2->brain_frames; d.down = is_down(pl); d.deaths = o2->deaths; d.down_frames = o2->down_frames; d.regoals = o2->n_regoal; d.reroutes = o2->n_reroute; d.nolos = o2->n_nolos;
             g_obd[k] = d; if (g_nob > g_obd_n || g_nob < g_obd_n) g_obd_n = g_nob < OBD_MAX ? g_nob : OBD_MAX; g_obd_frame = fr;
         }
     }

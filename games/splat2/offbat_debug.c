@@ -28,7 +28,7 @@ static float *g_nodes; static unsigned char *g_noink; static int g_nn, g_nn_src;
 static float g_minx, g_maxx, g_minz, g_maxz, g_miny, g_maxy, g_scale, g_ox, g_oz;
 static int g_show_paint = 1, g_show_nodes = 1, g_show_trails = 1, g_show_cones = 1, g_show_height = 0;
 #define MAP_W 640
-#define PANEL_W 380
+#define PANEL_W 500
 #define WIN_H 900
 
 static void copy_nodes(void) {
@@ -151,6 +151,8 @@ static void draw(HDC dc, int w, int h) {
         long long alive = d.brain_frames > 0 ? d.brain_frames : 1;      /* counted only while up */
         snprintf(s, sizeof s, "   BLOCKED %2lld%%%s dead %lld esc %lld new-goal %lld ret %lld clb %lld", d.blk_frames * 100 / alive,
                  d.down ? " (DOWN)" : d.blk_run ? " (now) " : "       ", d.deaths, d.escapes, d.regoals, d.retreats, d.climbs);
+        text(dc, px, py, RGB(190, 190, 190), s); py += 16;
+        snprintf(s, sizeof s, "   wall-reroutes %lld   fighting with no clear shot %lld%%", d.reroutes, d.nolos * 100 / alive);
         text(dc, px, py, RGB(190, 190, 190), s); py += 16;
         /* time per mode */
         long long tot = 0; for (int m = 0; m < OBD_MODES; m++) tot += d.mode_frames[m];

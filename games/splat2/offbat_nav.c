@@ -143,6 +143,15 @@ int nav_node_at(const float *p) {      /* the node of this cell, else a known ne
     ReleaseSRWLockShared(&g_lock);
     return i;
 }
+int nav_floor_in(const float *p, float lo, float hi) {      /* a known floor in p's own column with lo < y < hi */
+    if (!g_n) return 0;
+    int cx, cz, cy; cell_of(p, &cx, &cz, &cy);
+    int a = (int)floorf(lo / NAV_LAYER), b = (int)floorf(hi / NAV_LAYER), hit = 0;
+    AcquireSRWLockShared(&g_lock);
+    for (int y = a; y <= b && !hit; y++) { int i = find(cx, cz, y); if (i >= 0 && g_n[i].p[1] > lo && g_n[i].p[1] < hi) hit = 1; }
+    ReleaseSRWLockShared(&g_lock);
+    return hit;
+}
 int nav_ink(int i) { return g_n && i >= 0 && i < g_nn && !g_n[i].noink; }
 int nav_climb(int a, int b) {
     if (!g_n || a < 0 || a >= g_nn) return 0;
