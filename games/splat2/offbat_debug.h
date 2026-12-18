@@ -12,7 +12,7 @@ typedef struct {
     uint32_t btn;
     long long frames, mode_frames[OBD_MODES], escapes, retreats, climbs;
     int blk_run; long long blk_frames, brain_frames;
-    long long reroutes, nolos;      /* walked into a wall: way forgotten, planned again; fight frames with no clear shot */
+    long long reroutes, nolos, nearm, mid;      /* near: a teammate within 60; mid: in the middle third of the map */
     int down; long long deaths, down_frames, regoals;      /* down = splatted (or intro / end) */      /* blocked: pushes the stick, hardly moves */
 } ObDbg;
 

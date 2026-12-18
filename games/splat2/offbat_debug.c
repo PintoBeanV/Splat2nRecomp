@@ -62,6 +62,7 @@ static int pm_cell(float v) { int i = (int)floorf(v / 32.0f) + 32; return i < 0 
 static void line(HDC dc, int x0, int y0, int x1, int y1) { MoveToEx(dc, x0, y0, NULL); LineTo(dc, x1, y1); }
 static void text(HDC dc, int x, int y, COLORREF c, const char *s) { SetTextColor(dc, c); TextOutA(dc, x, y, s, (int)strlen(s)); }
 
+static int g_force_shot; static long long g_flag_frame; static ULONGLONG g_flag_shown;
 static void draw(HDC dc, int w, int h) {
     HBRUSH bg = CreateSolidBrush(RGB(18, 18, 24)); RECT all = {0, 0, w, h}; FillRect(dc, &all, bg); DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT);
@@ -135,6 +136,9 @@ static void draw(HDC dc, int w, int h) {
     int px = MAP_W + 10, py = 10;
     snprintf(s, sizeof s, "frame %lld   following: %s", g_obd_frame, g_obd_follow >= 0 ? "bot" : "you"); text(dc, px, py, RGB(255, 255, 255), s); py += 18;
     text(dc, px, py, RGB(150, 150, 160), "click a bot / 1-8: camera follows it; 0/Esc: you"); py += 16;
+    if (GetTickCount64() < g_flag_shown) { char fl[96]; snprintf(fl, sizeof fl, "F9: saved the last 10 s (botflag_%lld)", g_flag_frame); text(dc, px, py, RGB(120, 255, 120), fl); }
+    else text(dc, px, py, RGB(255, 220, 120), "F9 (also while playing): something looks wrong? saves the last 10 s");
+    py += 16;
     text(dc, px, py, RGB(150, 150, 160), "P paint  N ground  T trails  C cones  H heights"); py += 16;
     text(dc, px, py, RGB(150, 150, 160), "dot circle = enemy notice radius (200)"); py += 16;
     text(dc, px, py, RGB(150, 150, 160), "white aim line = firing; ring body = swimming"); py += 16;
@@ -152,7 +156,7 @@ static void draw(HDC dc, int w, int h) {
         snprintf(s, sizeof s, "   BLOCKED %2lld%%%s dead %lld esc %lld new-goal %lld ret %lld clb %lld", d.blk_frames * 100 / alive,
                  d.down ? " (DOWN)" : d.blk_run ? " (now) " : "       ", d.deaths, d.escapes, d.regoals, d.retreats, d.climbs);
         text(dc, px, py, RGB(190, 190, 190), s); py += 16;
-        snprintf(s, sizeof s, "   wall-reroutes %lld   fighting with no clear shot %lld%%", d.reroutes, d.nolos * 100 / alive);
+        snprintf(s, sizeof s, "   wall-reroutes %lld  no clear shot %lld%%  in middle %lld%%  near mate %lld%%", d.reroutes, d.nolos * 100 / alive, d.mid * 100 / alive, d.nearm * 100 / alive);
         text(dc, px, py, RGB(190, 190, 190), s); py += 16;
         /* time per mode */
         long long tot = 0; for (int m = 0; m < OBD_MODES; m++) tot += d.mode_frames[m];
@@ -168,21 +172,52 @@ static void draw(HDC dc, int w, int h) {
 static void save_bmp(HDC mem, HBITMAP bm, int w, int h) {
     static int every = -1; static ULONGLONG next;
     if (every < 0) { const char *e = getenv("SPLAT_OFFBAT_DEBUG_SHOT"); every = e ? atoi(e) : 0; }
-    if (!every || !g_nn || GetTickCount64() < next) return;
-    next = GetTickCount64() + (ULONGLONG)every * 1000;
+    int force = g_force_shot; g_force_shot = 0;
+    if (!force && (!every || !g_nn || GetTickCount64() < next)) return;
+    if (!force) next = GetTickCount64() + (ULONGLONG)every * 1000;
     BITMAPINFO bi = {0}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = h;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 24; bi.bmiHeader.biCompression = BI_RGB;
     int stride = (w * 3 + 3) & ~3; unsigned char *px = malloc((size_t)stride * h); if (!px) return;
     GetDIBits(mem, bm, 0, (UINT)h, px, &bi, DIB_RGB_COLORS);
-    char fn[128]; snprintf(fn, sizeof fn, "logs\\botdebug_%lld.bmp", g_obd_frame); FILE *f = fopen(fn, "wb");
+    char fn[128]; snprintf(fn, sizeof fn, force ? "logs\\botflag_%lld.bmp" : "logs\\botdebug_%lld.bmp", force ? g_flag_frame : g_obd_frame); FILE *f = fopen(fn, "wb");
     if (f) { BITMAPFILEHEADER fh = {0}; fh.bfType = 0x4D42; fh.bfOffBits = sizeof fh + sizeof bi.bmiHeader; fh.bfSize = fh.bfOffBits + (DWORD)(stride * h);
              fwrite(&fh, sizeof fh, 1, f); fwrite(&bi.bmiHeader, sizeof bi.bmiHeader, 1, f); fwrite(px, 1, (size_t)stride * h, f); fclose(f); }
     free(px);
 }
 
+/* F9 (anywhere, also while playing in the game window): save what every bot did over the last 10 s to
+ * logs\botflag_<frame>.txt plus the map picture logs\botflag_<frame>.bmp, for Claude to look at */
+#define RING 150
+static ObDbg g_ring[RING][OBD_MAX]; static long long g_ring_fr[RING]; static int g_ring_n[RING], g_ring_at;
+static const char *const k_mname[] = {"paint", "swim", "climb-ink", "climb-swim", "ESCAPE", "refill", "spin", "detail", "retreat"};
+static void flag_write(void) {
+    char fn[128]; snprintf(fn, sizeof fn, "logs\\botflag_%lld.txt", g_flag_frame); FILE *f = fopen(fn, "w"); if (!f) return;
+    fprintf(f, "# F9 flag at frame %lld: every bot over the last 10 s (15 samples a second)\n"
+               "# frame bot team mode fight enemy x y z | aim-yaw-deg pitch-deg | ZR ZL | ink | goal x z | path-len blocked down\n", g_flag_frame);
+    for (int k = 0; k < RING; k++) {
+        int s = (g_ring_at + k) % RING; if (!g_ring_fr[s]) continue;
+        for (int b = 0; b < g_ring_n[s] && b < OBD_MAX; b++) {
+            const ObDbg *d = &g_ring[s][b]; if (!d->valid) continue;
+            float pitch = asinf(d->f[1] < -1 ? -1 : d->f[1] > 1 ? 1 : d->f[1]) * 57.3f, yaw = atan2f(d->f[0], d->f[2]) * 57.3f;
+            fprintf(f, "%lld %d%s %d %s %d %d %.0f %.0f %.0f | %.0f %+.0f | %d %d | %.0f%% | %.0f %.0f | %d %d %d\n", g_ring_fr[s], b + 1, d->local ? "(you)" : "",
+                    d->team, d->local ? "-" : k_mname[d->mode >= 0 && d->mode < 9 ? d->mode : 0], d->fighting, d->enemy + 1, d->p[0], d->p[1], d->p[2], yaw, pitch,
+                    (d->btn & 0x20) != 0, (d->btn & 0x4) != 0, d->ink * 100, d->goal[0], d->goal[2], d->npath, d->blk_run, d->down);
+        }
+    }
+    fclose(f);
+}
 static LRESULT CALLBACK wndproc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
-    case WM_TIMER: InvalidateRect(hw, NULL, FALSE); return 0;
+    case WM_TIMER: {
+        if (g_obd_frame != g_ring_fr[(g_ring_at + RING - 1) % RING]) {      /* keep the last 10 s */
+            memcpy(g_ring[g_ring_at], g_obd, sizeof g_obd); g_ring_fr[g_ring_at] = g_obd_frame; g_ring_n[g_ring_at] = g_obd_n; g_ring_at = (g_ring_at + 1) % RING;
+        }
+        static int was; static long long fake = -1; if (fake < 0) { const char *e = getenv("SPLAT_OFFBAT_FLAG_AT"); fake = e ? atoll(e) : 0; }      /* test: F9 at that frame */
+        int dn = (GetAsyncKeyState(VK_F9) & 0x8000) != 0; if (fake > 0 && g_obd_frame >= fake) { dn = 1; fake = 0; }
+        if (dn && !was) { g_flag_frame = g_obd_frame; flag_write(); g_force_shot = 1; g_flag_shown = GetTickCount64() + 2500; MessageBeep(MB_OK); }
+        was = dn;
+        InvalidateRect(hw, NULL, FALSE); return 0;
+    }
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(hw, &ps); RECT r; GetClientRect(hw, &r);

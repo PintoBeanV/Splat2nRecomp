@@ -84,7 +84,7 @@ typedef struct {
     int ring[8]; float ring_y[8]; int nring; float last_p[3];      /* its last sampled nodes (fall detection) */
     int goal_node, path[8], npath; long long path_at; int via_a, via_b; int explore;
     long long n_esc, n_ret, n_clb, mode_frames[OBD_MODES];      /* debug window counters */
-    float last_stick, mv[2], blk_p[3]; long long cam_upd; int was_down, still_n; long long deaths, down_frames, n_regoal; int blk_run, los; long long corner_until, n_reroute; long long n_nolos; long long blk_frames, brain_frames, fight_since, fight_cool;
+    float last_stick, mv[2], blk_p[3]; long long cam_upd; int was_down, still_n; long long deaths, down_frames, n_regoal; int blk_run, los; long long n_near, n_mid; long long corner_until, n_reroute; long long n_nolos; long long blk_frames, brain_frames, fight_since, fight_cool;
 } Ob;
 static Ob g_ob[OB_MAX];
 static volatile LONG g_climbs, g_climbs_up, g_details;      /* diag counters */
@@ -208,6 +208,21 @@ static float pitch_to(float dy, float d) {
     return sinf(a);
 }
 
+static float crowd(const Ob *o, const float *q, long long fr) {      /* 1 per teammate (or its goal) within 140 of q */
+    float c = 0;
+    for (int i = 0; i < g_nob; i++) {
+        const Ob *m = &g_ob[i]; if (m == o || m->team != o->team || fr - m->last > 5) continue;
+        const float *mp = pos_of(m->obj); float dx = mp[0] - q[0], dz = mp[2] - q[2];
+        if (dx * dx + dz * dz < 140.0f * 140.0f) c += 1.0f;
+        if (m->obj != g_local) { dx = m->goal[0] - q[0]; dz = m->goal[2] - q[2]; if (dx * dx + dz * dz < 140.0f * 140.0f) c += 1.0f; }
+    }
+    return c;
+}
+static int pick_spread(Ob *o, const Side *sd, long long fr) {      /* a few tries in the area: the least crowded one */
+    int best = -1; float bc = 1e9f;
+    for (int k = 0; k < 5; k++) { int c = nav_random(&o->rng, in_play, (void *)sd); if (c < 0) continue; float q[3]; nav_pos(c, q); float cr = crowd(o, q, fr) + frand(o) * 0.5f; if (cr < bc) { bc = cr; best = c; } }
+    return best;
+}
 static void new_goal(Ob *o, const float *p, const float *home, const float *away, long long fr) {
     float ax = away[0] - home[0], az = away[2] - home[2];
     Side sd = {{home[0], home[1], home[2]}, ax, az, ax * ax + az * az + 1e-3f, 0.1f, 0.7f, -1e9f, 1e9f};
@@ -215,8 +230,8 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
     int lane = 0, mates = 0;
     for (int i = 0; i < g_nob; i++) if (g_ob[i].team == o->team && g_ob[i].obj != g_local) { if (&g_ob[i] < o) lane++; mates++; }
     Side wide = sd;
-    if (mates >= 2 && frand(o) < 0.75f) {
-        if (mates == 2) { if (lane == 0) sd.lmax = 30.0f; else sd.lmin = -30.0f; }
+    if (mates >= 2 && frand(o) < 0.85f) {
+        if (mates == 2) { if (lane == 0) sd.lmax = -20.0f; else sd.lmin = 20.0f; }
         else { if (lane == 0) sd.lmax = -60.0f; else if (lane == mates - 1) sd.lmin = 60.0f; else { sd.lmin = -120.0f; sd.lmax = 120.0f; } }
     }
     float tp = ((p[0] - home[0]) * ax + (p[2] - home[2]) * az) / sd.len2;      /* where it is now */
@@ -238,19 +253,19 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
                 if (dx * dx + dz * dz < bd) bq = NULL;
             }
             if (bq) g = nav_node_at(bq);
-        } else if (o->stuck < 2 && r < 0.40f) {      /* the contested middle */
-            Side m = sd; m.tmin = 0.35f; m.tmax = 0.65f; g = nav_random(&o->rng, in_play, &m);
+        } else if (o->stuck < 2 && r < 0.55f) {      /* the contested middle */
+            Side m = sd; m.tmin = 0.35f; m.tmax = 0.65f; g = pick_spread(o, &m, fr);
         }
         long long age = fr - o->first;
-        if (g < 0 && o->stuck < 2 && age < 1200 && !(mates >= 3 && lane == mates - 1)) {      /* opening: push the middle */
-            Side m = sd; m.tmin = 0.35f; m.tmax = 0.6f; g = nav_random(&o->rng, in_play, &m);
+        if (g < 0 && o->stuck < 2 && age < 1800) {      /* opening: push the middle */
+            Side m = sd; m.tmin = 0.35f; m.tmax = 0.6f; g = pick_spread(o, &m, fr);
         }
         if (g < 0) {      /* utility: the best of a few reachable spots: unpainted (or the enemy's) near, over far */
             float bs = -1e9f; int late = age > 9000;
             for (int k = 0; k < (late ? 16 : 10); k++) {
                 int c = nav_random(&o->rng, in_play, &sd); if (c < 0) continue;
                 float q[3]; nav_pos(c, q); float ddx = q[0] - p[0], ddz = q[2] - p[2];
-                float sc = (0.4f * pm_want(o->team, q) + 0.6f * pm_want_area(o->team, q)) * (nav_ink(c) ? 1.0f : 0.1f) * (late ? 3.0f : 1.5f) - sqrtf(ddx * ddx + ddz * ddz) / 400.0f + frand(o) * 0.3f;
+                float sc = (0.4f * pm_want(o->team, q) + 0.6f * pm_want_area(o->team, q)) * (nav_ink(c) ? 1.0f : 0.1f) * (late ? 3.0f : 1.5f) - sqrtf(ddx * ddx + ddz * ddz) / 400.0f + frand(o) * 0.3f - 0.6f * crowd(o, q, fr);
                 if (sc > bs) { bs = sc; g = c; }
             }
         }
@@ -305,6 +320,10 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     if (!is_down(pl)) {   /* blocked: it pushes the stick but hardly moves (over 8 frames: < 2 units). Counted for the debug window and used
          * below (fights: other side, then escape) */
         o->brain_frames++;
+        for (int i = 0; i < g_nob; i++) { const Ob *m = &g_ob[i]; if (m == o || m->team != o->team || fr - m->last > 5 || is_down(m->obj)) continue;      /* grouping */
+            const float *mp = pos_of(m->obj); float mx = mp[0] - p[0], mz = mp[2] - p[2]; if (mx * mx + mz * mz < 60.0f * 60.0f) { o->n_near++; break; } }
+        { float hx = p[0] - o->p0[0], hz = p[2] - o->p0[2]; if (o->p0[0] * o->p0[0] + o->p0[2] * o->p0[2] > 1.0f) {      /* in the middle third of home..centre..enemy base */
+            float t = (hx * -o->p0[0] + hz * -o->p0[2]) / (2.0f * (o->p0[0] * o->p0[0] + o->p0[2] * o->p0[2])); if (t > 0.33f && t < 0.67f) o->n_mid++; } }
         if (fr % 8 == 0) {
             float bx2 = p[0] - o->blk_p[0], bz2 = p[2] - o->blk_p[2];
             if (o->last_stick > 0.5f && bx2 * bx2 + bz2 * bz2 < 2.0f * 2.0f && o->mode != M_CLIMB_INK && o->mode != M_SPIN &&
@@ -401,6 +420,12 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             if (fabsf(q[1] - p[1]) >= 120) continue;
             float dd = sqrtf(d) + 1e-6f, front = (dx * ff[0] + dz * ff[2]) / (dd * fl2);
             float lim = cool ? 70.0f : i == o->last_enemy ? 220.0f : front > 0.5f ? 200.0f : 120.0f;
+            if (d > 100.0f * 100.0f) {      /* a nearer teammate is on it already: leave it (no pack) */
+                int taken = 0;
+                for (int j = 0; j < g_nob && !taken; j++) { const Ob *m = &g_ob[j]; if (m == o || m->team != o->team || m->enemy != i || fr - m->last > 5) continue;
+                    const float *mp = pos_of(m->obj); float mx = q[0] - mp[0], mz = q[2] - mp[2]; if (mx * mx + mz * mz < d) taken = 1; }
+                if (taken) continue;
+            }
             if (d < lim * lim && d < best) { best = d; ex = dx; ey = q[1] - p[1]; ez = dz; o->enemy = i; }
         }
         if (o->enemy < 0) o->fight_since = 0;
@@ -491,12 +516,14 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         if (o->blk_run >= 56) { o->blk_run = 0; o->fight_cool = fr + 120; start_escape(o, p, fr); }      /* still: get out */
         float eq[3] = {p[0] + ex, p[1] + ey, p[2] + ez};
         int los = (fr & 3) ? o->los : (o->los = los_clear(p, eq));
-        if (!los || d > 110.0f) o->fnav_until = fr + 20;      /* nothing to hit from here: get there (up the ramp) */
+        int above = ey > 10.0f && d < 130.0f;      /* on a ledge over it: spray up at it like a player, back off for an angle */
+        if ((!los && !above) || d > 110.0f) o->fnav_until = fr + 20;      /* nothing to hit from here: get there (up the ramp) */
         if (d > 80.0f || fr < o->fnav_until) { dx = wx - p[0]; dz = wz - p[2]; }
         else if (d > 40.0f) { float s = (float)o->fside; dx = -ez * s + ex * 0.2f; dz = ex * s + ez * 0.2f; }
         else { int k = o->ntrail > 2 ? 2 : o->ntrail - 1; const float *t = o->trail[(o->ntrail - 1 - (k > 0 ? k : 0)) & 15];
                dx = t[0] - p[0]; dz = t[2] - p[2]; if (dx * dx + dz * dz < 4.0f) { dx = -ex; dz = -ez; } }
-        if (fr >= o->react_until && los && d <= 110.0f) b |= BTN_ZR;
+        if (above && !los && d < 70.0f) { dx = -ex; dz = -ez; }      /* right under the edge: step back */
+        if (fr >= o->react_until && (los || above) && d <= 110.0f) b |= BTN_ZR;
         else if (!los || d > 110.0f) {      /* on the way: paint the ground ahead instead of the wall in between */
             o->n_nolos += !los; if (ink > 0.35f && (dx != 0 || dz != 0)) { fx = dx; fz = dz; fy = -0.35f; b |= BTN_ZR; }
         }
@@ -934,7 +961,7 @@ known:;
             for (int t = 0; t < d.npath; t++) nav_pos(o2->path[t], d.path[t]);
             d.ntrail = o2->ntrail < 16 ? o2->ntrail : 16; memcpy(d.trail, o2->trail, sizeof d.trail);
             if (!d.local) o2->mode_frames[o2->enemy >= 0 ? 9 : (o2->mode >= 0 && o2->mode < 9 ? o2->mode : 0)]++;
-            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb; d.blk_run = o2->blk_run; d.blk_frames = o2->blk_frames; d.brain_frames = o2->brain_frames; d.down = is_down(pl); d.deaths = o2->deaths; d.down_frames = o2->down_frames; d.regoals = o2->n_regoal; d.reroutes = o2->n_reroute; d.nolos = o2->n_nolos;
+            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb; d.blk_run = o2->blk_run; d.blk_frames = o2->blk_frames; d.brain_frames = o2->brain_frames; d.down = is_down(pl); d.deaths = o2->deaths; d.down_frames = o2->down_frames; d.regoals = o2->n_regoal; d.reroutes = o2->n_reroute; d.nolos = o2->n_nolos; d.nearm = o2->n_near; d.mid = o2->n_mid;
             g_obd[k] = d; if (g_nob > g_obd_n || g_nob < g_obd_n) g_obd_n = g_nob < OBD_MAX ? g_nob : OBD_MAX; g_obd_frame = fr;
         }
     }
