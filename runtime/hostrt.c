@@ -630,14 +630,25 @@ static volatile LONG g_w_left;
 static __declspec(thread) uint64_t t_w_addr;      /* 0: no step pending; 1: unlogged write; else the logged address */
 static __declspec(thread) char t_w_msg[400];
 static int g_w_nz;                                 /* SPLAT_WATCH_NZ=1: log only writes that leave a non-zero word */
+/* SPLAT_WATCH_READ=1: reads too (pages no-access), each reading guest function logged once; SPLAT_WATCH_MASK=<hex>:
+ * log only while the accessed word has one of those bits set */
+static int g_w_read; static uint32_t g_w_mask; static DWORD g_w_prot = PAGE_READONLY;
+static uint64_t g_w_fns[128]; static volatile LONG g_w_nfns;
 static void watch_protect(DWORD prot) { DWORD old; VirtualProtect((void *)(uintptr_t)g_w_plo, (size_t)(g_w_phi - g_w_plo), prot, &old); }
 static LONG WINAPI watch_veh(EXCEPTION_POINTERS *ep) {
     const EXCEPTION_RECORD *r = ep->ExceptionRecord;
-    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->ExceptionInformation[0] == 1 && g_w_phi) {
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && (r->ExceptionInformation[0] == 1 || (g_w_read && r->ExceptionInformation[0] == 0)) && g_w_phi) {
         uint64_t a = (uint64_t)r->ExceptionInformation[1];
         if (a < g_w_plo || a >= g_w_phi) return EXCEPTION_CONTINUE_SEARCH;
         watch_protect(PAGE_READWRITE);
-        if (a >= g_w_lo && a < g_w_hi && g_w_left > 0) {
+        int log_it = a >= g_w_lo && a < g_w_hi && g_w_left > 0;
+        if (log_it && g_w_mask && !(*(volatile uint32_t *)(uintptr_t)(a & ~3ULL) & g_w_mask)) log_it = 0;
+        if (log_it && g_w_read) {      /* reads: each guest function once */
+            uint64_t g = guest_function_of((uint64_t)ep->ContextRecord->Rip); LONG n = g_w_nfns;
+            for (LONG k = 0; k < n && log_it; k++) if (g_w_fns[k] == g) log_it = 0;
+            if (log_it && n < 128) { g_w_fns[n] = g; g_w_nfns = n + 1; }
+        }
+        if (log_it) {
             uint64_t rip = (uint64_t)ep->ContextRecord->Rip, *sp = (uint64_t *)(uintptr_t)ep->ContextRecord->Rsp, seen[8]; int ns = 0;
             char st[256]; int o = 0;
             MEMORY_BASIC_INFORMATION mi; int lim = 4096;       /* stay inside the stack's region (run 26 read past its end) */
@@ -651,7 +662,7 @@ static LONG WINAPI watch_veh(EXCEPTION_POINTERS *ep) {
                 for (int k = 0; k < ns; k++) dup |= seen[k] == g;
                 if (!dup) { seen[ns++] = g; o += snprintf(st + o, sizeof st - (size_t)o, " %llx", (unsigned long long)g); }
             }
-            snprintf(t_w_msg, sizeof t_w_msg, "write +0x%llx by guest fn %llx (host rip %llx), stack fns:%s", (unsigned long long)(a - g_w_lo),
+            snprintf(t_w_msg, sizeof t_w_msg, "%s +0x%llx by guest fn %llx (host rip %llx), stack fns:%s", r->ExceptionInformation[0] ? "write" : "read", (unsigned long long)(a - g_w_lo),
                    (unsigned long long)guest_function_of(rip), (unsigned long long)rip, ns ? st : " -");
             t_w_addr = a;
         } else t_w_addr = 1;
@@ -661,13 +672,13 @@ static LONG WINAPI watch_veh(EXCEPTION_POINTERS *ep) {
     if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_w_addr) {
         if (t_w_addr > 1) {
             uint32_t v = *(volatile uint32_t *)(uintptr_t)(t_w_addr & ~3ULL); float f; memcpy(&f, &v, 4);
-            if (g_w_nz && !v) { t_w_addr = 0; watch_protect(PAGE_READONLY); return EXCEPTION_CONTINUE_EXECUTION; }
+            if (g_w_nz && !v) { t_w_addr = 0; watch_protect(g_w_prot); return EXCEPTION_CONTINUE_EXECUTION; }
             rt_log("watch", "%s", t_w_msg);
             rt_log("watch", "  -> word +0x%llx now %08x (%g)", (unsigned long long)((t_w_addr & ~3ULL) - g_w_lo), v, f);
             if (InterlockedDecrement(&g_w_left) <= 0) { g_w_phi = 0; rt_log("watch", "watch done"); t_w_addr = 0; return EXCEPTION_CONTINUE_EXECUTION; }
         }
         t_w_addr = 0;
-        watch_protect(PAGE_READONLY);
+        watch_protect(g_w_prot);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -675,11 +686,13 @@ static LONG WINAPI watch_veh(EXCEPTION_POINTERS *ep) {
 void rt_watch_arm(uint64_t addr, uint64_t len, int hits) {
     static int added;
     if (g_w_phi || !addr || !len) return;
-    if (!added) { AddVectoredExceptionHandler(1, watch_veh); added = 1; g_w_nz = getenv("SPLAT_WATCH_NZ") && atoi(getenv("SPLAT_WATCH_NZ")); }
+    if (!added) { AddVectoredExceptionHandler(1, watch_veh); added = 1; g_w_nz = getenv("SPLAT_WATCH_NZ") && atoi(getenv("SPLAT_WATCH_NZ"));
+                  g_w_read = getenv("SPLAT_WATCH_READ") && atoi(getenv("SPLAT_WATCH_READ")); if (g_w_read) g_w_prot = PAGE_NOACCESS;
+                  if (getenv("SPLAT_WATCH_MASK")) g_w_mask = (uint32_t)strtoul(getenv("SPLAT_WATCH_MASK"), NULL, 16); }
     g_w_lo = addr; g_w_hi = addr + len; g_w_left = hits;
     g_w_plo = addr & ~0xfffULL; g_w_phi = (addr + len + 0xfff) & ~0xfffULL;
     rt_log("watch", "armed: %llx + 0x%llx, %d hits", (unsigned long long)addr, (unsigned long long)len, hits);
-    watch_protect(PAGE_READONLY);
+    watch_protect(g_w_prot);
 }
 
 void runtime_init(const RtConfig *cfg) {
