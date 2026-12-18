@@ -80,7 +80,9 @@ static const float *pos_of(uint64_t pl) { return (const float *)(uintptr_t)(pl +
 static float ink_of(uint64_t pl) {      /* 0..1, -1 = unknown */
     uint64_t t = *(volatile uint64_t *)(uintptr_t)(pl + PLAYER_INK);
     if (!t || *(volatile uint64_t *)(uintptr_t)t != pl) return -1;
-    return *(volatile float *)(uintptr_t)(t + 52);
+    /* +52 and +60 are both 0..1, but in fights +52 stops at 0.32 while +60 goes on down to 0: the lower one is the ink */
+    float a = *(volatile float *)(uintptr_t)(t + 52), b = *(volatile float *)(uintptr_t)(t + 60);
+    return a < b ? a : b;
 }
 static uint64_t ctrl_state(void) {
     uint64_t p = *(volatile uint64_t *)(uintptr_t)CTRL_G; if (!p) return 0;
@@ -138,7 +140,7 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
     o->explore = nav_count() < 300 || frand(o) < 0.05f;
     if (!o->explore) {
         int g = -1; float r = frand(o);
-        if (o->stuck < 2 && r < 0.35f) {      /* hunt: the node under the nearest live enemy */
+        if (o->stuck < 2 && r < 0.20f) {      /* hunt: the node under the nearest live enemy */
             float bd = 1e30f; const float *bq = NULL;
             for (int i = 0; i < g_nob; i++) {
                 if (g_ob[i].team == o->team || g_ob[i].team < 0 || fr - g_ob[i].last > 5) continue;
@@ -146,7 +148,7 @@ static void new_goal(Ob *o, const float *p, const float *home, const float *away
                 float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz; if (d < bd) { bd = d; bq = q; }
             }
             if (bq) g = nav_node_at(bq);
-        } else if (o->stuck < 2 && r < 0.60f) {      /* the contested middle */
+        } else if (o->stuck < 2 && r < 0.40f) {      /* the contested middle */
             Side m = sd; m.tmin = 0.35f; m.tmax = 0.65f; g = nav_random(&o->rng, in_play, &m);
         }
         if (g < 0) g = nav_random(&o->rng, in_play, &sd);
