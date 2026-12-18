@@ -880,7 +880,7 @@ uint64_t nvn_front_mem_newest(const void *p, size_t n) { return ww_newest(p, n);
 #define RWW_CHUNK 21
 static uint8_t *g_rww_mark; static uint64_t g_rww_nchunk; static LONG64 g_rws[6];      /* MTREC 5b: refresh cost split (syscall, stamping, pages, calls, chunks, refreshes) */
 /* MTREC 5b (2026-12-17): the GetWriteWatch calls of a refresh (~80 a frame on A07, 1.1-1.7 ms: all of the refresh's cost)
- * run on SPLAT_RWW_THREADS helper threads (default 4; 0 = on the calling thread as before). Each takes every n-th run of
+ * can run on SPLAT_RWW_THREADS helper threads (default 0 = on the calling thread; helpers measured slower). Each takes every n-th run of
  * marked chunks and collects the written pages; the caller stamps them all (one stamp: the order does not matter). */
 typedef struct { HANDLE go, done, th; uint64_t (*runs)[2]; int nrun, first, step; void **pg; size_t npg, cap; int fail; } RwwW;
 static RwwW g_rwwk[8]; static int g_rwwk_n = -1;
