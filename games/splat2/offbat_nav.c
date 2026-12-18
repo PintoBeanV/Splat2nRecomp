@@ -37,6 +37,7 @@ static int find(int cx, int cz, int cy) {
         if (g_n[i].cx == cx && g_n[i].cz == cz && g_n[i].cy == cy) return i;
     }
 }
+static int g_fixed;      /* the graph came from the stage collision: no new cells, no saving, mild penalties */
 static int add(int cx, int cz, int cy, const float *p) {
     int i = find(cx, cz, cy);
     if (i >= 0 || g_nn >= NAV_MAX) return i;
@@ -58,7 +59,9 @@ static void edge_add(int a, int b, int d) {
 
 void nav_save(void) {
     AcquireSRWLockExclusive(&g_lock);
-    if (g_n && g_dirty && g_path[0]) {
+    if (g_n && g_fixed)      /* collision-built graph: not saved; penalised ways heal a step each call (every ~30 s) */
+        for (int i = 0; i < g_nn; i++) for (int k = 0; k < g_n[i].ne; k++) if (g_n[i].cnt[k] < 5) g_n[i].cnt[k]++;
+    if (g_n && g_dirty && g_path[0] && !g_fixed) {
         char tmp[MAX_PATH + 4]; snprintf(tmp, sizeof tmp, "%s.tmp", g_path);
         FILE *f = fopen(tmp, "w");
         if (f) {
@@ -80,21 +83,27 @@ int nav_load(const char *stage) {
     snprintf(g_stage, sizeof g_stage, "%s", stage && *stage ? stage : "unknown");
     CreateDirectoryA("cache", NULL); CreateDirectoryA("cache\\offbat_nav", NULL);
     snprintf(g_path, sizeof g_path, "cache\\offbat_nav\\%s.nav", g_stage);
-    FILE *f = fopen(g_path, "r"); int ne = 0;
+    FILE *f = fopen(g_path, "r"); int ne = 0, nf = 0;
+    g_fixed = 0;
     if (f) {
+        static int32_t map[NAV_MAX];      /* file node index -> loaded node (two file nodes in one cell become one) */
         char line[160];
         while (fgets(line, sizeof line, f)) {
             int cx, cz, cy, a, b, c; float p[3]; unsigned seen;
-            if (sscanf(line, "N %d %d %d %f %f %f %u", &cx, &cz, &cy, &p[0], &p[1], &p[2], &seen) == 7) { int i = add(cx, cz, cy, p); if (i >= 0) g_n[i].seen = seen; }
-            else if (sscanf(line, "E %d %d %d", &a, &b, &c) == 3 && a >= 0 && b >= 0 && a < g_nn && b < g_nn) {
-                Node *n = &g_n[a]; if (n->ne < NAV_EDGES) { n->to[n->ne] = b; n->cnt[n->ne] = (int16_t)c; n->ne++; ne++; } }
+            if (!strncmp(line, "offbat_nav gen", 14)) g_fixed = 1;      /* built from the stage collision (tools/70) */
+            else if (sscanf(line, "N %d %d %d %f %f %f %u", &cx, &cz, &cy, &p[0], &p[1], &p[2], &seen) == 7) {
+                int i = add(cx, cz, cy, p); if (i >= 0) g_n[i].seen = seen;
+                if (nf < NAV_MAX) map[nf++] = i;
+            } else if (sscanf(line, "E %d %d %d", &a, &b, &c) == 3 && a >= 0 && b >= 0 && a < nf && b < nf && map[a] >= 0 && map[b] >= 0 && map[a] != map[b]) {
+                Node *n = &g_n[map[a]]; int k = 0; while (k < n->ne && n->to[k] != map[b]) k++;
+                if (k == n->ne && n->ne < NAV_EDGES) { n->to[n->ne] = map[b]; n->cnt[n->ne] = (int16_t)c; n->ne++; ne++; } }
         }
         fclose(f);
     }
     g_dirty = 0;
     int nn = g_nn;
     ReleaseSRWLockExclusive(&g_lock);
-    printf("offbat_nav: stage %s: %d cells, %d ways known (%s)%c", g_stage, nn, ne, g_path, 10); fflush(stdout);
+    printf("offbat_nav: stage %s: %d cells, %d ways known (%s)%s%c", g_stage, nn, ne, g_path, g_fixed ? ", built from the stage collision (kept as is)" : "", 10); fflush(stdout);
     return nn;
 }
 
@@ -105,14 +114,15 @@ void nav_observe(int *last, const float *p) {
     if (fabsf(p[0]) > 2000 || fabsf(p[2]) > 2000 || p[1] < -300 || p[1] > 1000) { *last = -1; return; }      /* parked away (dead) */
     int cx, cz, cy; cell_of(p, &cx, &cz, &cy);
     AcquireSRWLockExclusive(&g_lock);
-    int i = add(cx, cz, cy, p);
+    int i = g_fixed ? find(cx, cz, cy) : add(cx, cz, cy, p);
+    if (i < 0 && g_fixed) *last = -1;
     if (i >= 0) {
         Node *n = &g_n[i];
         if (n->seen < 1000000) { n->seen++; float w = 1.0f / (float)(n->seen < 50 ? n->seen : 50); for (int k = 0; k < 3; k++) n->p[k] += (p[k] - n->p[k]) * w; }
         int a = *last;
         if (a >= 0 && a != i) {
             Node *m = &g_n[a];
-            if (abs(m->cx - cx) <= 3 && abs(m->cz - cz) <= 3 && abs(m->cy - cy) <= 4) {
+            if (!g_fixed && abs(m->cx - cx) <= 3 && abs(m->cz - cz) <= 3 && abs(m->cy - cy) <= 4) {
                 edge_add(a, i, 1);
                 if (fabsf(m->p[1] - p[1]) < 6.0f) edge_add(i, a, 1);      /* level ground: the way back is a way too */
             }
@@ -139,14 +149,20 @@ int nav_degree(int i) { return g_n && i >= 0 && i < g_nn ? g_n[i].ne : 0; }
 
 void nav_bad(int a, int b) {      /* a bot got stuck going a -> b */
     if (!g_n || a < 0 || b < 0) return;
-    AcquireSRWLockExclusive(&g_lock); edge_add(a, b, -8); ReleaseSRWLockExclusive(&g_lock);
+    AcquireSRWLockExclusive(&g_lock);
+    if (!g_fixed) edge_add(a, b, -3);
+    else {      /* collision-built: blocked for a while (it heals a step every ~30 s, so it is back after ~1.5 min) */
+        Node *n = &g_n[a]; for (int k = 0; k < n->ne; k++) if (n->to[k] == b) n->cnt[k] = -2;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 /* A* from a to b over edges with a positive count. Fills path[0..] = nodes after a (up to max); returns the length,
  * 0 = a == b, -1 = no way known. */
 static float *g_gs; static int32_t *g_from; static uint8_t *g_st; static int32_t *g_heap; static int g_hn;
 static float h_est(int i, int b) { float dx = g_n[i].p[0] - g_n[b].p[0], dz = g_n[i].p[2] - g_n[b].p[2], dy = g_n[i].p[1] - g_n[b].p[1]; return sqrtf(dx * dx + dz * dz + dy * dy); }
-static float *g_fs;
+static float *g_fs; static volatile LONG g_nofind, g_found;
+void nav_stats(int *found, int *nofind) { *found = g_found; *nofind = g_nofind; }
 static void hpush(int i) { int k = g_hn++; g_heap[k] = i; while (k && g_fs[g_heap[(k - 1) / 2]] > g_fs[g_heap[k]]) { int p = (k - 1) / 2, t = g_heap[p]; g_heap[p] = g_heap[k]; g_heap[k] = t; k = p; } }
 static int hpop(void) {
     int r = g_heap[0]; g_heap[0] = g_heap[--g_hn]; int k = 0;
@@ -157,7 +173,7 @@ static int hpop(void) {
 int nav_path(int a, int b, int *path, int max) {
     if (!g_n || a < 0 || b < 0 || a >= g_nn || b >= g_nn) return -1;
     if (a == b) return 0;
-    AcquireSRWLockShared(&g_lock);
+    AcquireSRWLockExclusive(&g_lock);      /* exclusive: the search buffers are shared by all bots (players update on several threads) */
     if (!g_gs) { g_gs = malloc(sizeof *g_gs * NAV_MAX); g_fs = malloc(sizeof *g_fs * NAV_MAX); g_from = malloc(sizeof *g_from * NAV_MAX); g_st = malloc(NAV_MAX); g_heap = malloc(sizeof *g_heap * NAV_MAX * NAV_EDGES); }
     memset(g_st, 0, (size_t)g_nn); g_hn = 0;
     g_gs[a] = 0; g_fs[a] = h_est(a, b); g_from[a] = -1; g_st[a] = 1; hpush(a);
@@ -180,7 +196,8 @@ int nav_path(int a, int b, int *path, int max) {
         len = n < max ? n : max;
         int k = n; for (int i = b; i != a; i = g_from[i]) { k--; if (k < max) path[k] = i; }
     }
-    ReleaseSRWLockShared(&g_lock);
+    ReleaseSRWLockExclusive(&g_lock);
+    if (len < 0) InterlockedIncrement(&g_nofind); else InterlockedIncrement(&g_found);
     return len;
 }
 
