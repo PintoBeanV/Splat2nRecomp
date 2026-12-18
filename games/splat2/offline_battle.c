@@ -67,7 +67,7 @@ typedef struct {
     /* brain */
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
-    long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
+    float dbg_ey, dbg_d, dbg_fy; long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
     long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
     float aoff, aoff_t, apitch; long long aoff_at;
     float cam; int cam_ok; float cam_p[3]; float cam_sx, cam_sy; long long cam_fr;      /* the stick's frame, measured */ float trail[16][3]; int ntrail; long long trail_at;
@@ -154,6 +154,14 @@ static float pm_want(int team, const float *q) {      /* 0 = ours already .. 2 =
     return (1.0f - g_pm[team][i][j]) + g_pm[1 - team][i][j];
 }
 static void pm_reset(void) { memset(g_pm, 0, sizeof g_pm); }
+
+/* Pitch to hit a target dy above (negative = below) at horizontal distance d: at its body (~6 up from the feet), plus a
+ * little lift for the ink's drop over distance (shots arc down); as the aim's y (sine of the angle). */
+static float pitch_to(float dy, float d) {
+    float a = atan2f(dy + 6.0f, d) + (d > 30.0f ? (d - 30.0f) * 0.0012f : 0.0f);
+    a = clampf(a, -1.0f, 1.0f);
+    return sinf(a);
+}
 
 static void new_goal(Ob *o, const float *p, const float *home, const float *away, long long fr) {
     float ax = away[0] - home[0], az = away[2] - home[2];
@@ -263,7 +271,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     for (int i = 0; i < g_nob; i++) {
         if (g_ob[i].team == o->team || g_ob[i].team < 0 || fr - g_ob[i].last > 5) continue;
         const float *q = pos_of(g_ob[i].obj); float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz;
-        if (d < best && fabsf(q[1] - p[1]) < 70) { best = d; ex = dx; ey = q[1] - p[1]; ez = dz; o->enemy = i; }
+        if (d < best && fabsf(q[1] - p[1]) < 120) { best = d; ex = dx; ey = q[1] - p[1]; ez = dz; o->enemy = i; }
     }
     if (fr >= o->trail_at) {      /* where it went (its own ink); only when it moved, so standing stuck keeps the way back */
         const float *t = o->trail[(o->ntrail - 1) & 15]; float tx = p[0] - t[0], tz = p[2] - t[2];
@@ -289,7 +297,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         dx = t[0] - p[0]; dz = t[2] - p[2];
         if (dx * dx + dz * dz < 12.0f * 12.0f) { dx = dz = 0; }      /* there: stay submerged */
         fx = dx; fz = dz; b |= BTN_ZL;
-        if (o->enemy >= 0 && ink > 0.3f) { fx = ex; fz = ez; b = (b & ~BTN_ZL) | BTN_ZR; }
+        if (o->enemy >= 0 && ink > 0.3f) { fx = ex; fz = ez; fy = pitch_to(ey, sqrtf(best)); b = (b & ~BTN_ZL) | BTN_ZR; }
     }
     else if (o->mode == M_ESCAPE) {
         if (o->esc_back) { float ex2 = o->esc_to[0] - p[0], ez2 = o->esc_to[2] - p[2], l = sqrtf(ex2 * ex2 + ez2 * ez2);
@@ -305,7 +313,8 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
                                   o->anoise_t = (frand(o) * 2 - 1) * amp; o->anoise_at = fr + 12; }
         o->anoise += (o->anoise_t - o->anoise) * 0.15f;
         { float c = cosf(o->anoise), sn = sinf(o->anoise); fx = ex * c + ez * sn; fz = ez * c - ex * sn; }
-        fy = clampf(ey / (d + 1.0f), -0.6f, 0.6f);
+        fy = pitch_to(ey, d);
+        o->dbg_ey = ey; o->dbg_d = d; o->dbg_fy = fy;
         /* move: far or blocked = along the walk graph toward it (wx/wz is the planned waypoint); near = strafe across
          * its line of fire, the other way when the strafe stalls; too near = back off along its own trail */
         if (fr >= o->fstall_at) {
@@ -390,6 +399,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         static int tk = -2; if (tk == -2) { const char *e = getenv("SPLAT_OFFBAT_TRACE"); tk = e ? atoi(e) : 0; }
         if (tk > 0 && o == &g_ob[tk - 1] && fr % 10 == 0) {
             float w[3] = {0, 0, 0}; if (o->npath > 0) nav_pos(o->path[o->npath < 3 ? o->npath - 1 : 2], w);
+            if (o->enemy >= 0) printf("offbat_aim %lld: ey %.0f d %.0f fy %.2f mode %d%c", fr, o->dbg_ey, o->dbg_d, o->dbg_fy, o->mode, 10);
             printf("offbat_trace %lld: cam %.0f%s p %.1f %.1f %.1f want %.2f %.2f face %.2f %.2f stick %.2f %.2f m%d e%d np%d wp %.0f %.0f %.0f btn %x%c",
                    fr, o->cam * 57.2958f, o->cam_ok ? "" : "?", p[0], p[1], p[2], dx, dz, nx, nz, *lx, *ly, o->mode, o->enemy, o->npath, w[0], w[1], w[2], b, 10);
             const float *ac = aim ? (const float *)(uintptr_t)(aim + 0x120) : NULL; const float *pf = (const float *)(uintptr_t)(pl + 0x5d8);
