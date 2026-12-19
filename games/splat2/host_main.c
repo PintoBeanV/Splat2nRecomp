@@ -22,6 +22,7 @@ void display_init(void);
 void nvn_port_register(void);       /* runtime/nvn/nvn_port.c */
 void hle_applet_register(void);
 void hle_misc_register(void);
+void hle_bcat_register(void);
 void hle_audio_register(void);
 void hle_pl_register(void);
 void hle_fontll_register(void);
@@ -153,6 +154,7 @@ int main(int argc, char **argv) {
     nvn_port_register();
     hle_applet_register();
     hle_misc_register();
+    hle_bcat_register();
     hle_audio_register();
     hle_pl_register();
     hle_fontll_register();

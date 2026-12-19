@@ -8,7 +8,7 @@ import argparse, concurrent.futures, os, subprocess, sys, time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 RUNTIME = os.path.join(ROOT, 'runtime')
-HOST_RUNTIME = ['hostrt.c', 'testing.c', 'input_glyph.c', 'nx_formats.c', 'gamedll.c', 'boot.c', 'hle_libc.c', 'hle_os.c', 'hle_time.c', 'os_threads.c', 'hle_fs.c', 'mods.c', 'hle_applet.c', 'hle_misc.c', 'hle_audio.c', 'audio_out.c', 'hle_pl.c', 'hle_fontll.c', 'hle_hid.c', 'input_host.c',
+HOST_RUNTIME = ['hostrt.c', 'testing.c', 'input_glyph.c', 'nx_formats.c', 'gamedll.c', 'boot.c', 'hle_libc.c', 'hle_os.c', 'hle_time.c', 'os_threads.c', 'hle_fs.c', 'mods.c', 'hle_applet.c', 'hle_misc.c', 'hle_bcat.c', 'hle_audio.c', 'audio_out.c', 'hle_pl.c', 'hle_fontll.c', 'hle_hid.c', 'input_host.c',
                 # NVN on Vulkan, ported from ssbu-recomp (runtime/nvn/README.md); the nvn_vk_*.c parts are #included by nvn_vk.c
                 'nvn/nvn_gl.c', 'nvn/nvn_c4.c', 'nvn/nvn_c5.c', 'nvn/mx_translate.c', 'nvn/tex_decode.c', 'nvn/gfx_options.c',
                 'nvn/nvn_vk.c', 'nvn/display.c', 'nvn/menu_stub.c', 'nvn/nvn_port.c', 'nvn/nvn_stub.c']

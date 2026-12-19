@@ -222,8 +222,15 @@ static void a_nickname(Ctx *c) {                                                
 }
 static void a_list_users(Ctx *c) { if ((int)A2 > 0) memcpy(P(1), g_uid, 16); wr32(A0, (int)A2 > 0 ? 1 : 0); RET(0); }   /* (int *count, Uid *, int max) */
 static void a_exists(Ctx *c) { wr8(A0, 1); RET(0); }                                                    /* (bool *, const Uid &) */
-static void a_nsa_available(Ctx *c) { wr8(A0, 0); RET(0); }                                             /* (bool *, const UserHandle &): offline */
+/* Network service account (a Nintendo Account linked for online play). Offline there is none; a game can ask for a
+ * local stand-in (2026-12-19, Splat2's Deca Tower menus offline): "available", Ensure = success, a fixed made-up id.
+ * Nothing is ever sent anywhere: the runtime has no network. */
+static int g_nsa_local;
+void rt_account_set_local_nsa(int on) { g_nsa_local = on; }
+static void a_nsa_available(Ctx *c) { wr8(A0, g_nsa_local ? 1 : 0); RET(0); }                          /* (bool *, const UserHandle &) */
 static void a_no_network(Ctx *c) { RET(0x7c7c); }                                                       /* placeholder failure Result (module 124) */
+static void a_nsa_ensure(Ctx *c) { RET(g_nsa_local ? 0 : 0x7c7c); }
+static void a_nsa_id(Ctx *c) { if (!g_nsa_local) { RET(0x7c7c); return; } uint64_t id = 0x5350324c4f43414cull; memcpy((void *)(uintptr_t)A0, &id, 8); RET(0); }
 
 /* ---------------------------------------------------------------- add-on content */
 static void aoc_list(Ctx *c) {                                  /* ListAddOnContent(int *out, int offset, int count) -> int */
@@ -341,8 +348,8 @@ static const ImportDef defs[] = {
     {"_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", a_nickname},
     {"_ZN2nn7account12ListAllUsersEPiPNS0_3UidEi", a_list_users}, {"_ZN2nn7account16GetUserExistenceEPbRKNS0_3UidE", a_exists},
     {"_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", a_nsa_available},
-    {"_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", a_no_network},
-    {"_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", a_no_network},
+    {"_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", a_nsa_ensure},
+    {"_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", a_nsa_id},
     {"_ZN2nn7account16LoadProfileImageEPmPvmRKNS0_3UidE", a_no_network},
     {"_ZN2nn3aoc16ListAddOnContentEPiii", aoc_list},
     {"_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", s_lang_make}, {"_ZN2nn8settingseqERKNS0_12LanguageCodeES3_", s_lang_eq},

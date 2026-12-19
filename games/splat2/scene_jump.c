@@ -207,7 +207,39 @@ static void reserve_probe(Ctx *c, uint64_t target) {
     }
     static int tower_pending;      /* the lobby's message state (0x710149cc78, "Msg_Not_Download_Schedule") asks again every
                                      * frame until the scene really changes: keep turning those into Versus until then */
-    if (tower_pending && !_stricmp(scene_name(id), "DayChange")) { int v = scene_id("Versus"); if (v >= 0) { c->x[21] = (uint32_t)v; id = (uint32_t)v; } }
+    int in_lobby = g_scene_now >= 0 && !_stricmp(g_names[g_scene_now], "Lobby/Versus");
+    static int tower_match;        /* the running Versus is a bot match started from the tower lobby */
+    /* The after-match choice (Versus result state, 0x7101373e54 -> reserve at 0x7101373e3c) asks again every frame until
+     * the scene really changes (g_scene_now changes at the first ask): tell those asks apart by their caller. */
+    int after_match = 0;
+    if (tower_match) { char bt[600]; rt_guest_backtrace(bt, sizeof bt); after_match = strstr(bt, "7101373e3c") != NULL; }
+    if (after_match) {
+        /* after the results the game goes to its matchmaking room (Match/Versus) for a rematch online; with nobody to
+         * find it fell back to the Plaza. Offline: back to the tower lobby (its menus: pick the next battle). */
+        int v = scene_id("Lobby/Versus");
+        if (v >= 0 && (!_stricmp(scene_name(id), "Match/Versus") || !_stricmp(scene_name(id), "Lobby/Versus"))) {
+            static ULONGLONG last; if (GetTickCount64() - last > 5000) { printf("scene_jump: after the tower match -> Lobby/Versus (offline: no online rematch)\n"); fflush(stdout); }
+            last = GetTickCount64(); c->x[21] = (uint32_t)v; id = (uint32_t)v;
+        }
+    }
+    if (!after_match && g_scene_now >= 0 && _stricmp(g_names[g_scene_now], "Versus") && !in_lobby) tower_match = 0;
+    if (!in_lobby || after_match) tower_pending = 0;      /* the match has started: after it, Match/Versus ("Play again?") is the game's own */
+    if (tower_pending && (!_stricmp(scene_name(id), "DayChange") || !_stricmp(scene_name(id), "Match/Versus"))) { int v = scene_id("Versus"); if (v >= 0) { c->x[21] = (uint32_t)v; id = (uint32_t)v; } }
+    else if (in_lobby && !tower_pending && !after_match && (!_stricmp(scene_name(id), "Match/Versus") || !_stricmp(scene_name(id), "Versus"))) {
+        /* 2026-12-19: the Deca Tower lobby offline (offline_lobby.c): its real menus run; when a battle is picked, the
+         * lobby starts matchmaking (the Match/Versus scene, which would look for players online). Instead: our bot
+         * match on the Versus scene. After a match, "Play again?" Yes comes back here and the lobby starts the next
+         * Versus itself with no stage: that becomes the next bot match too. */
+        int splat2_offline_lobby_on(void); const char *splat2_offbat_tower_match(void);
+        const char *m = splat2_offline_lobby_on() ? splat2_offbat_tower_match() : NULL; int v = scene_id("Versus");
+        if (m && v >= 0) {
+            printf("scene_jump: lobby matchmaking -> Versus on %s (Deca Tower, offline bot match)\n", m); fflush(stdout);
+            tower_match = 1;
+            c->x[21] = (uint32_t)v; id = (uint32_t)v;
+            splat2_stage_redirect(m); snprintf(g_map_full, sizeof g_map_full, "%s", m);
+            tower_pending = 1; g_tower_pending = &tower_pending;
+        }
+    }
     else if (g_scene_now >= 0 && !_stricmp(g_names[g_scene_now], "Lobby/Versus") && (!_stricmp(scene_name(id), "DayChange") || !_stricmp(scene_name(id), "Versus"))) {
         /* the Deca Tower offline (offline_battle.c): the lobby's "Cool" (connect) leads to DayChange = the title screen;
          * with offline battles on it starts a bot match on the Versus scene instead. After a match, "Play again?" Yes
@@ -401,6 +433,7 @@ static void env_first_probe(Ctx *c, uint64_t target) {      /* the jumped-to sce
     (void)c; (void)target;
     if (g_tower_pending && GetTickCount64() - g_scene_ms > 1500) *g_tower_pending = 0;      /* the tower's match is loading */
     if (g_log) { printf("scene_jump: first Env load of the scene: stage '%s'\n", stage_record_name()); fflush(stdout); }
+    { void splat2_offline_lobby_scene(const char *scene); splat2_offline_lobby_scene(g_scene_now >= 0 ? g_names[g_scene_now] : ""); }
     if (g_rec_pending) { g_rec_pending = 0; stage_record_set("scene start"); }
     else {      /* the kettle writes its destination after the scene change starts: catch it at the new scene's first Env load */
         const char *to = g_in_mission ? splat2_campaign_kettle(stage_record_name()) : NULL;

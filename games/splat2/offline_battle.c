@@ -1160,11 +1160,18 @@ static const char *const g_tw_stages[] = {
     "Fld_Tuzura00_Vss", "Fld_Amida01_Vss", "Fld_Pillar00_Vss", "Fld_Maze02_Vss", "Fld_Kawa00_Vss", "Fld_SkatePark02_Vss",
     "Fld_Line00_Vss", "Fld_Warehouse01_Vss", "Fld_Tunnel02_Vss", "Fld_UpDown01_Vss", "Fld_Court00_Vss", "Fld_Quarry01_Vss",
     "Fld_Athletic01_Vss", "Fld_Carousel00_Vss", "Fld_Nakasu02_Vss", "Fld_Office01_Vss", "Fld_Mirror00_Vss" };
+static const char *tower_pick(void);
 const char *splat2_offbat_tower_stage(void) {      /* scene_jump.c: the lobby's "Cool" -> a match; NULL = leave it alone */
     if (!g_tower) return NULL;
     {   /* user 2026-12-19: the tower must show the real lobby menus offline, not jump into a match at "Cool"; the jump
-         * stays as a test aid only (SPLAT_OFFBAT_TOWER_QUICK=1) until the lobby's own matchmaking hands us the match */
+         * stays as a test aid only (SPLAT_OFFBAT_TOWER_QUICK=1) */
         static int q = -1; if (q < 0) { const char *e = getenv("SPLAT_OFFBAT_TOWER_QUICK"); q = e && atoi(e); } if (!q) return NULL; }
+    return tower_pick();
+}
+const char *splat2_offbat_tower_match(void) {      /* scene_jump.c: the lobby's own matchmaking (Match/Versus) -> our bot match */
+    return g_tower ? tower_pick() : NULL;
+}
+static const char *tower_pick(void) {
     enum { NS = sizeof g_tw_stages / sizeof g_tw_stages[0] };
     const char *fx = getenv("SPLAT_OFFBAT_TOWER_STAGE");      /* test aid: always this stage */
     static unsigned r = 0; if (!r) r = (unsigned)GetTickCount() * 2654435761u | 1u;
