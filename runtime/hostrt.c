@@ -275,6 +275,30 @@ void call_indirect(Ctx *c, uint64_t addr) {
         void (*fn)(Ctx *) = lookup_guest(addr);
         if (!fn) guest_trap("indirect call to an address that is not a known function", addr);
         for (int i = 0; i < g_cp_n; i++) if (c->x[30] == g_cp_lr[i]) g_cp_fn[i](c, addr);
+        {   /* Diagnostic: SPLAT_ICALL_NEW=<s>: learn every (target, caller) pair of indirect calls for <s> seconds, then print
+             * each pair seen for the first time after that (time, target, lr, call chain; at most 400) - what a new
+             * input or event starts (e.g. with SPLAT_AUTOPRESS_AFTER) */
+            static int in_on = -1; static uint64_t in_t0, in_learn; static uint64_t *in_tab; static CRITICAL_SECTION in_cs; static int in_printed;
+            if (in_on < 0) { const char *e = getenv("SPLAT_ICALL_NEW"); in_on = e ? 1 : 0;
+                if (in_on) { in_learn = (uint64_t)atoi(e) * 1000; in_t0 = GetTickCount64(); in_tab = calloc((size_t)1 << 20, 16); InitializeCriticalSection(&in_cs); } }
+            if (in_on && in_printed < 400) {
+                uint64_t lr = c->x[30], h = (addr * 0x9E3779B97F4A7C15ULL ^ lr * 0xC2B2AE3D27D4EB4FULL) >> 44; int isnew = 0;
+                EnterCriticalSection(&in_cs);
+                for (;; h = (h + 1) & ((1 << 20) - 1)) {
+                    if (in_tab[2 * h] == addr && in_tab[2 * h + 1] == lr) break;
+                    if (!in_tab[2 * h]) { in_tab[2 * h] = addr; in_tab[2 * h + 1] = lr; isnew = 1; break; }
+                }
+                LeaveCriticalSection(&in_cs);
+                uint64_t t = GetTickCount64() - in_t0;
+                if (isnew && t >= in_learn) {
+                    in_printed++;
+                    printf("icall-new %llu ms: %llx lr %llx x0 %llx chain", (unsigned long long)t, (unsigned long long)addr, (unsigned long long)lr, (unsigned long long)c->x[0]);
+                    uint64_t fp = c->x[29];
+                    for (int k = 0; k < 10 && fp && readable(fp) && readable(fp + 8); k++) { printf(" %llx", (unsigned long long)rd64(fp + 8)); fp = rd64(fp); }
+                    printf("\n"); fflush(stdout);
+                }
+            }
+        }
         {   /* Diagnostic: SPLAT_TARGETPROBE=<hex addr>: the guest call chain (frame records) of the first 4 indirect calls to it */
             static uint64_t tp = 1; static volatile LONG tpn;
             if (tp == 1) { const char *e = getenv("SPLAT_TARGETPROBE"); tp = e ? strtoull(e, NULL, 16) : 0; }
@@ -287,6 +311,15 @@ void call_indirect(Ctx *c, uint64_t addr) {
                 if (de) { uint64_t o = rd64(c->x[0] + strtoull(de, NULL, 16)); printf(" | [x0+%s] = %llx:", de, (unsigned long long)o);
                     for (int k = 0; k < 16 && readable(o + 8 * k); k++) printf(" %llx", (unsigned long long)rd64(o + 8 * k)); }
                 printf("\n"); fflush(stdout);
+            }
+            /* SPLAT_TARGETPROBE_WATCH=<hex off>,<hex len>,<call #>: at that call, watch [x0 + off] (a pointer) for len bytes
+             * (with SPLAT_WATCH_READ=1 / SPLAT_WATCH_MASK: who reads what the target writes there) */
+            static int tw_n = -2; static unsigned tw_off, tw_len;
+            if (tw_n == -2) { const char *e = getenv("SPLAT_TARGETPROBE_WATCH"); tw_n = -1; if (e && sscanf(e, "%x,%x,%d", &tw_off, &tw_len, &tw_n) < 3) tw_n = -1; }
+            if (tpk && tpk == tw_n && readable(c->x[0] + tw_off)) {
+                uint64_t w = rd64(c->x[0] + tw_off);
+                printf("target-probe watch: [x0 %llx + %x] = %llx, %x bytes\n", (unsigned long long)c->x[0], tw_off, (unsigned long long)w, tw_len); fflush(stdout);
+                rt_watch_arm(w, tw_len, 200);
             }
         }
         if (c->x[30] == g_trace_lr && InterlockedIncrement(&g_trace_n) <= 400) {

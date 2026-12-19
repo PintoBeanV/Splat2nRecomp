@@ -269,7 +269,9 @@ static void npad_states(Ctx *c, int fullkey) {   /* GetNpadStates(State *out, in
              * then released for at least 3 reads and the rest of the period (at ~1 fps during a shader rebuild, a 200 ms
              * time window was missed by most reads: the run stuck at skin colour) */
             if (autopress && g_autopress_stop) autopress = 0;
-            if (autopress) {      /* the state advances once per GetNpadStates call (i == 0); every history entry gets it */
+            static uint64_t ap_t0, ap_after = (uint64_t)-1;   /* SPLAT_AUTOPRESS_AFTER=<s>: no auto-press before that many seconds after the first read */
+            if (ap_after == (uint64_t)-1) { const char *e = getenv("SPLAT_AUTOPRESS_AFTER"); ap_after = e ? (uint64_t)atoi(e) * 1000 : 0; ap_t0 = GetTickCount64(); }
+            if (autopress && !(ap_after && GetTickCount64() - ap_t0 < ap_after)) {      /* the state advances once per GetNpadStates call (i == 0); every history entry gets it */
                 static uint64_t next_t, press_t, cur; static int held, rel = 3, idx;
                 if (i == 0) {
                     uint64_t t = GetTickCount64();

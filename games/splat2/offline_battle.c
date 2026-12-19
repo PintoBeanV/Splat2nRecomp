@@ -76,7 +76,7 @@ typedef struct {
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
     float prev_p[3]; long long prev_fr; uint32_t prev_btn, held, trig, hcnt[32], lastblk[0x28]; float sp_y0, sp_ymax; long long sp_deaths0;
-    long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
+    long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float gauge, gauge_prev; int sp_req; long long sp_active_until, sp_drain_at; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
     float dbg_ey, dbg_d, dbg_fy; long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
     long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
     float aoff, aoff_t, apitch; long long aoff_at;
@@ -93,7 +93,18 @@ static int g_spectating;
 static float g_perch[3]; static int g_perch_ok;      /* SPLAT_OFFBAT_PERCH test aid */      /* the camera follows a bot (debug window / SPLAT_OFFBAT_VIEW): the local player is parked */
 static volatile LONG g_subs;      /* sub weapons thrown (all bots) */
 static volatile LONG g_mu_wraps;
-static int g_specials_on;      /* SPLAT_OFFBAT_SPECIALS=1: research, bots press their special (E071: it does not start yet) */
+void nvn_front_shot_step(int step);      /* runtime/nvn (SSBU_SHOT_STEPS): a screenshot at the next present */
+static int g_specials_on;      /* bots use their special (default on; SPLAT_OFFBAT_SPECIALS=0 off) */
+static int g_sp_research;      /* SPLAT_OFFBAT_SPECIALS=2: the old E071 pad-emulation research (button query + main update hooks) */
+/* E071 solved 2026-12-19: the special is not read from the pad by the player. RS goes controller 0 -> remapper 0x71003e7418
+ * (pad bit 0x40 -> action bit 0x2000) -> button-event detector 0x71019bcc20 -> the HUD's special panel (0x710130df90 sets
+ * panel +0x5f0) -> HUD update 0x7100a0a70c calls 0x7101011c7c(local player) = player +0x4f0 = 1 ("special requested").
+ * The player state update 0x7100ff3994 starts the special (0x7101012f14) when +0x4f0 is set and the REAL gauge
+ * 0x71000c04e8(player + 0x11a8) (stored encoded; 0..1: fills while painting, drops ~25 % at a splat) is >= 1. The
+ * [player + 0x1000] + 0x30 points and the +0x11C4 flag below are NOT the gauge. Only the local player ever gets the
+ * request, so bots set +0x4f0 themselves (after their input step). */
+#define SP_REQ_OFF   0x4f0
+#define SP_GAUGE_FN  0x71000c04e8ull
 static volatile LONG g_specials, g_specials_ok, g_retreats, g_ownswim, g_dmg_pos, g_dmg_heal, g_dmg_n; static float g_dmg_max;
 #define BTN_SPECIAL 0x40u      /* right-stick click (game bit 6) */
 /* Special: points = [player + 0x1000] + 0x30 (drain while the special runs); player + 0x11C4 = 1 when ready (set by the
@@ -725,19 +736,35 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     {   float dm = dmg_of(pl); InterlockedIncrement(&g_dmg_n); if (dm > 0) InterlockedIncrement(&g_dmg_pos);
         if (dm > 0 && dm < o->last_dmg - 0.5f) InterlockedIncrement(&g_dmg_heal); if (dm > g_dmg_max) g_dmg_max = dm; o->last_dmg = dm; }
     if (g_specials_on) {   /* special: ready = use it in a fight once it has reacted, or after a while anyway (many specials paint) */
-        float ready = sp_ready(pl);
+        float ready = o->gauge;      /* the real gauge (player + 0x11a8, 0..1); the game starts the special at >= 1 */
         /* used = the points drain (the ready flag stays set while the special runs); then no more presses for a while */
         if (o->sp_check_at && p[1] > o->sp_ymax) o->sp_ymax = p[1];
-        if (o->sp_check_at && fr >= o->sp_check_at) { int died = o->deaths != o->sp_deaths0 || is_down(pl); int ok = !died && sp_points(pl) < o->sp_pts0 - 20; if (ok) { InterlockedIncrement(&g_specials_ok); o->sp_busy_until = fr + 480; } o->sp_check_at = 0;
-            if (g_diag) printf("offbat_spuse: %s%s mode %d btn %x pts %d -> %d bot %d fr %lld rise %.0f wraps %ld%c", ok ? "ok" : "no", died ? "(splatted)" : "", o->sp_mode, o->sp_btn, o->sp_pts0, sp_points(pl), (int)(o - g_ob), fr - 40, o->sp_ymax - o->sp_y0, g_mu_wraps, 10); }
+        if (o->sp_check_at && fr >= o->sp_check_at) { int died = o->deaths != o->sp_deaths0 || is_down(pl); int ok = !died && o->gauge < 0.9f; int rq = *(volatile uint8_t *)(uintptr_t)(pl + SP_REQ_OFF); *(volatile uint8_t *)(uintptr_t)(pl + SP_REQ_OFF) = 0;      /* a request not taken by now is dropped (it would fire later) */ if (ok) { InterlockedIncrement(&g_specials_ok); o->sp_busy_until = fr + 480; o->sp_active_until = fr + 600; } o->sp_check_at = 0;
+            if (g_diag) printf("offbat_spuse: %s%s mode %d btn %x pts %d -> %d bot %d fr %lld rise %.0f g11a8 %.3f req %d%c", ok ? "ok" : "no", died ? "(splatted)" : "", o->sp_mode, o->sp_btn, o->sp_pts0, sp_points(pl), (int)(o - g_ob), fr - 120, o->sp_ymax - o->sp_y0, o->gauge, rq, 10); }
         if (ready >= 0.99f && fr >= o->sp_busy_until && o->mode != M_CLIMB_SWIM && o->mode != M_RETREAT && o->mode != M_CLIMB_INK) {
             if (!o->sp_ready_at) o->sp_ready_at = fr;
             int use = (o->enemy >= 0 && fr >= o->react_until && best < 150.0f * 150.0f) || fr - o->sp_ready_at > 900 + (long long)(o->rng % 600);
             if (getenv("SPLAT_OFFBAT_FULLSP")) use = 1;
-            if (use && fr >= o->sp_press_at) { b |= BTN_SPECIAL; o->sp_pulse_until = fr + 10; o->sp_press_at = fr + 90; o->sp_check_at = fr + 40; o->sp_pts0 = sp_points(pl); o->sp_y0 = o->sp_ymax = p[1]; o->sp_deaths0 = o->deaths; o->sp_mode = o->mode; o->sp_btn = b; InterlockedIncrement(&g_specials); }
+            if (use && fr >= o->sp_press_at) { if (g_sp_research) { b |= BTN_SPECIAL; o->sp_pulse_until = fr + 10; } else o->sp_req = 1; o->sp_press_at = fr + 150; o->sp_check_at = fr + 120; o->sp_pts0 = sp_points(pl); o->sp_y0 = o->sp_ymax = p[1]; o->sp_deaths0 = o->deaths; o->sp_mode = o->mode; o->sp_btn = b; InterlockedIncrement(&g_specials); }
         } else if (ready < 0.99f) o->sp_ready_at = 0;
         /* a few presses in a row (on, off, on ...): one single-frame press was often missed */
         if (fr < o->sp_pulse_until) { b &= ~(BTN_ZR | BTN_ZL); b |= BTN_SPECIAL; }      /* held ~10 frames, hands off the triggers */
+        /* while the special runs (its gauge drains): ZR fires most specials (Inkjet, Sting Ray, Baller, Bubble Blower, Tenta
+         * Missiles), R throws the bomb launchers' bombs; Splashdown, Ink Armor and Ink Storm need nothing more */
+        {   /* SPLAT_OFFBAT_SPTEST=<k> test aid (with SPLAT_OFFBAT_VIEW=<k>, SSBU_SHOT_STEPS=1): bot k asks for its special at
+             * frames 2400 and 6000 whatever its gauge; a shot (step_<frame>.bmp) and a line every 10 frames for 90 frames */
+            static int spt = -2; if (spt == -2) { const char *e = getenv("SPLAT_OFFBAT_SPTEST"); spt = e ? atoi(e) : 0; }
+            if (spt > 0 && o == &g_ob[spt - 1]) {
+                if (fr == 2400 || fr == 6000) { o->sp_req = 1; o->sp_check_at = fr + 40; o->sp_pts0 = sp_points(pl); o->sp_y0 = o->sp_ymax = p[1]; o->sp_deaths0 = o->deaths;
+                    printf("offbat_sptest: request fr %lld pts %d flag %d%c", fr, sp_points(pl), *(uint8_t *)(uintptr_t)(pl + 0x11c4), 10); }
+                long long d = fr >= 6000 ? fr - 6000 : fr - 2400;
+                if (d >= 0 && d <= 90 && d % 10 == 0) { nvn_front_shot_step((int)fr); printf("offbat_sptest: fr %lld y %.0f down %d pts %d%c", fr, p[1], is_down(pl), sp_points(pl), 10); }
+            }
+        }
+        if (fr < o->sp_active_until) {
+            if (o->gauge < o->gauge_prev - 1e-6f) o->sp_drain_at = fr;
+            if (fr - o->sp_drain_at < 20) { b |= BTN_ZR; if ((fr / 15) % 3 == 0) b |= BTN_R; else b &= ~BTN_R; }
+        }
     }
     {   /* SPLAT_OFFBAT_RYTEST=<k> research: bot k-1's right stick up (t 3000-3060) then down (3200-3260); its player
          * object and aim component every 2 frames (t 2900-3400) -> logs\run\rytest.bin */
@@ -805,7 +832,7 @@ static void btn_trig_q_hook(Ctx *c) { btn_q(c, g_pad_trig, 1); }
 static void (*g_main_update)(Ctx *c);
 static void main_update_hook(Ctx *c) {
     uint64_t pl = c->x[0], st; Ob *o = ob_find(pl);
-    if (!g_specials_on || !o || pl == g_local || !((o->lastblk[0] | o->lastblk[0x22]) & BTN_SPECIAL) || !(st = ctrl_state())) { g_main_update(c); return; }      /* held or just released */
+    if (!g_sp_research || !o || pl == g_local || !((o->lastblk[0] | o->lastblk[0x22]) & BTN_SPECIAL) || !(st = ctrl_state())) { g_main_update(c); return; }      /* held or just released */
     uint8_t saved[0xa0]; memcpy(saved, (const void *)(uintptr_t)(st + 0x10), sizeof saved);
     memcpy((void *)(uintptr_t)(st + 0x10), o->lastblk, sizeof o->lastblk);
     uint64_t cb[10]; int ncb = ctrl_blocks(cb, 10); static uint8_t cs[10][0xa0];
@@ -823,6 +850,11 @@ static void input_step_hook(Ctx *c) {
     uint64_t st;
     if (!g_bots || !o || !g_local || pl == g_local || o->team < 0 || !(st = ctrl_state())) { g_input_step(c); return; }
     float lx, ly, rx, ry; uint32_t btn;
+    if (g_specials_on) {   /* the real special gauge (0..1), from the game's own getter (the value is stored encoded) */
+        static void (*gfn)(Ctx *); if (!gfn) gfn = rt_guest_fn(SP_GAUGE_FN);
+        if (gfn) { Ctx c2 = *c; c2.x[0] = pl + 0x11a8; c2.x[30] = 0; gfn(&c2); o->gauge_prev = o->gauge; o->gauge = c2.v[0].f[0];
+            if (g_diag && frame_now() % 1800 == 0) printf("offbat_gauge: bot %d g11a8 %.3f pts %d flag %d%c", (int)(o - g_ob), o->gauge, sp_points(pl), *(uint8_t *)(uintptr_t)(pl + 0x11c4), 10); }
+    }
     brain(o, pl, frame_now(), &lx, &ly, &rx, &ry, &btn);
     /* the bot's pad in the global controller state, only for this step */
     /* held = +0x10; pressed-this-frame ("trigger", what one-shot actions like the special read) = +0x94 */
@@ -830,7 +862,7 @@ static void input_step_hook(Ctx *c) {
      * +0x98 released, +0x9c repeat, +0xa0 sticks. All of it is the bot's during its step (the special reads more than
      * held/pressed: E071), then the local player's is put back. */
     uint8_t saved[0xa0]; memcpy(saved, (const void *)(uintptr_t)(st + 0x10), sizeof saved);
-    uint64_t cb[10]; int ncb = g_specials_on ? ctrl_blocks(cb, 10) : 0; static uint8_t csaved[10][0xa0];
+    uint64_t cb[10]; int ncb = g_sp_research ? ctrl_blocks(cb, 10) : 0; static uint8_t csaved[10][0xa0];
     for (int k = 0; k < ncb; k++) { if (cb[k] == st) { cb[k] = 0; continue; } memcpy(csaved[k], (const void *)(uintptr_t)(cb[k] + 0x10), 0xa0); }
     uint32_t blk[0x28]; memset(blk, 0, sizeof blk); float bs[4] = {lx, ly, rx, ry};
     o->trig = btn & ~o->prev_btn; o->held = btn;
@@ -846,7 +878,8 @@ static void input_step_hook(Ctx *c) {
     g_input_step(c);
     /* the special is started outside this step and only for a pad-driven player (+0x358 == 0): keep the bot pad-driven
      * for a few frames after pressing it (its button queries answer from its own pad meanwhile) */
-    if ((o->trig & BTN_SPECIAL) && g_specials_on) { o->ctl_saved = ctl0; o->ctl_keep = 4; }
+    if (o->sp_req) { *(volatile uint8_t *)(uintptr_t)(pl + SP_REQ_OFF) = 1; o->sp_req = 0; }      /* E071: "special requested" */
+    if ((o->trig & BTN_SPECIAL) && g_sp_research) { o->ctl_saved = ctl0; o->ctl_keep = 4; }
     else if (o->ctl_keep <= 0) *ctl = ctl0;
     if (g_diag && (o->steps % 300) == 7) {      /* research: why a bot ignores its pad */
         static void (*nopad)(Ctx *); if (!nopad) nopad = rt_guest_fn(0x710135cee4ull);
@@ -921,6 +954,45 @@ static void watch(uint64_t pl, long long fr) {
 }
 
 static void at_exit_save(const char *d) { (void)d; nav_save(); }
+
+/* 4 v 4 (2026-12-19): the Versus dummy match 0x71001b30fc fills 6 player slots, or 8 when the debug flag
+ * "EnableMaxPlayerTest" is on. The flag is looked up by name through 0x710170c38c(debug params, SafeString *name, 1),
+ * which returns a pointer to the bool or NULL. With bots on we answer that one name with true (SPLAT_OFFBAT_PLAYERS=6:
+ * the old 3 v 3). */
+#define DBG_FLAG_LOOKUP 0x710170c38cull
+static void (*g_dbg_lookup)(Ctx *c);
+static uint8_t g_true = 1;
+static void dbg_lookup_hook(Ctx *c) {
+    uint64_t ss = c->x[1]; const char *nm = ss ? *(const char *const *)(uintptr_t)(ss + 8) : NULL;
+    if (nm && !strcmp(nm, "EnableMaxPlayerTest")) { static int said; if (!said) { said = 1; printf("offbat: 8 players (EnableMaxPlayerTest answered true)%c", 10); fflush(stdout); }
+        c->x[0] = (uint64_t)(uintptr_t)&g_true; return; }
+    g_dbg_lookup(c);
+}
+/* Bot names (2026-12-19): 0x71001b2764(slot info, ...) fills an empty player slot ("Player%d" at +0x16, UTF-16, at most
+ * 16 characters + end; the slot number at +0x10). After it runs, the slot gets a name from our list (a random start per
+ * boot, so names change between matches). SPLAT_OFFBAT_NAMES=0: the game's "PlayerN". */
+#define SLOT_FILL 0x71001b2764ull
+static void (*g_slot_fill)(Ctx *c);
+static const char *const g_bot_names[] = { "Inkwell", "Squibble", "Marlin", "Pip", "Coral", "Dash", "Blot", "Nori",
+    "Splotch", "Kelp", "Rook", "Ziggy", "Moss", "Wren", "Juno", "Tidepool", "Brine", "Fizz", "Murk", "Sprig" };
+static void slot_fill_hook(Ctx *c) {
+    uint64_t info = c->x[0];
+    g_slot_fill(c);
+    if (!info) return;
+    static unsigned base = 0xffffffffu; if (base == 0xffffffffu) base = (unsigned)GetTickCount() % 20u;
+    int slot = *(const int32_t *)(uintptr_t)(info + 0x10);
+    const char *nm = g_bot_names[(base + (unsigned)(slot * 7)) % (sizeof g_bot_names / sizeof g_bot_names[0])];
+    uint16_t *w = (uint16_t *)(uintptr_t)(info + 0x16); int k = 0;
+    for (; nm[k] && k < 16; k++) w[k] = (uint16_t)(uint8_t)nm[k];
+    w[k] = 0;
+}
+void splat2_offbat_init(void) {
+    const char *e = getenv("SPLAT_OFFBAT_BOTS"); if (!e || !atoi(e)) return;
+    e = getenv("SPLAT_OFFBAT_NAMES"); if (!e || atoi(e)) { g_slot_fill = rt_hook_direct(SLOT_FILL, slot_fill_hook); printf("offbat: bot names %s%c", g_slot_fill ? "on" : "NOT available", 10); }
+    e = getenv("SPLAT_OFFBAT_PLAYERS"); if (e && atoi(e) == 6) return;
+    g_dbg_lookup = rt_hook_direct(DBG_FLAG_LOOKUP, dbg_lookup_hook);
+    printf("offbat: 4 v 4 hook %s%c", g_dbg_lookup ? "on" : "NOT available", 10); fflush(stdout);
+}
 void offbat_player_tick(uint64_t pl) {
     if (!g_init) {
         g_init = 1;
@@ -931,10 +1003,10 @@ void offbat_player_tick(uint64_t pl) {
         if (g_bots || g_diag) {
             g_input_step = rt_hook_direct(INPUT_STEP, input_step_hook);
             g_pad_held = rt_guest_fn(0x71000d5d28ull); g_pad_trig = rt_guest_fn(0x71000d5d58ull);
-            g_specials_on = getenv("SPLAT_OFFBAT_SPECIALS") && atoi(getenv("SPLAT_OFFBAT_SPECIALS"));
-            int hq = g_specials_on && g_pad_held && g_pad_trig && rt_replace_direct(BTN_HELD_Q, btn_held_q_hook) && rt_replace_direct(BTN_TRIG_Q, btn_trig_q_hook);
+            g_specials_on = !(e = getenv("SPLAT_OFFBAT_SPECIALS")) || atoi(e) != 0; g_sp_research = e && atoi(e) == 2;
+            int hq = g_sp_research && g_pad_held && g_pad_trig && rt_replace_direct(BTN_HELD_Q, btn_held_q_hook) && rt_replace_direct(BTN_TRIG_Q, btn_trig_q_hook);
             printf("offbat: button query hooks %s%c", hq ? "on" : "off", 10);
-            if (g_specials_on) { g_main_update = rt_hook_direct(0x7100ff25bcull, main_update_hook); printf("offbat: main update hook %s%c", g_main_update ? "on" : "NOT available", 10); }
+            if (g_sp_research) { g_main_update = rt_hook_direct(0x7100ff25bcull, main_update_hook); printf("offbat: main update hook %s%c", g_main_update ? "on" : "NOT available", 10); }
             printf("offbat: bots %s, input step hook %s%c", g_bots ? "on" : "off", g_input_step ? "on" : "NOT available", 10); fflush(stdout);
             if (!g_input_step) g_bots = 0;
             if (g_bots) rt_at_exit(at_exit_save);
