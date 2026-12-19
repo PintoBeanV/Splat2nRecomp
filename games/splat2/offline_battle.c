@@ -76,7 +76,7 @@ typedef struct {
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
     float prev_p[3]; long long prev_fr; uint32_t prev_btn, held, trig, hcnt[32], lastblk[0x28]; float sp_y0, sp_ymax; long long sp_deaths0;
-    long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float gauge, gauge_prev, ey_s; int wid, wcls; float wr; long long roll_at, flick_at; int sp_req; long long sp_active_until, sp_drain_at; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
+    long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float gauge, gauge_prev, ey_s; int wid, wcls, chg, volley, zr_held; float wr; long long roll_at, flick_at, zr_from, zr_wait_until, shield_until, hurt_at; int sp_req; long long sp_active_until, sp_drain_at; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
     float dbg_ey, dbg_d, dbg_fy; long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
     long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
     float aoff, aoff_t, apitch; long long aoff_at;
@@ -338,6 +338,15 @@ static const short g_wrange[][2] = {
     {3000, 145}, {3010, 110}, {3020, 147}, {3030, 150}, {3040, 207},
     {4000, 150}, {4010, 210}, {4020, 245}, {4030, 245}, {4040, 180},
     {5000, 95}, {5010, 125}, {5020, 160}, {5030, 170}, {5040, 140}, {6000, 125}, {6010, 150}, {6020, 118} };
+/* charge to full (frames) for Chargers and Splatlings, and a Splatling's volley after a full charge (about as long as
+ * the charge; Inkipedia: firing time grows with the charge). Squiffer 45, Splat Charger / Splatterscope 60, E-liter 92,
+ * Bamboozler 20, Goo Tuber 90; Mini 30, Heavy 60, Hydra 120, Ballpoint 60, Nautilus 50 (?: from memory, tune by play). */
+static int wcharge_of(int id) {
+    switch (id / 10 * 10) {
+    case 2000: return 45; case 2010: case 2020: return 60; case 2030: case 2040: return 92; case 2050: return 20; case 2060: return 90;
+    case 4000: return 30; case 4010: return 60; case 4020: return 120; case 4030: return 60; case 4040: return 50; }
+    return 0;
+}
 static int wclass_of(int id) {
     if (id < 200) return W_SHOOTER; if (id < 300) return W_BLASTER; if (id < 1000) return W_SHOOTER;
     if (id < 1100) return W_ROLLER; if (id < 2000) return W_BRUSH; if (id < 3000) return W_CHARGER;
@@ -356,6 +365,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     if (!o->rng) o->rng = (uint32_t)(pl >> 4) * 2654435761u + 1;
     {   int id = *(const int32_t *)(uintptr_t)(pl + PL_MAIN_ID);
         if (id != o->wid || o->wr == 0) { o->wid = id; o->wcls = wclass_of(id); o->wr = wrange_of(id) * 0.88f;
+            o->chg = wcharge_of(id); o->volley = o->chg * 6 / 5 + 10; o->zr_held = 0;
             if (g_diag) printf("offbat_wpn: bot %d main %d class %d fire range %.0f%c", (int)(o - g_ob), id, o->wcls, o->wr, 10); } }
     {   /* respawned (or super-jumped): a jump of 50+ between frames ends whatever it was doing */
         float jx = p[0] - o->prev_p[0], jz = p[2] - o->prev_p[2];
@@ -477,7 +487,8 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             const float *q = pos_of(g_ob[i].obj); float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz;
             if (fabsf(q[1] - p[1]) >= 120) continue;
             float dd = sqrtf(d) + 1e-6f, front = (dx * ff[0] + dz * ff[2]) / (dd * fl2);
-            float lim = (cool ? 70.0f : i == o->last_enemy ? 220.0f : front > 0.5f ? 200.0f : 120.0f) * sm;
+            float lim = (cool ? 70.0f : i == o->last_enemy ? 220.0f : front > 0.5f ? 200.0f : 120.0f) * sm
+                        * (o->wr > 110.0f && !cool ? o->wr / 110.0f : 1.0f);      /* long weapons look further */
             if (d > 100.0f * 100.0f) {      /* a nearer teammate is on it already: leave it (no pack) */
                 int taken = 0;
                 for (int j = 0; j < g_nob && !taken; j++) { const Ob *m = &g_ob[j]; if (m == o || m->team != o->team || m->enemy != i || fr - m->last > 5) continue;
@@ -598,6 +609,10 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
                 b |= BTN_ZR;
                 if (wc == W_SLOSHER) fy = clampf(fy + 0.10f + d * 0.0006f, -1.0f, 1.0f);      /* an arc: a bit over its head */
                 if (wc == W_BLASTER) fy = clampf(fy - 0.04f, -1.0f, 1.0f);      /* the burst: at its body / feet, never past it */
+                if (wc == W_CHARGER) { fy = sinf(clampf(atan2f(o->ey_s + 1.0f, d), -1.0f, 1.0f));      /* a straight line: no lob */
+                                       if (d > R * 0.4f) dx = dz = 0; }      /* stand and charge; too near = the trail back (above) */
+                if (wc == W_SPLATLING && fr < o->zr_wait_until) { float sd = (float)o->fside; dx = -ez * sd; dz = ex * sd; }      /* the volley: strafe */
+                if (wc == W_BRELLA && fr < o->shield_until) { dx = ex; dz = ez; }      /* shield up: push in behind it */
                 if (wc == W_DUALIES && d < R * 0.6f && fr >= o->roll_at && o->last_dmg > 0) {      /* hit: dodge roll sideways */
                     float sd = (float)o->fside; dx = -ez * sd; dz = ex * sd; b |= BTN_B; o->roll_at = fr + 90 + rnd(o) % 60; }
             }
@@ -783,7 +798,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     o->last_stick = sqrtf(*lx * *lx + *ly * *ly); o->mv[0] = dx; o->mv[1] = dz;
     if (fr - o->cam_fr == 0 || (o->cam_sx == 0 && o->cam_sy == 0)) { o->cam_sx = *lx; o->cam_sy = *ly; }      /* the stick of this sample */
     {   float dm = dmg_of(pl); InterlockedIncrement(&g_dmg_n); if (dm > 0) InterlockedIncrement(&g_dmg_pos);
-        if (dm > 0 && dm < o->last_dmg - 0.5f) InterlockedIncrement(&g_dmg_heal); if (dm > g_dmg_max) g_dmg_max = dm; o->last_dmg = dm; }
+        if (dm > 0 && dm < o->last_dmg - 0.5f) InterlockedIncrement(&g_dmg_heal); if (dm > g_dmg_max) g_dmg_max = dm; if (dm > o->last_dmg + 0.5f) o->hurt_at = fr; o->last_dmg = dm; }
     if (g_specials_on) {   /* special: ready = use it in a fight once it has reacted, or after a while anyway (many specials paint) */
         float ready = o->gauge;      /* the real gauge (player + 0x11a8, 0..1); the game starts the special at >= 1 */
         /* used = the points drain (the ready flag stays set while the special runs); then no more presses for a while */
@@ -826,6 +841,24 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
                 uint64_t ac = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC); float hd[2] = {(float)t, *ry};
                 if (rf && ac) { fwrite(hd, sizeof hd, 1, rf); fwrite((const void *)(uintptr_t)pl, 1, PLAYER_SIZE, rf); fwrite((const void *)(uintptr_t)ac, 1, 0x400, rf); fflush(rf); }
             }
+        }
+    }
+    {   /* the trigger, per weapon: the brain asks for "fire" (ZR held); chargers and splatlings charge and then let go
+         * (a charger fires on release; a splatling fires its volley, during which the trigger stays off); brellas tap
+         * (one shotgun blast per press) and hold it (the shield) for a while after being hit in a fight */
+        const int wc = o->wcls;
+        if ((wc == W_CHARGER || wc == W_SPLATLING) && o->chg > 0) {
+            if (fr < o->zr_wait_until) b &= ~BTN_ZR;
+            else if (b & BTN_ZR) {
+                if (!o->zr_held) { o->zr_held = 1; o->zr_from = fr; }
+                int need = o->chg + (wc == W_CHARGER ? 4 : 0);
+                if (o->enemy < 0 && wc == W_CHARGER) need = o->chg / 3;      /* painting: quick part charges */
+                if (fr - o->zr_from >= need) { o->zr_held = 0; o->zr_wait_until = fr + (wc == W_SPLATLING ? o->volley : 3); b &= ~BTN_ZR; }
+            } else o->zr_held = 0;
+        } else if (wc == W_BRELLA) {
+            if (o->enemy >= 0 && fr - o->hurt_at < 20 && fr >= o->shield_until + 120) o->shield_until = fr + 50;
+            if (fr < o->shield_until) b |= BTN_ZR;
+            else if (b & BTN_ZR) { if (fr - o->zr_from >= 22) o->zr_from = fr; else if (fr - o->zr_from >= 3) b &= ~BTN_ZR; }
         }
     }
     *btn = b;
@@ -1060,7 +1093,10 @@ static const int g_wave1[] = {
     1000, 1001, 1010, 1011, 1012, 1020, 1021, 1022, 1030, 1031,                             /* Rollers */
     1100, 1101, 1102, 1110, 1111, 1112,                                                     /* Brushes */
     3000, 3001, 3002, 3010, 3011, 3020, 3021, 3022, 3030, 3031, 3040, 3041,                 /* Sloshers */
-    5000, 5001, 5002, 5010, 5011, 5012, 5020, 5021, 5022, 5030, 5031, 5040, 5041 };         /* Dualies */
+    5000, 5001, 5002, 5010, 5011, 5012, 5020, 5021, 5022, 5030, 5031, 5040, 5041,           /* Dualies */
+    2000, 2001, 2002, 2010, 2011, 2012, 2020, 2021, 2022, 2030, 2031, 2040, 2041, 2050, 2051, 2052, 2060, 2061,      /* Chargers (wave 2) */
+    4000, 4001, 4002, 4010, 4011, 4012, 4020, 4021, 4030, 4031, 4040, 4041,                 /* Splatlings */
+    6000, 6001, 6010, 6011, 6012, 6020, 6021, 6022 };                                       /* Brellas */
 static int g_slot_main[8];      /* the main weapon given to each slot (-1 = the game's own) */      /* bot looks: the game's own random looks + gear (Options > GAME) */
 static void slot_fill_hook(Ctx *c) {
     uint64_t info = c->x[0];

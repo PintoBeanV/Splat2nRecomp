@@ -1190,7 +1190,7 @@ void opt_row(int i, ORow *r) {
             r->help = O.octo < 0 ? "Auto: Inklings only for now. Once the save's Octo Expansion clear is known, Octolings mix in after you beat it. Pick a share to have them now."
                                  : "This share of the bots are Octolings, the rest Inklings."; break;
         case 7: r->label = "Bot weapons"; snprintf(r->value, 96, O.wpn ? "Mixed" : "Splattershot only");
-            r->help = O.wpn ? "Each bot gets a random Shooter, Blaster, Roller, Brush, Slosher or Dualies with its own sub and special, and fights at that weapon's range. Chargers, Splatlings and Brellas come later."
+            r->help = O.wpn ? "Each bot gets a random main weapon of any class (Shooter, Blaster, Roller, Brush, Charger, Slosher, Splatling, Dualies, Brella) with its own sub and special, and fights the way that class is played, at its range."
                             : "Every bot uses the Splattershot (Splat Bombs, Splashdown)."; break;
         case 8: r->label = "How to play"; r->kind = OK_INFO; snprintf(r->value, 96, "OfflineBattle.bat");
             r->help = "For now an offline battle starts from OfflineBattle.bat in the game folder (a menu entry comes later). Settings apply at the next start."; break;
