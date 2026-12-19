@@ -104,6 +104,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--lang") && i + 1 < argc) cfg.language = argv[++i];
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
     }
+    {   /* 2026-12-19 (user's playthrough): the save slot this run plays, so the NEXT start of Splat2PC.exe / Play.bat moves
+         * this run's logs to logs\saves\<slot>\<start time>\ instead of deleting them */
+        const char *slot = testing_save_slot();
+        if (slot[0] && cfg.log_dir) {
+            char p[260]; snprintf(p, sizeof p, "%s\\save_slot.txt", cfg.log_dir);
+            FILE *f = fopen(p, "w"); if (f) { fputs(slot, f); fclose(f); }
+        }
+    }
     {   /* Splatoon 2 renderer defaults (2026-11-27, runs 135-141); a value already in the environment wins.
          * SSBU_VK_HANDOVER=0: no stage library for every program the game sets (Splatoon sets ~8000 per run; each amdvlk
          * cache hit costs ~46 ms). Only the vertex x fragment pairs recorded by earlier runs are made at start (~8 ms each,
