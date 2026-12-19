@@ -156,7 +156,7 @@ static void draw(HDC dc, int w, int h) {
         snprintf(s, sizeof s, "   BLOCKED %2lld%%%s dead %lld esc %lld new-goal %lld ret %lld clb %lld", d.blk_frames * 100 / alive,
                  d.down ? " (DOWN)" : d.blk_run ? " (now) " : "       ", d.deaths, d.escapes, d.regoals, d.retreats, d.climbs);
         text(dc, px, py, RGB(190, 190, 190), s); py += 16;
-        snprintf(s, sizeof s, "   wall-reroutes %lld  no clear shot %lld%%  in middle %lld%%  near mate %lld%%", d.reroutes, d.nolos * 100 / alive, d.mid * 100 / alive, d.nearm * 100 / alive);
+        snprintf(s, sizeof s, "   wall-reroutes %lld (hard unstick %lld)  no clear shot %lld%%  in middle %lld%%  near mate %lld%%", d.reroutes, d.unstick, d.nolos * 100 / alive, d.mid * 100 / alive, d.nearm * 100 / alive);
         text(dc, px, py, RGB(190, 190, 190), s); py += 16;
         /* time per mode */
         long long tot = 0; for (int m = 0; m < OBD_MODES; m++) tot += d.mode_frames[m];

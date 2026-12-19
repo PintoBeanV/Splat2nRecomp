@@ -84,7 +84,7 @@ typedef struct {
     int ring[8]; float ring_y[8]; int nring; float last_p[3];      /* its last sampled nodes (fall detection) */
     int goal_node, path[8], npath; long long path_at; int via_a, via_b; int explore;
     long long n_esc, n_ret, n_clb, mode_frames[OBD_MODES];      /* debug window counters */
-    float last_stick, mv[2], blk_p[3]; long long cam_upd; int was_down, still_n; long long deaths, down_frames, n_regoal; int blk_run, los; long long n_near, n_mid; long long corner_until, n_reroute; long long n_nolos; long long blk_frames, brain_frames, fight_since, fight_cool;
+    float last_stick, mv[2], blk_p[3]; long long cam_upd; int was_down, still_n; long long deaths, down_frames, n_regoal; int blk_run, los; long long n_unstick; long long n_near, n_mid; long long corner_until, n_reroute; long long n_nolos; long long blk_frames, brain_frames, fight_since, fight_cool;
 } Ob;
 static Ob g_ob[OB_MAX];
 static volatile LONG g_climbs, g_climbs_up, g_details;      /* diag counters */
@@ -203,7 +203,7 @@ static int los_clear(const float *p, const float *q) {
     return 1;
 }
 static float pitch_to(float dy, float d) {
-    float a = atan2f(dy + 6.0f, d) + (d > 30.0f ? (d - 30.0f) * 0.0012f : 0.0f);
+    float a = atan2f(dy + 1.0f, d) + (d > 70.0f ? (d - 70.0f) * 0.0015f : 0.0f);      /* at its body; a little lob far out */
     a = clampf(a, -1.0f, 1.0f);
     return sinf(a);
 }
@@ -328,6 +328,11 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             float bx2 = p[0] - o->blk_p[0], bz2 = p[2] - o->blk_p[2];
             if (o->last_stick > 0.5f && bx2 * bx2 + bz2 * bz2 < 2.0f * 2.0f && o->mode != M_CLIMB_INK && o->mode != M_SPIN &&
                 (p[0] - o->p0[0]) * (p[0] - o->p0[0]) + (p[2] - o->p0[2]) * (p[2] - o->p0[2]) > 40.0f * 40.0f) o->blk_run += 8; else o->blk_run = 0;      /* not on the spawn pad (countdown, respawn) */
+            if (o->blk_run >= 192) {      /* ~3 s pushing without moving, whatever it is doing: start over */
+                if (o->via_a >= 0) nav_bad(o->via_a, o->via_b);
+                o->blk_run = 0; o->enemy = -1; o->fight_cool = fr + 180; o->ntrail = 0; o->goal_until = 0; o->path_at = 0;
+                o->mode = M_PAINT; o->mode_until = fr + 200; o->n_unstick++; start_escape(o, p, fr);
+            }
             if (o->blk_run == 16 && o->enemy < 0 && o->via_a >= 0) { nav_bad(o->via_a, o->via_b); o->path_at = 0; o->corner_until = fr + 60; o->n_reroute++; }
             if (o->blk_run == 24 && g_diag) {
                 float a2[3] = {p[0] + o->mv[0] * 20.0f, p[1], p[2] + o->mv[1] * 20.0f}; int na = nav_node_at(a2), nh = nav_node_at(p); float qa[3] = {0, -999, 0}, qh[3] = {0, -999, 0};
@@ -565,7 +570,8 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     }
     /* blocked (pushing, not moving; mostly wading in enemy ink): shoot the ground just ahead of the way it wants to go
      * instead of pushing on, as a player would; no squid (it cannot swim in enemy ink) */
-    if (o->blk_run >= 16 && ink > 0.08f && o->mode != M_CLIMB_INK && o->mode != M_CLIMB_SWIM && (dx != 0 || dz != 0)) {
+    if (o->blk_run >= 16 && (o->mode == M_REFILL || o->mode == M_RETREAT)) { dx = dz = 0; }      /* refilling into a wall: stop, sit and refill */
+    else if (o->blk_run >= 16 && ink > 0.25f && o->mode != M_CLIMB_INK && o->mode != M_CLIMB_SWIM && (dx != 0 || dz != 0)) {
         fx = dx; fz = dz; fy = -0.5f; b = (b & ~BTN_ZL) | BTN_ZR;
     }
     {   /* keep apart from teammates (no pack walking): a push away from any closer than 30 */
@@ -972,7 +978,7 @@ known:;
             for (int t = 0; t < d.npath; t++) nav_pos(o2->path[t], d.path[t]);
             d.ntrail = o2->ntrail < 16 ? o2->ntrail : 16; memcpy(d.trail, o2->trail, sizeof d.trail);
             if (!d.local) o2->mode_frames[o2->enemy >= 0 ? 9 : (o2->mode >= 0 && o2->mode < 9 ? o2->mode : 0)]++;
-            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb; d.blk_run = o2->blk_run; d.blk_frames = o2->blk_frames; d.brain_frames = o2->brain_frames; d.down = is_down(pl); d.deaths = o2->deaths; d.down_frames = o2->down_frames; d.regoals = o2->n_regoal; d.reroutes = o2->n_reroute; d.nolos = o2->n_nolos; d.nearm = o2->n_near; d.mid = o2->n_mid;
+            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb; d.blk_run = o2->blk_run; d.blk_frames = o2->blk_frames; d.brain_frames = o2->brain_frames; d.down = is_down(pl); d.deaths = o2->deaths; d.down_frames = o2->down_frames; d.regoals = o2->n_regoal; d.reroutes = o2->n_reroute; d.nolos = o2->n_nolos; d.nearm = o2->n_near; d.unstick = o2->n_unstick; d.mid = o2->n_mid;
             g_obd[k] = d; if (g_nob > g_obd_n || g_nob < g_obd_n) g_obd_n = g_nob < OBD_MAX ? g_nob : OBD_MAX; g_obd_frame = fr;
         }
     }
