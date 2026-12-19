@@ -1186,7 +1186,7 @@ static const char *tower_pick(void) {
 static const char *offbat_stage(void) { return g_tower_map[0] ? g_tower_map : getenv("SPLAT_SCENE_MAP"); }
 void splat2_offbat_init(void) {
     const char *e = getenv("SPLAT_OFFBAT_BOTS");
-    g_tower = env_or_cfg("SPLAT_OFFBAT_TOWER", "tower", 1) != 0;
+    g_tower = env_or_cfg("SPLAT_OFFBAT_TOWER", "tower", 0) != 0;      /* off by default (user 2026-12-19), see offline_lobby.c */
     if ((!e || !atoi(e)) && !g_tower) return;
     g_looks = env_or_cfg("SPLAT_OFFBAT_LOOKS", "looks", 1) != 0;
     g_weapons = env_or_cfg("SPLAT_OFFBAT_WEAPONS", "weapons", 1) != 0; for (int i = 0; i < 8; i++) g_slot_main[i] = -1;

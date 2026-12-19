@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include "hostrt.h"
 #include "testing.h"
+#include <float.h>
+#include <xmmintrin.h>
 
 int gamedll_load(const char *path);
 int boot_run(int phase_limit);
@@ -30,6 +32,9 @@ void hle_hid_register(void);
 
 
 int main(int argc, char **argv) {
+    /* E036 (2026-12-19): the save picker (Direct2D) can leave this thread's float state changed; the game's main thread
+     * runs on it, and character creation's exposure came out 0 (black scene). Kept here, put back after the picker. */
+    const unsigned fp_mxcsr0 = _mm_getcsr(), fp_cw0 = _controlfp(0, 0);
     { void testing_wait_parent(void); testing_wait_parent(); }       /* a Testing-tab restart: the previous run must be gone first */
     const char *dll = "build\\splat2\\bin\\splat2_game.dll";
     RtConfig cfg = {0};
@@ -66,6 +71,11 @@ int main(int argc, char **argv) {
             const char *splat2_save_picker(void);
             const char *slot = splat2_save_picker();
             { void gfx_options_reload(void); gfx_options_reload(); }      /* the launcher's Options may have changed graphics.ini */
+            {   unsigned mx = _mm_getcsr(), cw = _controlfp(0, 0);      /* E036 */
+                printf("E036 float state after the save picker: mxcsr %08x (start %08x), x87/crt control %08x (start %08x)%s\n", mx, fp_mxcsr0, cw, fp_cw0,
+                       mx != fp_mxcsr0 || cw != fp_cw0 ? " -> put back" : "");
+                _controlfp(fp_cw0, _MCW_EM | _MCW_RC | _MCW_DN); _mm_setcsr(fp_mxcsr0);
+            }
             if (!slot || !slot[0]) return 0;
             char e[80]; snprintf(e, sizeof e, "SPLAT_SAVE=%s", slot); _putenv(e);
             SetEnvironmentVariableA("SPLAT_SAVE", slot);     /* also for a Testing-tab restart (child process) */

@@ -298,7 +298,7 @@ int splat2_offline_lobby_on(void) { return g_lobby_on; }   /* scene_jump.c: the 
 
 void splat2_offline_lobby_init(void) {
     const char *e;
-    int on = offbat_cfg_get("tower", 1);                     /* the Deca Tower offline: on with the tower setting */
+    int on = offbat_cfg_get("tower", 0);                     /* the Deca Tower offline: tower=1 in config\game.ini; OFF by default until offline works (user 2026-12-19: off for the first public release) */
     if ((e = getenv("SPLAT_LOBBY_FAKE"))) on = atoi(e);
     g_log_on = (e = getenv("SPLAT_LOBBY_LOG")) && atoi(e);
     if (on || g_log_on) {
