@@ -53,6 +53,7 @@
 #define BTN_B  0x2u
 #define BTN_ZL 0x4u
 #define BTN_ZR 0x20u
+#define BTN_R  0x4000u      /* sub weapon (hold = aim guide, release = throw) */
 #define OB_MAX 16
 #define TURN_RATE 0.10f      /* radians a frame (~6 degrees) */
 
@@ -84,12 +85,13 @@ typedef struct {
     int ring[8]; float ring_y[8]; int nring; float last_p[3];      /* its last sampled nodes (fall detection) */
     int goal_node, path[8], npath; long long path_at; int via_a, via_b; int explore;
     long long n_esc, n_ret, n_clb, mode_frames[OBD_MODES];      /* debug window counters */
-    float last_stick, mv[2], blk_p[3]; long long cam_upd; int was_down, still_n; long long deaths, down_frames, n_regoal; int blk_run, los; long long n_unstick; long long n_near, n_mid; long long corner_until, n_reroute; long long n_nolos; long long blk_frames, brain_frames, fight_since, fight_cool;
+    float last_stick, mv[2], blk_p[3]; long long cam_upd; int was_down, still_n; long long deaths, down_frames, n_regoal; int blk_run, los; int sub_hold; long long sub_cool, sub_check_at, n_sub; float sub_cost, sub_ink0, sub_dir[2], sub_pitch; long long n_unstick; long long n_near, n_mid; long long corner_until, n_reroute; long long n_nolos; long long blk_frames, brain_frames, fight_since, fight_cool;
 } Ob;
 static Ob g_ob[OB_MAX];
 static volatile LONG g_climbs, g_climbs_up, g_details;      /* diag counters */
 static int g_spectating;
 static float g_perch[3]; static int g_perch_ok;      /* SPLAT_OFFBAT_PERCH test aid */      /* the camera follows a bot (debug window / SPLAT_OFFBAT_VIEW): the local player is parked */
+static volatile LONG g_subs;      /* sub weapons thrown (all bots) */
 static int g_specials_on;      /* SPLAT_OFFBAT_SPECIALS=1: research, bots press their special (E071: it does not start yet) */
 static volatile LONG g_specials, g_specials_ok, g_retreats, g_ownswim, g_dmg_pos, g_dmg_heal, g_dmg_n; static float g_dmg_max;
 #define BTN_SPECIAL 0x40u      /* right-stick click (game bit 6) */
@@ -586,6 +588,30 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             dx = ux2 + px * 0.8f; dz = uz2 + pz * 0.8f;
         }
     }
+    /* sub weapon (R: hold = aim guide, release = throw; a Burst Bomb costs 40 % of the tank): in a fight at or past main
+     * range (or up onto a ledge), and now and then, with a full tank, far ahead into ground still to paint. The cost is
+     * learned from the first throw (the tank drop). */
+    if (!o->sub_cost) o->sub_cost = 0.40f;
+    if (o->sub_hold == 0 && fr >= o->sub_cool && ink >= 0 && !is_down(pl) && o->mode != M_CLIMB_INK && o->mode != M_CLIMB_SWIM && o->mode != M_REFILL && o->mode != M_RETREAT) {
+        float d = sqrtf(best);
+        if (o->enemy >= 0 && d > 55.0f && d < 140.0f && ink >= o->sub_cost + 0.05f && o->los && fr >= o->react_until && frand(o) < 0.05f) {
+            float l = d + 1e-3f; o->sub_dir[0] = ex / l; o->sub_dir[1] = ez / l;
+            o->sub_pitch = clampf(atan2f(ey, d) + 0.15f + (d - 55.0f) * 0.003f, -0.3f, 0.9f);      /* a lob: further = higher */
+            o->sub_hold = 10;
+        } else if (o->enemy < 0 && o->mode == M_PAINT && ink > 0.9f && (gx * gx + gz * gz) > 120.0f * 120.0f && frand(o) < 0.003f) {
+            float l = sqrtf(gx * gx + gz * gz); o->sub_dir[0] = gx / l; o->sub_dir[1] = gz / l; o->sub_pitch = 0.35f;
+            o->sub_hold = 10;
+        }
+        if (o->sub_hold) { o->sub_ink0 = ink; if (g_diag) printf("offbat_sub %lld: bot %d %s d %.0f ey %.0f pitch %.2f%c", fr, (int)(o - g_ob) + 1, o->enemy >= 0 ? "fight" : "paint", o->enemy >= 0 ? d : 0.0f, o->enemy >= 0 ? ey : 0.0f, o->sub_pitch, 10); }
+    }
+    if (o->sub_hold > 0) {
+        fx = o->sub_dir[0]; fz = o->sub_dir[1]; fy = sinf(o->sub_pitch); b = (b & ~(BTN_ZR | BTN_ZL)) | BTN_R;
+        if (--o->sub_hold == 0) { o->sub_check_at = fr + 25; o->sub_cool = fr + 360 + rnd(o) % 300; }
+    }
+    if (o->sub_check_at && fr >= o->sub_check_at) {
+        float drop = o->sub_ink0 - ink; o->sub_check_at = 0;
+        if (drop > 0.15f) { o->n_sub++; InterlockedIncrement(&g_subs); if (drop < 0.9f) o->sub_cost = drop; }
+    }
     /* aim: the right stick only turns the camera (the local player's), so the bot's aim is turned directly, at most
      * TURN_RATE a frame. The input step takes the aim from the player's aim component: [player + 0x11e8] + 0x284 (x y z;
      * +0x128 = a second value it copies to +0x5f4) -> +0x5d8 (and +0x5f8). Writing +0x5d8 itself did nothing. */
@@ -633,6 +659,15 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
                     printf("offbat_uptest: t %lld fy %.2f dy %.0f d %.0f | aim128 %.3f pl5f4 %.3f pl604 %.3f fwd_y %.2f%c", fr - o->first, fy, g_perch[1] - sp[1], hd,
                            ac ? *(const float *)(uintptr_t)(ac + 0x128) : -9.0f, *(const float *)(uintptr_t)(pl + 0x5f4), *(const float *)(uintptr_t)(pl + 0x604), *(const float *)(uintptr_t)(pl + 0x5dc), 10); }
             }
+        }
+    }
+    {   /* SPLAT_OFFBAT_SUBTEST=<k> research: bot k-1 holds R for 15 frames every 240 (t >= 2400), ink logged */
+        static int sk = -2; if (sk == -2) { const char *e = getenv("SPLAT_OFFBAT_SUBTEST"); sk = e ? atoi(e) : 0; }
+        long long t = fr - o->first;
+        if (sk > 0 && o == &g_ob[sk - 1] && t >= 2400) {
+            long long ph = (t - 2400) % 240;
+            if (ph < 60) { dx = dz = 0; b = ph < 15 ? BTN_R : 0; }
+            if (ph == 0 || ph == 14 || ph == 20 || ph == 40 || ph == 59) printf("offbat_subtest: t %lld ph %lld ink %.2f%c", t, ph, ink, 10);
         }
     }
     static int ryk = -2; if (ryk == -2) { const char *e = getenv("SPLAT_OFFBAT_RYTEST"); ryk = e ? atoi(e) : 0; }
@@ -978,7 +1013,7 @@ known:;
             for (int t = 0; t < d.npath; t++) nav_pos(o2->path[t], d.path[t]);
             d.ntrail = o2->ntrail < 16 ? o2->ntrail : 16; memcpy(d.trail, o2->trail, sizeof d.trail);
             if (!d.local) o2->mode_frames[o2->enemy >= 0 ? 9 : (o2->mode >= 0 && o2->mode < 9 ? o2->mode : 0)]++;
-            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb; d.blk_run = o2->blk_run; d.blk_frames = o2->blk_frames; d.brain_frames = o2->brain_frames; d.down = is_down(pl); d.deaths = o2->deaths; d.down_frames = o2->down_frames; d.regoals = o2->n_regoal; d.reroutes = o2->n_reroute; d.nolos = o2->n_nolos; d.nearm = o2->n_near; d.unstick = o2->n_unstick; d.mid = o2->n_mid;
+            memcpy(d.mode_frames, o2->mode_frames, sizeof d.mode_frames); d.escapes = o2->n_esc; d.retreats = o2->n_ret; d.climbs = o2->n_clb; d.blk_run = o2->blk_run; d.blk_frames = o2->blk_frames; d.brain_frames = o2->brain_frames; d.down = is_down(pl); d.deaths = o2->deaths; d.down_frames = o2->down_frames; d.regoals = o2->n_regoal; d.reroutes = o2->n_reroute; d.nolos = o2->n_nolos; d.nearm = o2->n_near; d.unstick = o2->n_unstick; d.subs = o2->n_sub; d.mid = o2->n_mid;
             g_obd[k] = d; if (g_nob > g_obd_n || g_nob < g_obd_n) g_obd_n = g_nob < OBD_MAX ? g_nob : OBD_MAX; g_obd_frame = fr;
         }
     }

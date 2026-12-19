@@ -153,8 +153,8 @@ static void draw(HDC dc, int w, int h) {
         text(dc, px, py, tc, s); py += 16;
         if (d.local) { py += 6; continue; }
         long long alive = d.brain_frames > 0 ? d.brain_frames : 1;      /* counted only while up */
-        snprintf(s, sizeof s, "   BLOCKED %2lld%%%s dead %lld esc %lld new-goal %lld ret %lld clb %lld", d.blk_frames * 100 / alive,
-                 d.down ? " (DOWN)" : d.blk_run ? " (now) " : "       ", d.deaths, d.escapes, d.regoals, d.retreats, d.climbs);
+        snprintf(s, sizeof s, "   BLOCKED %2lld%%%s dead %lld subs %lld esc %lld new-goal %lld ret %lld clb %lld", d.blk_frames * 100 / alive,
+                 d.down ? " (DOWN)" : d.blk_run ? " (now) " : "       ", d.deaths, d.subs, d.escapes, d.regoals, d.retreats, d.climbs);
         text(dc, px, py, RGB(190, 190, 190), s); py += 16;
         snprintf(s, sizeof s, "   wall-reroutes %lld (hard unstick %lld)  no clear shot %lld%%  in middle %lld%%  near mate %lld%%", d.reroutes, d.unstick, d.nolos * 100 / alive, d.mid * 100 / alive, d.nearm * 100 / alive);
         text(dc, px, py, RGB(190, 190, 190), s); py += 16;
