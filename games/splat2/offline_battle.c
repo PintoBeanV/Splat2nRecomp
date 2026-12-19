@@ -443,14 +443,14 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
      * fights up to 220; a fight that drags on (~5 s) is dropped for a while (then only enemies nearer than 70) */
     float ex = 0, ey = 0, ez = 0, best = 1e30f; o->last_enemy = o->enemy; o->enemy = -1;
     {   const float *ff = (const float *)(uintptr_t)(pl + PLAYER_FWD); float fl2 = sqrtf(ff[0] * ff[0] + ff[2] * ff[2]) + 1e-6f;
-        int cool = fr < o->fight_cool;
+        int cool = fr < o->fight_cool; float sm = 0.75f + 0.05f * (float)skill_of(o);      /* skill: sight x0.8 .. x1.25 */
         for (int i = 0; i < g_nob; i++) {
             if (g_ob[i].team == o->team || g_ob[i].team < 0 || fr - g_ob[i].last > 5) continue;
             if (g_ob[i].obj == g_local && g_spectating) continue;      /* the parked spectator is not there */
             const float *q = pos_of(g_ob[i].obj); float dx = q[0] - p[0], dz = q[2] - p[2], d = dx * dx + dz * dz;
             if (fabsf(q[1] - p[1]) >= 120) continue;
             float dd = sqrtf(d) + 1e-6f, front = (dx * ff[0] + dz * ff[2]) / (dd * fl2);
-            float lim = cool ? 70.0f : i == o->last_enemy ? 220.0f : front > 0.5f ? 200.0f : 120.0f;
+            float lim = (cool ? 70.0f : i == o->last_enemy ? 220.0f : front > 0.5f ? 200.0f : 120.0f) * sm;
             if (d > 100.0f * 100.0f) {      /* a nearer teammate is on it already: leave it (no pack) */
                 int taken = 0;
                 for (int j = 0; j < g_nob && !taken; j++) { const Ob *m = &g_ob[j]; if (m == o || m->team != o->team || m->enemy != i || fr - m->last > 5) continue;
@@ -480,7 +480,8 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             const float *q = pos_of(g_ob[i].obj); float qx = q[0] - p[0], qz = q[2] - p[2];
             if (qx * qx + qz * qz < 160.0f * 160.0f) { if (g_ob[i].team == o->team) mates++; else foes++; }
         }
-        if ((ink >= 0 && ink < 0.20f) || foes >= mates + 2) {
+        int skr = skill_of(o), margin = skr >= 8 ? 1 : skr <= 2 ? 99 : 2;      /* skill: 1-2 only retreat when dry, 8-10 already one down */
+        if ((ink >= 0 && ink < 0.20f) || foes >= mates + margin) {
             o->mode = M_RETREAT; o->mode_until = fr + 80 + rnd(o) % 60; o->ret_cool = o->mode_until + 200; o->n_ret++; InterlockedIncrement(&g_retreats);
         }
     }
@@ -527,9 +528,9 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     else if (o->enemy >= 0) {
         float d = sqrtf(best);
         /* like a player: a moment to react to a new enemy before firing, and an aim error that shrinks while tracking */
-        int sk = skill_of(o); float am = 1.0f + (float)(5 - sk) * 0.15f;      /* skill 1..10 (Options > GAME): reaction 20..2 frames (+0..10), aim error x1.6..x0.25 */
-        if (o->enemy != o->last_enemy) { o->react_until = fr + (22 - 2 * sk) + rnd(o) % 11; o->anoise = (frand(o) * 2 - 1) * 0.25f * am; o->anoise_at = 0; }
-        if (fr >= o->anoise_at) { float tr = (float)(fr - (o->react_until - 15)); float amp = (0.25f * expf(-tr / 50.0f) + 0.04f) * am;
+        int sk = skill_of(o); float am = 1.0f + (float)(5 - sk) * 0.3f; if (am < 0.2f) am = 0.2f;      /* skill 1..10 (Options > GAME): reaction 32..2 frames (+0..10), aim error x2.2..x0.2 (its steady floor x4.8..x0.04) */
+        if (o->enemy != o->last_enemy) { int rt = 12 + (5 - sk) * 5; o->react_until = fr + (rt < 2 ? 2 : rt) + rnd(o) % 11; o->anoise = (frand(o) * 2 - 1) * 0.25f * am; o->anoise_at = 0; }
+        if (fr >= o->anoise_at) { float tr = (float)(fr - (o->react_until - 15)); float amp = 0.25f * expf(-tr / 50.0f) * am + 0.04f * am * am;
                                   o->anoise_t = (frand(o) * 2 - 1) * amp; o->anoise_at = fr + 12; }
         o->anoise += (o->anoise_t - o->anoise) * 0.15f;
         { float c = cosf(o->anoise), sn = sinf(o->anoise); fx = ex * c + ez * sn; fz = ez * c - ex * sn; }
@@ -619,7 +620,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     if (!o->sub_cost) o->sub_cost = 0.40f;
     if (o->sub_hold == 0 && fr >= o->sub_cool && ink >= 0 && !is_down(pl) && o->mode != M_CLIMB_INK && o->mode != M_CLIMB_SWIM && o->mode != M_REFILL && o->mode != M_RETREAT) {
         float d = sqrtf(best);
-        if (o->enemy >= 0 && d > 55.0f && d < 140.0f && ink >= o->sub_cost + 0.05f && o->los && fr >= o->react_until && frand(o) < 0.05f) {
+        if (o->enemy >= 0 && d > 55.0f && d < 140.0f && ink >= o->sub_cost + 0.05f && o->los && fr >= o->react_until && frand(o) < 0.01f * (float)skill_of(o)) {
             float l = d + 1e-3f; o->sub_dir[0] = ex / l; o->sub_dir[1] = ez / l;
             o->sub_pitch = clampf(atan2f(ey, d) + 0.15f + (d - 55.0f) * 0.003f, -0.3f, 0.9f);      /* a lob: further = higher */
             o->sub_hold = 10;
@@ -746,7 +747,7 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
             if (g_diag) printf("offbat_spuse: %s%s mode %d btn %x pts %d -> %d bot %d fr %lld rise %.0f g11a8 %.3f req %d%c", ok ? "ok" : "no", died ? "(splatted)" : "", o->sp_mode, o->sp_btn, o->sp_pts0, sp_points(pl), (int)(o - g_ob), fr - 120, o->sp_ymax - o->sp_y0, o->gauge, rq, 10); }
         if (ready >= 0.99f && fr >= o->sp_busy_until && o->mode != M_CLIMB_SWIM && o->mode != M_RETREAT && o->mode != M_CLIMB_INK) {
             if (!o->sp_ready_at) o->sp_ready_at = fr;
-            int use = (o->enemy >= 0 && fr >= o->react_until && best < 150.0f * 150.0f) || fr - o->sp_ready_at > 900 + (long long)(o->rng % 600);
+            int use = (o->enemy >= 0 && fr >= o->react_until && best < 150.0f * 150.0f) || fr - o->sp_ready_at > 900 + (long long)(5 - skill_of(o)) * 120 + (long long)(o->rng % 600);
             if (getenv("SPLAT_OFFBAT_FULLSP")) use = 1;
             if (use && fr >= o->sp_press_at) { if (g_sp_research) { b |= BTN_SPECIAL; o->sp_pulse_until = fr + 10; } else o->sp_req = 1; o->sp_press_at = fr + 150; o->sp_check_at = fr + 120; o->sp_pts0 = sp_points(pl); o->sp_y0 = o->sp_ymax = p[1]; o->sp_deaths0 = o->deaths; o->sp_mode = o->mode; o->sp_btn = b; InterlockedIncrement(&g_specials); }
         } else if (ready < 0.99f) o->sp_ready_at = 0;
@@ -1088,7 +1089,14 @@ known:;
             int all = 1; for (int i = 0; i < g_nob && all; i++) if (fr - g_ob[i].last <= 5 && !is_down(g_ob[i].obj)) all = 0;
             if (!all) all_since = 0; else if (!all_since) all_since = fr; else if (fr - all_since >= 120) quit = 1;
         }
-        if (quit) { if (g_bots) nav_save(); printf("offbat: test run over at frame %lld, exiting%c", fr, 10); fflush(stdout); Sleep(100); ExitProcess(0); }
+        if (quit) { if (g_bots) nav_save();
+            {   /* per team: splats taken and the paint estimate (cells over half ours), for comparing skill settings */
+                const Ob *lo = ob_find(g_local); int lt = lo ? lo->team : -1, dth[2] = {0, 0}; float pc[2] = {0, 0};
+                for (int i = 0; i < g_nob; i++) if ((g_ob[i].team == 0 || g_ob[i].team == 1) && g_ob[i].obj != g_local) dth[g_ob[i].team] += (int)g_ob[i].deaths;      /* bots only */
+                for (int t = 0; t < 2; t++) for (int i2 = 0; i2 < PM_N; i2++) for (int j2 = 0; j2 < PM_N; j2++) pc[t] += g_pm[t][i2][j2] > 0.5f;
+                printf("offbat_result: team 0%s bots splatted %d, painted cells %.0f | team 1%s bots splatted %d, painted cells %.0f | skill allies %d enemies %d%c",
+                    lt == 0 ? " (human)" : "", dth[0], pc[0], lt == 1 ? " (human)" : "", dth[1], pc[1], g_skill_ally, g_skill_enemy, 10); }
+            printf("offbat: test run over at frame %lld, exiting%c", fr, 10); fflush(stdout); Sleep(100); ExitProcess(0); }
     }
     {   /* SPLAT_OFFBAT_PERCH=1 (test aid): from frame 1500 the local player is held on the highest walk-graph point within
          * 400 of the map centre (Humpback: the middle hill) facing down at the field; its splats are counted (bots shooting up) */
