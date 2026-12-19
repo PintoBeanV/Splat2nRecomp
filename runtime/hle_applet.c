@@ -46,6 +46,14 @@ static void oe_device_id(Ctx *c) { static const uint8_t id[16] = "Splat2PC-devic
 static void oe_get_volume(Ctx *c) { float one = 1.0f; memcpy((void *)(uintptr_t)A0, &one, 4); memcpy((void *)(uintptr_t)A1, &one, 4); }
 static void nifm_available(Ctx *c) { RET(0); }
 static void nifm_no_network(Ctx *c) { RET(R_NIFM_NO_NETWORK); }
+/* A game can be told when it asks for the network (2026-12-19: Splat2's Deca Tower turns that into an offline match).
+ * The request itself is never passed on: there is no network here, and HandleNetworkRequestResult still says so. */
+static void (*g_net_request_cb)(void);
+void rt_set_net_request_callback(void (*cb)(void)) { g_net_request_cb = cb; }
+static void nifm_submit(Ctx *c) {
+    (void)c; static int n; if (n++ < 20) rt_log("applet", "nifm SubmitNetworkRequest%s (offline: refused)\n", n == 20 ? " (no more of these)" : "");
+    if (g_net_request_cb) g_net_request_cb();
+}
 
 static const ImportDef defs[] = {
     {"_ZN2nn2oe10InitializeEv", nop}, {"_ZN2nn2oe17FinishStartupLogoEv", nop},
@@ -63,7 +71,7 @@ static const ImportDef defs[] = {
     {"_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb", nop},
     {"_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb", nop},
     {"_ZN2nn4nifm10InitializeEv", ret0}, {"_ZN2nn4nifm18IsNetworkAvailableEv", nifm_available},
-    {"_ZN2nn4nifm19SetLocalNetworkModeEb", nop}, {"_ZN2nn4nifm27SubmitNetworkRequestAndWaitEv", nop},
+    {"_ZN2nn4nifm19SetLocalNetworkModeEb", nop}, {"_ZN2nn4nifm27SubmitNetworkRequestAndWaitEv", nifm_submit}, {"_ZN2nn4nifm20SubmitNetworkRequestEv", nifm_submit},
     {"_ZN2nn4nifm26HandleNetworkRequestResultEv", nifm_no_network},
     {"_ZN2nn4nifm26GetCurrentPrimaryIpAddressEP7in_addr", nifm_no_network},
     {"_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", nifm_no_network},

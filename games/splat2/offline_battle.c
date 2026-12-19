@@ -1149,8 +1149,35 @@ static void slot_fill_hook(Ctx *c) {
     for (; nm[k] && k < 16; k++) w[k] = (uint16_t)(uint8_t)nm[k];
     w[k] = 0;
 }
+/* The Deca Tower (Phase 5, 2026-12-19). Offline, the tower's lobby (scene Lobby/Versus) asks "To play this game mode,
+ * you need to connect to the Internet. Cool?"; "Cool" sends the game to DayChange (the title screen: no network). With
+ * offline battles on (game.ini [offline_battles] tower=1, the default), scene_jump.c turns that change into a Versus
+ * match on a stage from here, with bots; after it the game comes back to the lobby by itself, and "Not cool" leaves.
+ * Stages: the 23 Turf War stages (MapInfo ids 0-22, the newest layouts), walk graphs from tools/70 (cache\offbat_nav). */
+static int g_tower = 0; static char g_tower_map[48];
+static const char *const g_tw_stages[] = {
+    "Fld_Ditch02_Vss", "Fld_Unduck00_Vss", "Fld_Venue02_Vss", "Fld_Wave00_Vss", "Fld_Upland00_Vss", "Fld_Nagasaki00_Vss",
+    "Fld_Tuzura00_Vss", "Fld_Amida01_Vss", "Fld_Pillar00_Vss", "Fld_Maze02_Vss", "Fld_Kawa00_Vss", "Fld_SkatePark02_Vss",
+    "Fld_Line00_Vss", "Fld_Warehouse01_Vss", "Fld_Tunnel02_Vss", "Fld_UpDown01_Vss", "Fld_Court00_Vss", "Fld_Quarry01_Vss",
+    "Fld_Athletic01_Vss", "Fld_Carousel00_Vss", "Fld_Nakasu02_Vss", "Fld_Office01_Vss", "Fld_Mirror00_Vss" };
+const char *splat2_offbat_tower_stage(void) {      /* scene_jump.c: the lobby's "Cool" -> a match; NULL = leave it alone */
+    if (!g_tower) return NULL;
+    enum { NS = sizeof g_tw_stages / sizeof g_tw_stages[0] };
+    const char *fx = getenv("SPLAT_OFFBAT_TOWER_STAGE");      /* test aid: always this stage */
+    static unsigned r = 0; if (!r) r = (unsigned)GetTickCount() * 2654435761u | 1u;
+    const char *m; int guard = 0;
+    do { r ^= r << 13; r ^= r >> 17; r ^= r << 5; m = g_tw_stages[r % NS]; } while (!strcmp(m, g_tower_map) && ++guard < 8);      /* not the same twice */
+    if (fx && *fx) m = fx;
+    snprintf(g_tower_map, sizeof g_tower_map, "%s", m);
+    g_bots = 1;      /* the tower's matches are bot matches */
+    printf("offbat: Deca Tower: offline match on %s%c", g_tower_map, 10); fflush(stdout);
+    return g_tower_map;
+}
+static const char *offbat_stage(void) { return g_tower_map[0] ? g_tower_map : getenv("SPLAT_SCENE_MAP"); }
 void splat2_offbat_init(void) {
-    const char *e = getenv("SPLAT_OFFBAT_BOTS"); if (!e || !atoi(e)) return;
+    const char *e = getenv("SPLAT_OFFBAT_BOTS");
+    g_tower = env_or_cfg("SPLAT_OFFBAT_TOWER", "tower", 1) != 0;
+    if ((!e || !atoi(e)) && !g_tower) return;
     g_looks = env_or_cfg("SPLAT_OFFBAT_LOOKS", "looks", 1) != 0;
     g_weapons = env_or_cfg("SPLAT_OFFBAT_WEAPONS", "weapons", 1) != 0; for (int i = 0; i < 8; i++) g_slot_main[i] = -1;
     {   /* Octolings among the bots: "octolings" = -1 auto (none until the save's Octo Expansion clear is mapped), else 0..100 % */
@@ -1166,9 +1193,9 @@ void offbat_player_tick(uint64_t pl) {
         g_init = 1;
         const char *e;
         g_diag = (e = getenv("SPLAT_OFFBAT_DIAG")) && atoi(e); if (g_diag && atoi(e) > 1) g_diag_every = atoi(e);
-        g_bots = (e = getenv("SPLAT_OFFBAT_BOTS")) && atoi(e);
+        g_bots = ((e = getenv("SPLAT_OFFBAT_BOTS")) && atoi(e)) || g_bots;      /* || the Deca Tower may have switched them on already */
         g_test = (e = getenv("SPLAT_OFFBAT_TEST")) ? atoi(e) : 0;
-        if (g_bots || g_diag) {
+        if (g_bots || g_diag || g_tower) {
             g_input_step = rt_hook_direct(INPUT_STEP, input_step_hook);
             g_pad_held = rt_guest_fn(0x71000d5d28ull); g_pad_trig = rt_guest_fn(0x71000d5d58ull);
             g_specials_on = env_or_cfg("SPLAT_OFFBAT_SPECIALS", "specials", 1) != 0; g_sp_research = (e = getenv("SPLAT_OFFBAT_SPECIALS")) && atoi(e) == 2;
@@ -1178,8 +1205,8 @@ void offbat_player_tick(uint64_t pl) {
             printf("offbat: button query hooks %s%c", hq ? "on" : "off", 10);
             if (g_sp_research) { g_main_update = rt_hook_direct(0x7100ff25bcull, main_update_hook); printf("offbat: main update hook %s%c", g_main_update ? "on" : "NOT available", 10); }
             printf("offbat: bots %s, input step hook %s%c", g_bots ? "on" : "off", g_input_step ? "on" : "NOT available", 10); fflush(stdout);
-            if (!g_input_step) g_bots = 0;
-            if (g_bots) rt_at_exit(at_exit_save);
+            if (!g_input_step) g_bots = g_tower = 0;
+            if (g_bots || g_tower) rt_at_exit(at_exit_save);
         }
     }
     if (!pl || !(g_bots || g_diag || g_test)) return;
@@ -1187,7 +1214,7 @@ void offbat_player_tick(uint64_t pl) {
     {   Ob *k = ob_find(pl); if (k && k->ctl_keep > 0) goto known; }      /* a bot pad-driven for its special is not the local player */
     if (*(volatile int32_t *)(uintptr_t)(pl + PLAYER_CTL) == 0 && g_local != pl) {
         g_local = pl; g_nob = 0;      /* a new local player = a new scene: forget the old list */
-        if (g_bots) { nav_save(); nav_load(getenv("SPLAT_SCENE_MAP")); pm_reset(); }
+        if (g_bots) { nav_save(); nav_load(offbat_stage()); pm_reset(); }
         printf("offbat: frame %lld: local player %llx%c", fr, (unsigned long long)pl, 10); fflush(stdout);
     }
 known:;

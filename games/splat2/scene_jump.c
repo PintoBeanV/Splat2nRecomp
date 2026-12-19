@@ -45,6 +45,7 @@ static char g_names[MAX_SCENES][32];
  * SPLAT_STAGEREC_WATCH=1), so it is written at the jump AND again at the new scene's first Env load (after the clear,
  * before the map load). */
 static int g_rec_pending;
+static int *g_tower_pending;
 static void stage_record_set(const char *when) {
     uint64_t gp = *(uint64_t *)(uintptr_t)(0x7102cfc000ull + 3976), rec = gp ? *(uint64_t *)(uintptr_t)gp : 0;
     if (rec && *(uint32_t *)(uintptr_t)(rec + 0x58) == 0x100 && *(uint64_t *)(uintptr_t)(rec + 0x50) == rec + 0x5c) {
@@ -203,6 +204,29 @@ static void reserve_probe(Ctx *c, uint64_t target) {
              * back to the developer map TestField00). Write the real map there, as the normal entry does. */
             if (g_map[0] && !getenv("SPLAT_SCENE_NOSTAGEREC")) { stage_record_set("jump"); g_rec_pending = 1; }
         } else if (g_target < 0) { printf("scene_jump: no scene called '%s' in the game's table; left as %s\n", want, scene_name(id)); fflush(stdout); }
+    }
+    static int tower_pending;      /* the lobby's message state (0x710149cc78, "Msg_Not_Download_Schedule") asks again every
+                                     * frame until the scene really changes: keep turning those into Versus until then */
+    if (tower_pending && !_stricmp(scene_name(id), "DayChange")) { int v = scene_id("Versus"); if (v >= 0) { c->x[21] = (uint32_t)v; id = (uint32_t)v; } }
+    else if (g_scene_now >= 0 && !_stricmp(g_names[g_scene_now], "Lobby/Versus") && (!_stricmp(scene_name(id), "DayChange") || !_stricmp(scene_name(id), "Versus"))) {
+        /* the Deca Tower offline (offline_battle.c): the lobby's "Cool" (connect) leads to DayChange = the title screen;
+         * with offline battles on it starts a bot match on the Versus scene instead. After a match, "Play again?" Yes
+         * comes back here and the lobby starts the next Versus itself, with no stage: it gets a new one too. (No = the
+         * Plaza.) */
+        const char *splat2_offbat_tower_stage(void);
+        const char *m = splat2_offbat_tower_stage(); int v = scene_id("Versus");
+        if (m && v >= 0) {
+            printf("scene_jump: Lobby/Versus -> Versus on %s (Deca Tower, offline battle)\n", m); fflush(stdout);
+            c->x[21] = (uint32_t)v; id = (uint32_t)v;
+            splat2_stage_redirect(m); snprintf(g_map_full, sizeof g_map_full, "%s", m);      /* also if it asks for TestField00 */
+            tower_pending = 1; g_tower_pending = &tower_pending;
+        }
+    }
+    if (!_stricmp(scene_name(id), "Plaza") && !stage_record_name()[0]) {
+        /* 2026-12-19 (Deca Tower): after a match the game goes to the Plaza without a stage (online, the lobby set it); an
+         * empty record makes the Plaza ask for the developer map TestField00 (not in the retail files: the run crawled) */
+        snprintf(g_map, sizeof g_map, "Fld_Plaza00_Plz"); snprintf(g_map_full, sizeof g_map_full, "Fld_Plaza00_Plz");
+        stage_record_set("Plaza without a stage"); g_rec_pending = 1;
     }
     if (!_stricmp(scene_name(id), "Mission")) {      /* the campaign kettle: its picker opens now; Back = the hub instead */
         int splat2_campaign_reserve(const char *stage);
@@ -375,6 +399,7 @@ static void envname_probe(Ctx *c, uint64_t target) {
 }
 static void env_first_probe(Ctx *c, uint64_t target) {      /* the jumped-to scene's first Env load: stage record again */
     (void)c; (void)target;
+    if (g_tower_pending && GetTickCount64() - g_scene_ms > 1500) *g_tower_pending = 0;      /* the tower's match is loading */
     if (g_log) { printf("scene_jump: first Env load of the scene: stage '%s'\n", stage_record_name()); fflush(stdout); }
     if (g_rec_pending) { g_rec_pending = 0; stage_record_set("scene start"); }
     else {      /* the kettle writes its destination after the scene change starts: catch it at the new scene's first Env load */
