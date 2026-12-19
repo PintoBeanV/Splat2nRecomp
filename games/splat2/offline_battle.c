@@ -76,7 +76,7 @@ typedef struct {
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
     float prev_p[3]; long long prev_fr; uint32_t prev_btn, held, trig, hcnt[32], lastblk[0x28]; float sp_y0, sp_ymax; long long sp_deaths0;
-    long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float gauge, gauge_prev; int sp_req; long long sp_active_until, sp_drain_at; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
+    long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float gauge, gauge_prev, ey_s; int sp_req; long long sp_active_until, sp_drain_at; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
     float dbg_ey, dbg_d, dbg_fy; long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
     long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
     float aoff, aoff_t, apitch; long long aoff_at;
@@ -229,7 +229,8 @@ static int los_clear(const float *p, const float *q) {
     return 1;
 }
 static float pitch_to(float dy, float d) {
-    float a = atan2f(dy + 1.0f, d) + (d > 70.0f ? (d - 70.0f) * 0.0015f : 0.0f);      /* at its body; a little lob far out */
+    float a = atan2f(dy + 1.0f, d) + (d > 95.0f ? (d - 95.0f) * 0.0008f : 0.0f);      /* at its body; a little lob only at the edge of range
+                                                                                  * (2026-12-19: past 70 x0.0015 overshot: user saw skill-10 bots aim above him) */
     a = clampf(a, -1.0f, 1.0f);
     return sinf(a);
 }
@@ -528,13 +529,14 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     else if (o->enemy >= 0) {
         float d = sqrtf(best);
         /* like a player: a moment to react to a new enemy before firing, and an aim error that shrinks while tracking */
+        if (o->enemy != o->last_enemy) o->ey_s = ey; else o->ey_s += (ey - o->ey_s) * 0.15f;      /* its height, followed with a short lag (a jump does not yank the aim up) */
         int sk = skill_of(o); float am = 1.0f + (float)(5 - sk) * 0.3f; if (am < 0.2f) am = 0.2f;      /* skill 1..10 (Options > GAME): reaction 32..2 frames (+0..10), aim error x2.2..x0.2 (its steady floor x4.8..x0.04) */
         if (o->enemy != o->last_enemy) { int rt = 12 + (5 - sk) * 5; o->react_until = fr + (rt < 2 ? 2 : rt) + rnd(o) % 11; o->anoise = (frand(o) * 2 - 1) * 0.25f * am; o->anoise_at = 0; }
         if (fr >= o->anoise_at) { float tr = (float)(fr - (o->react_until - 15)); float amp = 0.25f * expf(-tr / 50.0f) * am + 0.04f * am * am;
                                   o->anoise_t = (frand(o) * 2 - 1) * amp; o->anoise_at = fr + 12; }
         o->anoise += (o->anoise_t - o->anoise) * 0.15f;
         { float c = cosf(o->anoise), sn = sinf(o->anoise); fx = ex * c + ez * sn; fz = ez * c - ex * sn; }
-        fy = pitch_to(ey, d);
+        fy = pitch_to(o->ey_s, d);
         o->dbg_ey = ey; o->dbg_d = d; o->dbg_fy = fy;
         /* move: far or blocked = along the walk graph toward it (wx/wz is the planned waypoint); near = strafe across
          * its line of fire, the other way when the strafe stalls; too near = back off along its own trail */
