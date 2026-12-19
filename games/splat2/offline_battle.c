@@ -997,10 +997,33 @@ static const char *const g_name_a[] = { "Spicy", "Salty", "Fizzy", "Soggy", "Zes
     "Speedy", "Sneaky", "Sleepy", "Bouncy", "Crispy", "Mighty", "Fresh", "Tiny", "Wobbly", "Snappy", "Glossy" };
 static const char *const g_name_b[] = { "Seaweed", "Squid", "Urchin", "Shrimp", "Clam", "Kelp", "Mackerel", "Coral",
     "Barnacle", "Prawn", "Krill", "Minnow", "Starfish", "Sardine", "Pollock", "Tuna", "Oyster", "Anchovy", "Eel", "Mussel" };
+static int g_looks = 1, g_octo_pct = 0, g_names = 1;      /* bot looks: the game's own random looks + gear (Options > GAME) */
 static void slot_fill_hook(Ctx *c) {
     uint64_t info = c->x[0];
-    g_slot_fill(c);
+    if (g_looks) {      /* the filler's random mode (x2 = 0: random hair, skin, eyes, legwear, gear); x3 = 1 Inkling, 2 Octoling */
+        static unsigned rs = 0; if (!rs) rs = (unsigned)GetTickCount() * 2654435761u | 1u;
+        rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5;      /* xorshift32 */
+        c->x[2] = 0; c->x[3] = (rs % 100u) < (unsigned)g_octo_pct ? 2 : 1;
+    }
+    {   /* gear: the slots (+0x64 head, +0x84 clothes, +0xa4 shoes; 0x20 each: id, level, slots, main ability, 3 subs) must
+         * hold shop / SplatNet gear, ids 1000..19999 (below: defaults; 20000 and up: amiibo, Hero / Octo sets, unused):
+         * the whole roll is redone until they do (at most 12 times) */
+        Ctx keep = *c; int tries = 0;
+        for (;;) {
+            g_slot_fill(c);
+            if (!g_looks || !info) break;
+            int ok = 1; for (int k = 0; k < 3; k++) { uint32_t id = *(const uint32_t *)(uintptr_t)(info + 0x64 + 0x20 * k); if (id < 1000 || id >= 20000) ok = 0; }
+            if (ok || ++tries >= 12) break;
+            *c = keep;
+        }
+    }
     if (!info) return;
+    if (getenv("SPLAT_OFFBAT_LOOKLOG")) { const uint32_t *w = (const uint32_t *)(uintptr_t)(info + 0x3c);
+        printf("offbat_look: slot %d type %u hair %u skin %u eye %u tank %u btm %u | gear", *(const int32_t *)(uintptr_t)(info + 0x10), w[0], w[1], w[2], w[3],
+               *(const uint32_t *)(uintptr_t)(info + 0xc4), *(const uint32_t *)(uintptr_t)(info + 0xc8));
+        for (int k = 0; k < 3; k++) { const uint32_t *g = (const uint32_t *)(uintptr_t)(info + 0x64 + 0x20 * k); printf(" |"); for (int j = 0; j < 8; j++) printf(" %x", g[j]); }
+        printf("%c", 10); fflush(stdout); }
+    if (!g_names) return;
     enum { NA = sizeof g_name_a / sizeof g_name_a[0], NB = sizeof g_name_b / sizeof g_name_b[0] };
     static unsigned ra = 0xffffffffu, rb; if (ra == 0xffffffffu) { unsigned t = (unsigned)GetTickCount(); ra = t % NA; rb = (t / NA) % NB; }
     int slot = *(const int32_t *)(uintptr_t)(info + 0x10); if (slot < 0) slot = 0;
@@ -1013,7 +1036,11 @@ static void slot_fill_hook(Ctx *c) {
 }
 void splat2_offbat_init(void) {
     const char *e = getenv("SPLAT_OFFBAT_BOTS"); if (!e || !atoi(e)) return;
-    if (env_or_cfg("SPLAT_OFFBAT_NAMES", "names", 1)) { g_slot_fill = rt_hook_direct(SLOT_FILL, slot_fill_hook); printf("offbat: bot names %s%c", g_slot_fill ? "on" : "NOT available", 10); }
+    g_looks = env_or_cfg("SPLAT_OFFBAT_LOOKS", "looks", 1) != 0;
+    {   /* Octolings among the bots: "octolings" = -1 auto (none until the save's Octo Expansion clear is mapped), else 0..100 % */
+        int op = env_or_cfg("SPLAT_OFFBAT_OCTO", "octolings", -1); g_octo_pct = op < 0 ? 0 : op > 100 ? 100 : op; }
+    g_names = env_or_cfg("SPLAT_OFFBAT_NAMES", "names", 1) != 0;
+    if (g_names || g_looks) { g_slot_fill = rt_hook_direct(SLOT_FILL, slot_fill_hook); printf("offbat: bot names %s, looks %s (Octolings %d %%), hook %s%c", g_names ? "on" : "off", g_looks ? "random" : "default", g_octo_pct, g_slot_fill ? "on" : "NOT available", 10); }
     { int n = env_or_cfg("SPLAT_OFFBAT_PLAYERS", "team_size", 4); if (n == 6 || n == 3) return; }      /* 3 = 3 v 3 (the ini), 6 = 6 players (env) */
     g_dbg_lookup = rt_hook_direct(DBG_FLAG_LOOKUP, dbg_lookup_hook);
     printf("offbat: 4 v 4 hook %s%c", g_dbg_lookup ? "on" : "NOT available", 10); fflush(stdout);

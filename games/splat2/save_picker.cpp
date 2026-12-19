@@ -1073,7 +1073,7 @@ struct OptState {
     /* controls */
     InputProfile ip = {};
     /* game (offline battles, config\game.ini) */
-    int team = 4, sk_ally = 5, sk_enemy = 5, sp = 1, names = 1;
+    int team = 4, sk_ally = 5, sk_enemy = 5, sp = 1, names = 1, looks = 1, octo = -1;
 } O;
 const int SIZES[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
 const int NSIZE = 5;
@@ -1121,6 +1121,7 @@ void opt_load() {
     O.sk_ally = offbat_cfg_get("ally_skill", 5); O.sk_enemy = offbat_cfg_get("enemy_skill", 5);
     if (O.sk_ally < 1 || O.sk_ally > 10) O.sk_ally = 5; if (O.sk_enemy < 1 || O.sk_enemy > 10) O.sk_enemy = 5;
     O.sp = offbat_cfg_get("specials", 1) != 0; O.names = offbat_cfg_get("names", 1) != 0;
+    O.looks = offbat_cfg_get("looks", 1) != 0; O.octo = offbat_cfg_get("octolings", -1); if (O.octo > 100) O.octo = 100; if (O.octo < -1) O.octo = -1;
 }
 void opt_audio() {                                       // the sound device opens with the Audio tab (the game reuses it)
     if (O.audio) return; O.audio = true;
@@ -1133,7 +1134,7 @@ void opt_audio() {                                       // the sound device ope
     for (int i = 1; i < O.ndev; i++) if (cur && !strcmp(cur, O.devs[i])) O.dev = i;
     if (cur && cur[0] && !O.dev && O.ndev < 16) { snprintf(O.devs[O.ndev], 128, "%s", cur); O.missing = O.dev = O.ndev++; }      // the saved choice stays visible
 }
-int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 7; }
+int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 8; }
 float sens_frac(float s) { return logf(s / 0.1f) / logf(50.0f); }         // 0.1 .. 5.0, logarithmic like the Esc menu
 float frac_sens(float f) { return 0.1f * powf(50.0f, f < 0 ? 0 : f > 1 ? 1 : f); }
 void opt_row(int i, ORow *r) {
@@ -1183,9 +1184,12 @@ void opt_row(int i, ORow *r) {
             r->help = "Whether bots use their special weapon once its gauge is full (in a fight, or after a while anyway)."; break;
         case 4: r->label = "Bot names"; snprintf(r->value, 96, O.names ? "Word pairs" : "Player1, Player2 ...");
             r->help = "Word pairs: made-up names like \"Spicy Seaweed\" (two words, a new mix every start). Never real players' names."; break;
-        case 5: r->label = "Bot looks"; r->kind = OK_INFO; snprintf(r->value, 96, "Inklings (Octolings later)");
-            r->help = "Later: Octolings mix in after the Octo Expansion is beaten, with a setting for how many."; break;
-        case 6: r->label = "How to play"; r->kind = OK_INFO; snprintf(r->value, 96, "OfflineBattle.bat");
+        case 5: r->label = "Bot looks"; snprintf(r->value, 96, O.looks ? "Random" : "All the same");
+            r->help = "Random: each bot gets its own hairstyle, skin, eyes, legwear and gear (shop and SplatNet gear, with random abilities), rolled by the game. All the same: the game's plain test look."; break;
+        case 6: r->label = "Octolings"; if (O.octo < 0) snprintf(r->value, 96, "Auto"); else snprintf(r->value, 96, "%d %% of the bots", O.octo); r->dim = !O.looks;
+            r->help = O.octo < 0 ? "Auto: Inklings only for now. Once the save's Octo Expansion clear is known, Octolings mix in after you beat it. Pick a share to have them now."
+                                 : "This share of the bots are Octolings, the rest Inklings."; break;
+        case 7: r->label = "How to play"; r->kind = OK_INFO; snprintf(r->value, 96, "OfflineBattle.bat");
             r->help = "For now an offline battle starts from OfflineBattle.bat in the game folder (a menu entry comes later). Settings apply at the next start."; break;
         }
     } else switch (i) {
@@ -1249,6 +1253,8 @@ void opt_change(int i, int d) {                          // d = -1 / +1 (a step)
         case 2: O.sk_enemy += st; if (O.sk_enemy < 1) O.sk_enemy = d ? 1 : 10; if (O.sk_enemy > 10) O.sk_enemy = d ? 10 : 1; offbat_cfg_set("enemy_skill", O.sk_enemy); break;
         case 3: O.sp = !O.sp; offbat_cfg_set("specials", O.sp); break;
         case 4: O.names = !O.names; offbat_cfg_set("names", O.names); break;
+        case 5: O.looks = !O.looks; offbat_cfg_set("looks", O.looks); break;
+        case 6: { static const int V[6] = {-1, 0, 25, 50, 75, 100}; int k = 0; for (int j = 0; j < 6; j++) if (V[j] == O.octo) k = j; k = ((k + st) % 6 + 6) % 6; O.octo = V[k]; offbat_cfg_set("octolings", O.octo); break; }
         default: return;
         }
     } else {
