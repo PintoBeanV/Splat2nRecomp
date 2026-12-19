@@ -1162,6 +1162,9 @@ static const char *const g_tw_stages[] = {
     "Fld_Athletic01_Vss", "Fld_Carousel00_Vss", "Fld_Nakasu02_Vss", "Fld_Office01_Vss", "Fld_Mirror00_Vss" };
 const char *splat2_offbat_tower_stage(void) {      /* scene_jump.c: the lobby's "Cool" -> a match; NULL = leave it alone */
     if (!g_tower) return NULL;
+    {   /* user 2026-12-19: the tower must show the real lobby menus offline, not jump into a match at "Cool"; the jump
+         * stays as a test aid only (SPLAT_OFFBAT_TOWER_QUICK=1) until the lobby's own matchmaking hands us the match */
+        static int q = -1; if (q < 0) { const char *e = getenv("SPLAT_OFFBAT_TOWER_QUICK"); q = e && atoi(e); } if (!q) return NULL; }
     enum { NS = sizeof g_tw_stages / sizeof g_tw_stages[0] };
     const char *fx = getenv("SPLAT_OFFBAT_TOWER_STAGE");      /* test aid: always this stage */
     static unsigned r = 0; if (!r) r = (unsigned)GetTickCount() * 2654435761u | 1u;

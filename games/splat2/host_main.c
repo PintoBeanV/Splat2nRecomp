@@ -173,7 +173,8 @@ int main(int argc, char **argv) {
     { void splat2_ink_scan_init(void); splat2_ink_scan_init(); }
     { void splat2_prompt_font_init(void); splat2_prompt_font_init(); }   /* M003: the game's button prompts in the player's device (prompt_font.c) */
     { void splat2_save_snap_init(void); splat2_save_snap_init(); }        /* M005: plaintext save section per slot (save_snap.c) */
-    { void splat2_offbat_init(void); splat2_offbat_init(); }              /* offline battles: 4 v 4 (offline_battle.c) */
+    { void splat2_offbat_init(void); splat2_offbat_init(); }
+    { void splat2_offline_lobby_init(void); splat2_offline_lobby_init(); }              /* the Deca Tower lobby offline (offline_lobby.c) */
     { void splat2_cheats_init(void); splat2_cheats_init(); }              /* test cheats on the menu's Testing page (cheats.c) */          /* SPLAT_INKSCAN=<frame>: find the ink tank (ink_scan.c, test only) */       /* SPLAT_SCENE=<name>: scene jump (scene_jump.c) */
     return boot_run(phase);
 }
