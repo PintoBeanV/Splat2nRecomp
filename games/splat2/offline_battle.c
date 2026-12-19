@@ -611,15 +611,21 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
          * player (SPLAT_OFFBAT_UPTEST_FLAT=1: level, for comparison) */
         static int uk = -2, flat; static float sp[3]; static int sp_ok;
         if (uk == -2) { const char *e = getenv("SPLAT_OFFBAT_UPTEST"); uk = e ? atoi(e) : 0; flat = getenv("SPLAT_OFFBAT_UPTEST_FLAT") ? 1 : 0; }
-        if (uk > 0 && o == &g_ob[uk - 1] && g_perch_ok && fr - o->first >= 2400 && !is_down(pl)) {
+        static int pick = -1;      /* the first bot of the other team from the local player */
+        if (uk > 0 && pick < 0 && g_perch_ok) { int lt = -2; for (int i = 0; i < g_nob; i++) if (g_ob[i].obj == g_local) lt = g_ob[i].team;
+            for (int i = 0; i < g_nob && pick < 0; i++) if (g_ob[i].obj != g_local && g_ob[i].team >= 0 && lt >= 0 && g_ob[i].team != lt) pick = i;
+            if (pick >= 0) printf("offbat_uptest: enemy bot %d%c", pick + 1, 10); }
+        if (uk > 0 && pick >= 0 && o == &g_ob[pick] && g_perch_ok && fr - o->first >= 2400 && !is_down(pl)) {
             if (!sp_ok) { float bd = 1e9f; for (int i = 0; i < nav_count(); i++) { float q[3]; nav_pos(i, q); float hx2 = q[0] - g_perch[0], hz2 = q[2] - g_perch[2], hd = sqrtf(hx2 * hx2 + hz2 * hz2);
-                              if (g_perch[1] - q[1] >= 25.0f && hd >= 55.0f && hd <= 80.0f && fabsf(hd - 65.0f) < bd) { bd = fabsf(hd - 65.0f); memcpy(sp, q, sizeof sp); sp_ok = 1; } }
+                              if (g_perch[1] - q[1] >= 25.0f && hd >= 50.0f && hd <= 90.0f && fabsf(hd - 65.0f) < bd && los_clear(q, g_perch)) { bd = fabsf(hd - 65.0f); memcpy(sp, q, sizeof sp); sp_ok = 1; } }
                           printf("offbat_uptest: spot %.0f %.0f %.0f ok %d%c", sp[0], sp[1], sp[2], sp_ok, 10); if (!sp_ok) sp_ok = -1; }
             if (sp_ok > 0) {
                 static const int po[3] = {PLAYER_POS, 0x754, 0xeb0}; for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + po[k]); q[0] = sp[0]; q[1] = sp[1] + 1.0f; q[2] = sp[2]; }
                 fx = g_perch[0] - sp[0]; fz = g_perch[2] - sp[2]; float hd = sqrtf(fx * fx + fz * fz);
                 fy = flat ? 0.0f : pitch_to(g_perch[1] + 8.0f - sp[1], hd); dx = dz = 0; b = BTN_ZR;
-                if ((fr - o->first) % 60 == 0) printf("offbat_uptest: t %lld fy %.2f dy %.0f d %.0f%c", fr - o->first, fy, g_perch[1] - sp[1], hd, 10);
+                if ((fr - o->first) % 60 == 0) { uint64_t ac = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
+                    printf("offbat_uptest: t %lld fy %.2f dy %.0f d %.0f | aim128 %.3f pl5f4 %.3f pl604 %.3f fwd_y %.2f%c", fr - o->first, fy, g_perch[1] - sp[1], hd,
+                           ac ? *(const float *)(uintptr_t)(ac + 0x128) : -9.0f, *(const float *)(uintptr_t)(pl + 0x5f4), *(const float *)(uintptr_t)(pl + 0x604), *(const float *)(uintptr_t)(pl + 0x5dc), 10); }
             }
         }
     }
@@ -632,7 +638,12 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         rt_watch_arm(wb + wo, 4, 400); printf("offbat: watching +%llx%c", (unsigned long long)wo, 10);
     }
     uint64_t aim = rytest ? 0 : *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC);
-    if (aim) { float *a = (float *)(uintptr_t)(aim + 0x284), h = sqrtf(1.0f - fy * fy); a[0] = nx * h; a[1] = fy; a[2] = nz * h; }
+    /* pitch: a human's aim stays level (+0x284 y = 0) and the look up/down is an angle at aim +0x128 (radians, + = up;
+     * the game copies it to player +0x5f4 / +0x604), which is what the shot uses (0x7101092768). Writing the pitch into
+     * +0x284 tilted the body but the shots still flew level (user F9 flags 2026-12-18). */
+    static int oldp = -1; if (oldp < 0) oldp = getenv("SPLAT_OFFBAT_OLDPITCH") ? 1 : 0;
+    if (aim && oldp) { float *a = (float *)(uintptr_t)(aim + 0x284), h = sqrtf(1.0f - fy * fy); a[0] = nx * h; a[1] = fy; a[2] = nz * h; }
+    else if (aim) { float *a = (float *)(uintptr_t)(aim + 0x284); a[0] = nx; a[1] = 0; a[2] = nz; *(float *)(uintptr_t)(aim + 0x128) = asinf(clampf(fy, -0.99f, 0.99f)); }
     if (getenv("SPLAT_OFFBAT_CAMPITCH")) {      /* research: the hidden camera's pitch (angle from straight down; 0.96 .. 1.92 seen) */
         float cp = 1.5707963f + asinf(clampf(fy, -0.99f, 0.99f)); cp = clampf(cp, 0.96f, 1.92f);
         *(float *)(uintptr_t)(pl + 0x958) = cp; *(float *)(uintptr_t)(pl + 0xb54) = cp;
@@ -912,13 +923,13 @@ known:;
             if (dn && !was) { downs++; printf("offbat_perch: splatted #%d at frame %lld%c", downs, fr, 10); }
             was = dn;
             static int uk = -2; if (uk == -2) { const char *e = getenv("SPLAT_OFFBAT_UPTEST"); uk = e ? atoi(e) : 0; }
-            int tk = uk > 0 && uk - 1 < g_nob ? uk - 1 : -1;
+            int tk = -1; (void)uk;
             if (tk < 0) { int lt = -1; float bd = 1e30f; for (int i = 0; i < g_nob; i++) if (g_ob[i].obj == pl) lt = g_ob[i].team;      /* else: the nearest enemy */
                           for (int i = 0; i < g_nob; i++) { if (g_ob[i].obj == pl || g_ob[i].team == lt || fr - g_ob[i].last > 5 || is_down(g_ob[i].obj)) continue;
                               const float *q = pos_of(g_ob[i].obj); float ddx = q[0] - hp[0], ddz = q[2] - hp[2], dd = ddx * ddx + ddz * ddz; if (dd < bd) { bd = dd; tk = i; } } }
             if (tk >= 0) { uint64_t aimc = *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC); const float *bq = pos_of(g_ob[tk].obj);
                 if (aimc) { float v[3] = {bq[0] - hp[0], bq[1] - hp[1] - 10.0f, bq[2] - hp[2]}, l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) + 1e-6f; float *a = (float *)(uintptr_t)(aimc + 0x284); a[0] = v[0] / l; a[1] = v[1] / l; a[2] = v[2] / l; } }
-            if (!dn) { static const int po[3] = {PLAYER_POS, 0x754, 0xeb0}; for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + po[k]); q[0] = hp[0]; q[1] = hp[1] + 2.0f; q[2] = hp[2]; } }
+            if (!dn && on != 3 && !getenv("SPLAT_OFFBAT_PERCH_POINT")) { static const int po[3] = {PLAYER_POS, 0x754, 0xeb0}; for (int k = 0; k < 3; k++) { float *q = (float *)(uintptr_t)(pl + po[k]); q[0] = hp[0]; q[1] = hp[1] + 2.0f; q[2] = hp[2]; } }
         }
     }
     {   /* SPLAT_OFFBAT_VIEW=<k> (test aid): the local player is put behind bot k (1-based in seen order) every frame, so the
@@ -955,7 +966,7 @@ known:;
             ObDbg d; memset(&d, 0, sizeof d);
             d.valid = fr - o2->last <= 5; d.local = pl == g_local; d.team = o2->team; d.mode = o2->mode; d.fighting = o2->enemy >= 0;
             d.enemy = o2->enemy; d.stuck = o2->stuck; d.no_prog = o2->no_prog; d.btn = d.local ? 0 : o2->held;
-            memcpy(d.p, pos_of(pl), sizeof d.p); memcpy(d.f, (const void *)(uintptr_t)(pl + PLAYER_FWD), sizeof d.f);
+            memcpy(d.p, pos_of(pl), sizeof d.p); memcpy(d.f, (const void *)(uintptr_t)(pl + PLAYER_FWD), sizeof d.f); if (!getenv("SPLAT_OFFBAT_OLDPITCH")) d.f[1] = sinf(*(const float *)(uintptr_t)(pl + 0x604));      /* the pitch angle the shots use */
             memcpy(d.goal, o2->goal, sizeof d.goal); d.ink = ink_of(pl);
             d.npath = o2->npath > 0 ? (o2->npath < 8 ? o2->npath : 8) : 0;
             for (int t = 0; t < d.npath; t++) nav_pos(o2->path[t], d.path[t]);
