@@ -1073,7 +1073,7 @@ struct OptState {
     /* controls */
     InputProfile ip = {};
     /* game (offline battles, config\game.ini) */
-    int team = 4, sk_ally = 5, sk_enemy = 5, sp = 1, names = 1, looks = 1, octo = -1;
+    int team = 4, sk_ally = 5, sk_enemy = 5, sp = 1, names = 1, looks = 1, octo = -1, wpn = 1;
 } O;
 const int SIZES[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
 const int NSIZE = 5;
@@ -1121,7 +1121,7 @@ void opt_load() {
     O.sk_ally = offbat_cfg_get("ally_skill", 5); O.sk_enemy = offbat_cfg_get("enemy_skill", 5);
     if (O.sk_ally < 1 || O.sk_ally > 10) O.sk_ally = 5; if (O.sk_enemy < 1 || O.sk_enemy > 10) O.sk_enemy = 5;
     O.sp = offbat_cfg_get("specials", 1) != 0; O.names = offbat_cfg_get("names", 1) != 0;
-    O.looks = offbat_cfg_get("looks", 1) != 0; O.octo = offbat_cfg_get("octolings", -1); if (O.octo > 100) O.octo = 100; if (O.octo < -1) O.octo = -1;
+    O.looks = offbat_cfg_get("looks", 1) != 0; O.wpn = offbat_cfg_get("weapons", 1) != 0; O.octo = offbat_cfg_get("octolings", -1); if (O.octo > 100) O.octo = 100; if (O.octo < -1) O.octo = -1;
 }
 void opt_audio() {                                       // the sound device opens with the Audio tab (the game reuses it)
     if (O.audio) return; O.audio = true;
@@ -1134,7 +1134,7 @@ void opt_audio() {                                       // the sound device ope
     for (int i = 1; i < O.ndev; i++) if (cur && !strcmp(cur, O.devs[i])) O.dev = i;
     if (cur && cur[0] && !O.dev && O.ndev < 16) { snprintf(O.devs[O.ndev], 128, "%s", cur); O.missing = O.dev = O.ndev++; }      // the saved choice stays visible
 }
-int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 8; }
+int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 9; }
 float sens_frac(float s) { return logf(s / 0.1f) / logf(50.0f); }         // 0.1 .. 5.0, logarithmic like the Esc menu
 float frac_sens(float f) { return 0.1f * powf(50.0f, f < 0 ? 0 : f > 1 ? 1 : f); }
 void opt_row(int i, ORow *r) {
@@ -1189,7 +1189,10 @@ void opt_row(int i, ORow *r) {
         case 6: r->label = "Octolings"; if (O.octo < 0) snprintf(r->value, 96, "Auto"); else snprintf(r->value, 96, "%d %% of the bots", O.octo); r->dim = !O.looks;
             r->help = O.octo < 0 ? "Auto: Inklings only for now. Once the save's Octo Expansion clear is known, Octolings mix in after you beat it. Pick a share to have them now."
                                  : "This share of the bots are Octolings, the rest Inklings."; break;
-        case 7: r->label = "How to play"; r->kind = OK_INFO; snprintf(r->value, 96, "OfflineBattle.bat");
+        case 7: r->label = "Bot weapons"; snprintf(r->value, 96, O.wpn ? "Mixed" : "Splattershot only");
+            r->help = O.wpn ? "Each bot gets a random Shooter, Blaster, Roller, Brush, Slosher or Dualies with its own sub and special, and fights at that weapon's range. Chargers, Splatlings and Brellas come later."
+                            : "Every bot uses the Splattershot (Splat Bombs, Splashdown)."; break;
+        case 8: r->label = "How to play"; r->kind = OK_INFO; snprintf(r->value, 96, "OfflineBattle.bat");
             r->help = "For now an offline battle starts from OfflineBattle.bat in the game folder (a menu entry comes later). Settings apply at the next start."; break;
         }
     } else switch (i) {
@@ -1254,6 +1257,7 @@ void opt_change(int i, int d) {                          // d = -1 / +1 (a step)
         case 3: O.sp = !O.sp; offbat_cfg_set("specials", O.sp); break;
         case 4: O.names = !O.names; offbat_cfg_set("names", O.names); break;
         case 5: O.looks = !O.looks; offbat_cfg_set("looks", O.looks); break;
+        case 7: O.wpn = !O.wpn; offbat_cfg_set("weapons", O.wpn); break;
         case 6: { static const int V[6] = {-1, 0, 25, 50, 75, 100}; int k = 0; for (int j = 0; j < 6; j++) if (V[j] == O.octo) k = j; k = ((k + st) % 6 + 6) % 6; O.octo = V[k]; offbat_cfg_set("octolings", O.octo); break; }
         default: return;
         }

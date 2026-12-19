@@ -76,7 +76,7 @@ typedef struct {
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
     float prev_p[3]; long long prev_fr; uint32_t prev_btn, held, trig, hcnt[32], lastblk[0x28]; float sp_y0, sp_ymax; long long sp_deaths0;
-    long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float gauge, gauge_prev, ey_s; int sp_req; long long sp_active_until, sp_drain_at; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
+    long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float gauge, gauge_prev, ey_s; int wid, wcls; float wr; long long roll_at, flick_at; int sp_req; long long sp_active_until, sp_drain_at; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
     float dbg_ey, dbg_d, dbg_fy; long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
     long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
     float aoff, aoff_t, apitch; long long aoff_at;
@@ -325,12 +325,38 @@ static int plan_detail(Ob *o, const float *p, float ax, float az) {
     }
     return o->ndet >= 6;
 }
+/* Weapon classes (Phase 4, 2026-12-19; playstyles: OFFLINE_BATTLES_PLAN.md Phase 4). The player object keeps its main
+ * weapon id at +0x448 (found by giving each slot a known main). Range = WeaponInfo_Main "Range" (the matchmaking range;
+ * variants share their family's); the bot fires from 0.88 x that (110 for the Splattershot, 125, as tuned). */
+#define PL_MAIN_ID 0x448
+enum { W_SHOOTER, W_BLASTER, W_ROLLER, W_BRUSH, W_CHARGER, W_SLOSHER, W_SPLATLING, W_DUALIES, W_BRELLA };
+static const short g_wrange[][2] = {
+    {0, 80}, {10, 110}, {20, 117}, {30, 110}, {40, 125}, {50, 133}, {60, 125}, {70, 170}, {80, 180}, {90, 225},
+    {200, 110}, {210, 133}, {220, 170}, {230, 110}, {240, 167}, {250, 192}, {300, 135}, {310, 170}, {400, 200},
+    {1000, 95}, {1010, 118}, {1020, 185}, {1030, 140}, {1100, 70}, {1110, 105},
+    {2000, 185}, {2010, 260}, {2020, 280}, {2030, 310}, {2040, 330}, {2050, 210}, {2060, 210},
+    {3000, 145}, {3010, 110}, {3020, 147}, {3030, 150}, {3040, 207},
+    {4000, 150}, {4010, 210}, {4020, 245}, {4030, 245}, {4040, 180},
+    {5000, 95}, {5010, 125}, {5020, 160}, {5030, 170}, {5040, 140}, {6000, 125}, {6010, 150}, {6020, 118} };
+static int wclass_of(int id) {
+    if (id < 200) return W_SHOOTER; if (id < 300) return W_BLASTER; if (id < 1000) return W_SHOOTER;
+    if (id < 1100) return W_ROLLER; if (id < 2000) return W_BRUSH; if (id < 3000) return W_CHARGER;
+    if (id < 4000) return W_SLOSHER; if (id < 5000) return W_SPLATLING; if (id < 6000) return W_DUALIES; return W_BRELLA;
+}
+static float wrange_of(int id) {
+    int fam = id < 1000 ? id / 10 * 10 : id / 10 * 10;
+    for (unsigned i = 0; i < sizeof g_wrange / sizeof g_wrange[0]; i++) if (g_wrange[i][0] == fam) return (float)g_wrange[i][1];
+    return 125.0f;
+}
 static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float *rx, float *ry, uint32_t *btn) {
     const float *p = pos_of(pl);
     float home[3], away[3];
     *lx = *ly = *rx = *ry = 0; *btn = 0;
     if (!base_of(o->team, home) || !base_of(1 - o->team, away)) return;
     if (!o->rng) o->rng = (uint32_t)(pl >> 4) * 2654435761u + 1;
+    {   int id = *(const int32_t *)(uintptr_t)(pl + PL_MAIN_ID);
+        if (id != o->wid || o->wr == 0) { o->wid = id; o->wcls = wclass_of(id); o->wr = wrange_of(id) * 0.88f;
+            if (g_diag) printf("offbat_wpn: bot %d main %d class %d fire range %.0f%c", (int)(o - g_ob), id, o->wcls, o->wr, 10); } }
     {   /* respawned (or super-jumped): a jump of 50+ between frames ends whatever it was doing */
         float jx = p[0] - o->prev_p[0], jz = p[2] - o->prev_p[2];
         if (o->prev_fr && fr - o->prev_fr < 10 && jx * jx + jz * jz > 50.0f * 50.0f) {
@@ -551,15 +577,32 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
         if (o->blk_run >= 56) { o->blk_run = 0; o->fight_cool = fr + 120; start_escape(o, p, fr); }      /* still: get out */
         float eq[3] = {p[0] + ex, p[1] + ey, p[2] + ez};
         int los = (fr & 3) ? o->los : (o->los = los_clear(p, eq));
-        int above = ey > 10.0f && d < 130.0f;      /* on a ledge over it: spray up at it like a player, back off for an angle */
-        if ((!los && !above) || d > 110.0f) o->fnav_until = fr + 20;      /* nothing to hit from here: get there (up the ramp) */
-        if (d > 80.0f || fr < o->fnav_until) { dx = wx - p[0]; dz = wz - p[2]; }
-        else if (d > 40.0f) { float s = (float)o->fside; dx = -ez * s + ex * 0.2f; dz = ex * s + ez * 0.2f; }
+        /* the weapon sets the distances: fire range R (110 for the Splattershot), close in past 0.73 R, strafe down
+         * to 0.36 R, nearer = back off. Rollers and brushes close in instead (flick in range, run over up close). */
+        const float R = o->wr > 0 ? o->wr : 110.0f; const int wc = o->wcls;
+        const int melee = wc == W_ROLLER || wc == W_BRUSH;
+        int above = ey > 10.0f && d < R * 1.18f;      /* on a ledge over it: spray up at it like a player, back off for an angle */
+        if ((!los && !above) || d > R) o->fnav_until = fr + 20;      /* nothing to hit from here: get there (up the ramp) */
+        if (melee && fr >= o->fnav_until) { dx = ex; dz = ez; }      /* straight at it */
+        else if (d > R * 0.73f || fr < o->fnav_until) { dx = wx - p[0]; dz = wz - p[2]; }
+        else if (d > R * 0.36f) { float s = (float)o->fside; dx = -ez * s + ex * 0.2f; dz = ex * s + ez * 0.2f; }
         else { int k = o->ntrail > 2 ? 2 : o->ntrail - 1; const float *t = o->trail[(o->ntrail - 1 - (k > 0 ? k : 0)) & 15];
                dx = t[0] - p[0]; dz = t[2] - p[2]; if (dx * dx + dz * dz < 4.0f) { dx = -ex; dz = -ez; } }
         if (above && !los && d < 70.0f) { dx = -ex; dz = -ez; }      /* right under the edge: step back */
-        if (fr >= o->react_until && (los || above) && d <= 110.0f) b |= BTN_ZR;
-        else if (!los || d > 110.0f) {      /* on the way: paint the ground ahead instead of the wall in between */
+        if (fr >= o->react_until && (los || above) && d <= R) {
+            if (melee) {      /* roller / brush: up close keep the trigger held and run it over; in range, flick (tap) */
+                if (d < 26.0f) b |= BTN_ZR;
+                else if (fr >= o->flick_at) { b |= BTN_ZR; if (fr >= o->flick_at + 2) o->flick_at = fr + (wc == W_BRUSH ? 8 : 34); }
+                fy = clampf(fy + (wc == W_ROLLER ? 0.12f : 0.05f), -1.0f, 1.0f);      /* a fling is an arc */
+            } else {
+                b |= BTN_ZR;
+                if (wc == W_SLOSHER) fy = clampf(fy + 0.10f + d * 0.0006f, -1.0f, 1.0f);      /* an arc: a bit over its head */
+                if (wc == W_BLASTER) fy = clampf(fy - 0.04f, -1.0f, 1.0f);      /* the burst: at its body / feet, never past it */
+                if (wc == W_DUALIES && d < R * 0.6f && fr >= o->roll_at && o->last_dmg > 0) {      /* hit: dodge roll sideways */
+                    float sd = (float)o->fside; dx = -ez * sd; dz = ex * sd; b |= BTN_B; o->roll_at = fr + 90 + rnd(o) % 60; }
+            }
+        }
+        else if (!los || d > R) {      /* on the way: paint the ground ahead instead of the wall in between */
             o->n_nolos += !los; if (ink > 0.35f && (dx != 0 || dz != 0)) { fx = dx; fz = dz; fy = -0.35f; b |= BTN_ZR; }
         }
     }
@@ -853,6 +896,13 @@ static void input_step_hook(Ctx *c) {
     uint64_t pl = c->x[0];
     Ob *o = ob_find(pl);
     if (o) o->steps++;
+    if (o && o->steps == 120 && getenv("SPLAT_OFFBAT_WSCAN")) {      /* research: where the player keeps its main weapon id */
+        static const int want[] = {210, 300, 1010, 1110, 3000, 5010, 230, 310};
+        printf("offbat_wscan: ob %d local %d:", (int)(o - g_ob), pl == g_local);
+        for (int off = 0; off < 0x8000; off += 4) { int32_t v = *(const int32_t *)(uintptr_t)(pl + off);
+            for (int j = 0; j < 8; j++) if (v == want[j]) { printf(" %x=%d", off, v); break; } }
+        printf("%c", 10); fflush(stdout);
+    }
     uint64_t st;
     if (!g_bots || !o || !g_local || pl == g_local || o->team < 0 || !(st = ctrl_state())) { g_input_step(c); return; }
     float lx, ly, rx, ry; uint32_t btn;
@@ -997,9 +1047,25 @@ static const char *const g_name_a[] = { "Spicy", "Salty", "Fizzy", "Soggy", "Zes
     "Speedy", "Sneaky", "Sleepy", "Bouncy", "Crispy", "Mighty", "Fresh", "Tiny", "Wobbly", "Snappy", "Glossy" };
 static const char *const g_name_b[] = { "Seaweed", "Squid", "Urchin", "Shrimp", "Clam", "Kelp", "Mackerel", "Coral",
     "Barnacle", "Prawn", "Krill", "Minnow", "Starfish", "Sardine", "Pollock", "Tuna", "Oyster", "Anchovy", "Eel", "Mussel" };
-static int g_looks = 1, g_octo_pct = 0, g_names = 1;      /* bot looks: the game's own random looks + gear (Options > GAME) */
+static int g_looks = 1, g_octo_pct = 0, g_names = 1, g_weapons = 1;
+/* Bot weapons (Phase 4, 2026-12-19): main weapon ids from Mush/WeaponInfo_Main (sub + special come with the main, from the
+ * game's own set builder 0x71000e90a0(set, main id); the slot's set is 16 bytes at +0x4c). First wave = the classes a
+ * hold-to-fire brain can use: Shooters, Blasters, Rollers, Brushes, Sloshers, Dualies (Chargers, Splatlings and Brellas
+ * need their own fire logic first). amiibo / Octo Expansion-only mains left out. */
+#define WSET_FN 0x71000e90a0ull
+static const int g_wave1[] = {
+    0, 1, 2, 10, 11, 12, 20, 21, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62, 70, 71, 72, 80, 81, 90, 91, 300, 301, 302,
+    310, 311, 312, 400, 401,                                                                /* Shooters */
+    200, 201, 202, 210, 211, 220, 221, 222, 230, 231, 240, 241, 242, 250, 251,              /* Blasters */
+    1000, 1001, 1010, 1011, 1012, 1020, 1021, 1022, 1030, 1031,                             /* Rollers */
+    1100, 1101, 1102, 1110, 1111, 1112,                                                     /* Brushes */
+    3000, 3001, 3002, 3010, 3011, 3020, 3021, 3022, 3030, 3031, 3040, 3041,                 /* Sloshers */
+    5000, 5001, 5002, 5010, 5011, 5012, 5020, 5021, 5022, 5030, 5031, 5040, 5041 };         /* Dualies */
+static int g_slot_main[8];      /* the main weapon given to each slot (-1 = the game's own) */      /* bot looks: the game's own random looks + gear (Options > GAME) */
 static void slot_fill_hook(Ctx *c) {
     uint64_t info = c->x[0];
+    /* slot 0 is the local player (2026-12-19: its player object got slot 0's weapon): leave it to the game entirely */
+    if (!info || *(const int32_t *)(uintptr_t)(info + 0x10) == 0) { g_slot_fill(c); return; }
     if (g_looks) {      /* the filler's random mode (x2 = 0: random hair, skin, eyes, legwear, gear); x3 = 1 Inkling, 2 Octoling */
         static unsigned rs = 0; if (!rs) rs = (unsigned)GetTickCount() * 2654435761u | 1u;
         rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5;      /* xorshift32 */
@@ -1018,6 +1084,19 @@ static void slot_fill_hook(Ctx *c) {
         }
     }
     if (!info) return;
+    {   int slot = *(const int32_t *)(uintptr_t)(info + 0x10);
+        if (g_weapons && slot >= 0 && slot < 8) {
+            static void (*wfn)(Ctx *); if (!wfn) wfn = rt_guest_fn(WSET_FN);
+            static unsigned rw = 0; if (!rw) rw = (unsigned)GetTickCount() * 2246822519u | 1u;
+            rw ^= rw << 13; rw ^= rw >> 17; rw ^= rw << 5;
+            int id = g_wave1[rw % (sizeof g_wave1 / sizeof g_wave1[0])];
+            const char *fx = getenv("SPLAT_OFFBAT_WEAPON_LIST");      /* test aid: "id,id,..." per slot */
+            if (fx) { int k = 0; const char *q = fx; while (*q && k < slot) { if (*q++ == ',') k++; } if (*q) id = atoi(q); }
+            if (wfn) { Ctx c2 = *c; c2.x[0] = info + 0x4c; c2.x[1] = (uint64_t)(uint32_t)id; c2.x[30] = 0; wfn(&c2); g_slot_main[slot] = id; }
+            printf("offbat_weapon: slot %d main %d set %d %d %d %d%c", slot, id, ((const int32_t *)(uintptr_t)(info + 0x4c))[0], ((const int32_t *)(uintptr_t)(info + 0x4c))[1],
+                   ((const int32_t *)(uintptr_t)(info + 0x4c))[2], ((const int32_t *)(uintptr_t)(info + 0x4c))[3], 10); fflush(stdout);
+        }
+    }
     if (getenv("SPLAT_OFFBAT_LOOKLOG")) { const uint32_t *w = (const uint32_t *)(uintptr_t)(info + 0x3c);
         printf("offbat_look: slot %d type %u hair %u skin %u eye %u tank %u btm %u | gear", *(const int32_t *)(uintptr_t)(info + 0x10), w[0], w[1], w[2], w[3],
                *(const uint32_t *)(uintptr_t)(info + 0xc4), *(const uint32_t *)(uintptr_t)(info + 0xc8));
@@ -1037,10 +1116,11 @@ static void slot_fill_hook(Ctx *c) {
 void splat2_offbat_init(void) {
     const char *e = getenv("SPLAT_OFFBAT_BOTS"); if (!e || !atoi(e)) return;
     g_looks = env_or_cfg("SPLAT_OFFBAT_LOOKS", "looks", 1) != 0;
+    g_weapons = env_or_cfg("SPLAT_OFFBAT_WEAPONS", "weapons", 1) != 0; for (int i = 0; i < 8; i++) g_slot_main[i] = -1;
     {   /* Octolings among the bots: "octolings" = -1 auto (none until the save's Octo Expansion clear is mapped), else 0..100 % */
         int op = env_or_cfg("SPLAT_OFFBAT_OCTO", "octolings", -1); g_octo_pct = op < 0 ? 0 : op > 100 ? 100 : op; }
     g_names = env_or_cfg("SPLAT_OFFBAT_NAMES", "names", 1) != 0;
-    if (g_names || g_looks) { g_slot_fill = rt_hook_direct(SLOT_FILL, slot_fill_hook); printf("offbat: bot names %s, looks %s (Octolings %d %%), hook %s%c", g_names ? "on" : "off", g_looks ? "random" : "default", g_octo_pct, g_slot_fill ? "on" : "NOT available", 10); }
+    if (g_names || g_looks || g_weapons) { g_slot_fill = rt_hook_direct(SLOT_FILL, slot_fill_hook); printf("offbat: bot names %s, looks %s (Octolings %d %%), hook %s%c", g_names ? "on" : "off", g_looks ? "random" : "default", g_octo_pct, g_slot_fill ? "on" : "NOT available", 10); }
     { int n = env_or_cfg("SPLAT_OFFBAT_PLAYERS", "team_size", 4); if (n == 6 || n == 3) return; }      /* 3 = 3 v 3 (the ini), 6 = 6 players (env) */
     g_dbg_lookup = rt_hook_direct(DBG_FLAG_LOOKUP, dbg_lookup_hook);
     printf("offbat: 4 v 4 hook %s%c", g_dbg_lookup ? "on" : "NOT available", 10); fflush(stdout);
