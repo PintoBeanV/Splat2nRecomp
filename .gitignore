@@ -60,3 +60,6 @@ saves_old/
 # Scenery piece library (cut from the user's game files: never commit)
 pieces/
 tools/piece_cut/obj/
+
+# web pages the user saved for research (not ours to ship)
+Webrips/
