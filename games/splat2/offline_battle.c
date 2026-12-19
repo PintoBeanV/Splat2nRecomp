@@ -75,7 +75,7 @@ typedef struct {
     /* brain */
     uint32_t rng; float goal[3]; long long goal_until, mode_until, check_at; int mode; float check_p[3];
     int stuck; int enemy; float aim_err; float best_gd; int no_prog; int tries, replan; float esc_dir[2]; float esc_to[3]; int esc_back;
-    float prev_p[3]; long long prev_fr; uint32_t prev_btn, held, trig;
+    float prev_p[3]; long long prev_fr; uint32_t prev_btn, held, trig, hcnt[32], lastblk[0x28]; float sp_y0, sp_ymax; long long sp_deaths0;
     long long ret_cool, sp_ready_at, sp_press_at, sp_check_at, sp_busy_until; float last_dmg; int32_t sp_pts0; int sp_mode; uint32_t sp_btn; long long sp_pulse_until; int ctl_keep; int32_t ctl_saved; float climb_to[3]; float det[10][3]; int ndet, idet; long long det_wp_at;
     float dbg_ey, dbg_d, dbg_fy; long long react_until; int last_enemy; float anoise, anoise_t; long long anoise_at;
     long long fight_goal_at, fstall_at, fnav_until; float fstall_p[3]; int fside, fstalls; float spin;
@@ -92,6 +92,7 @@ static volatile LONG g_climbs, g_climbs_up, g_details;      /* diag counters */
 static int g_spectating;
 static float g_perch[3]; static int g_perch_ok;      /* SPLAT_OFFBAT_PERCH test aid */      /* the camera follows a bot (debug window / SPLAT_OFFBAT_VIEW): the local player is parked */
 static volatile LONG g_subs;      /* sub weapons thrown (all bots) */
+static volatile LONG g_mu_wraps;
 static int g_specials_on;      /* SPLAT_OFFBAT_SPECIALS=1: research, bots press their special (E071: it does not start yet) */
 static volatile LONG g_specials, g_specials_ok, g_retreats, g_ownswim, g_dmg_pos, g_dmg_heal, g_dmg_n; static float g_dmg_max;
 #define BTN_SPECIAL 0x40u      /* right-stick click (game bit 6) */
@@ -120,6 +121,16 @@ static uint64_t ctrl_state(void) {
     uint64_t p = *(volatile uint64_t *)(uintptr_t)CTRL_G; if (!p) return 0;
     uint64_t ct = *(volatile uint64_t *)(uintptr_t)p; if (!ct) return 0;
     return *(volatile uint64_t *)(uintptr_t)ct;
+}
+/* the per-controller pad blocks the merged one (ctrl_state) is built from (0x7101964bfc): [[0x7102cff5b8]] +0x340 list
+ * (+0x338 count) and +0x350; the special reads one of these, not the merged block (E071) */
+static int ctrl_blocks(uint64_t *out, int max) {
+    uint64_t g = *(volatile uint64_t *)(uintptr_t)0x7102cff5b8ull; if (!g) return 0;
+    uint64_t m = *(volatile uint64_t *)(uintptr_t)g; if (!m) return 0;
+    int n = 0; uint32_t cnt = *(volatile uint32_t *)(uintptr_t)(m + 0x338); uint64_t lst = *(volatile uint64_t *)(uintptr_t)(m + 0x340);
+    for (uint32_t i = 0; lst && i < cnt && i < 9 && n < max; i++) { uint64_t b = *(volatile uint64_t *)(uintptr_t)(lst + 8 * i); if (b) out[n++] = b; }
+    uint64_t b = *(volatile uint64_t *)(uintptr_t)(m + 0x350); if (b && n < max) { b = *(volatile uint64_t *)(uintptr_t)b; if (b) out[n++] = b; }
+    return n;
 }
 static uint32_t rnd(Ob *o) { o->rng = o->rng * 1664525u + 1013904223u; return o->rng >> 8; }
 static float frand(Ob *o) { return (float)(rnd(o) & 0xffff) / 65535.0f; }
@@ -716,16 +727,17 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     if (g_specials_on) {   /* special: ready = use it in a fight once it has reacted, or after a while anyway (many specials paint) */
         float ready = sp_ready(pl);
         /* used = the points drain (the ready flag stays set while the special runs); then no more presses for a while */
-        if (o->sp_check_at && fr >= o->sp_check_at) { int ok = sp_points(pl) < o->sp_pts0 - 20; if (ok) { InterlockedIncrement(&g_specials_ok); o->sp_busy_until = fr + 480; } o->sp_check_at = 0;
-            if (g_diag) printf("offbat_spuse: %s mode %d btn %x pts %d -> %d bot %d fr %lld%c", ok ? "ok" : "no", o->sp_mode, o->sp_btn, o->sp_pts0, sp_points(pl), (int)(o - g_ob), fr - 40, 10); }
+        if (o->sp_check_at && p[1] > o->sp_ymax) o->sp_ymax = p[1];
+        if (o->sp_check_at && fr >= o->sp_check_at) { int died = o->deaths != o->sp_deaths0 || is_down(pl); int ok = !died && sp_points(pl) < o->sp_pts0 - 20; if (ok) { InterlockedIncrement(&g_specials_ok); o->sp_busy_until = fr + 480; } o->sp_check_at = 0;
+            if (g_diag) printf("offbat_spuse: %s%s mode %d btn %x pts %d -> %d bot %d fr %lld rise %.0f wraps %ld%c", ok ? "ok" : "no", died ? "(splatted)" : "", o->sp_mode, o->sp_btn, o->sp_pts0, sp_points(pl), (int)(o - g_ob), fr - 40, o->sp_ymax - o->sp_y0, g_mu_wraps, 10); }
         if (ready >= 0.99f && fr >= o->sp_busy_until && o->mode != M_CLIMB_SWIM && o->mode != M_RETREAT && o->mode != M_CLIMB_INK) {
             if (!o->sp_ready_at) o->sp_ready_at = fr;
             int use = (o->enemy >= 0 && fr >= o->react_until && best < 150.0f * 150.0f) || fr - o->sp_ready_at > 900 + (long long)(o->rng % 600);
             if (getenv("SPLAT_OFFBAT_FULLSP")) use = 1;
-            if (use && fr >= o->sp_press_at) { b |= BTN_SPECIAL; o->sp_pulse_until = fr + 10; o->sp_press_at = fr + 90; o->sp_check_at = fr + 40; o->sp_pts0 = sp_points(pl); o->sp_mode = o->mode; o->sp_btn = b; InterlockedIncrement(&g_specials); }
+            if (use && fr >= o->sp_press_at) { b |= BTN_SPECIAL; o->sp_pulse_until = fr + 10; o->sp_press_at = fr + 90; o->sp_check_at = fr + 40; o->sp_pts0 = sp_points(pl); o->sp_y0 = o->sp_ymax = p[1]; o->sp_deaths0 = o->deaths; o->sp_mode = o->mode; o->sp_btn = b; InterlockedIncrement(&g_specials); }
         } else if (ready < 0.99f) o->sp_ready_at = 0;
         /* a few presses in a row (on, off, on ...): one single-frame press was often missed */
-        if (fr < o->sp_pulse_until) { b &= ~(BTN_ZR | BTN_ZL); if (!(fr & 1)) b |= BTN_SPECIAL; }      /* hands off the triggers */
+        if (fr < o->sp_pulse_until) { b &= ~(BTN_ZR | BTN_ZL); b |= BTN_SPECIAL; }      /* held ~10 frames, hands off the triggers */
     }
     {   /* SPLAT_OFFBAT_RYTEST=<k> research: bot k-1's right stick up (t 3000-3060) then down (3200-3260); its player
          * object and aim component every 2 frames (t 2900-3400) -> logs\run\rytest.bin */
@@ -787,6 +799,23 @@ static void btn_q(Ctx *c, void (*test)(Ctx *), int trig) {
 static void btn_held_q_hook(Ctx *c) { btn_q(c, g_pad_held, 0); }
 static void btn_trig_q_hook(Ctx *c) { btn_q(c, g_pad_trig, 1); }
 
+/* the player's main update (0x7100ff25bc) runs after the input step; if the special start is checked there, it sees a
+ * bot as not pad-driven and the local player's pad. While a bot is pressing its special, it gets its own pad and
+ * control type 0 for that update too (E071 test). */
+static void (*g_main_update)(Ctx *c);
+static void main_update_hook(Ctx *c) {
+    uint64_t pl = c->x[0], st; Ob *o = ob_find(pl);
+    if (!g_specials_on || !o || pl == g_local || !((o->lastblk[0] | o->lastblk[0x22]) & BTN_SPECIAL) || !(st = ctrl_state())) { g_main_update(c); return; }      /* held or just released */
+    uint8_t saved[0xa0]; memcpy(saved, (const void *)(uintptr_t)(st + 0x10), sizeof saved);
+    memcpy((void *)(uintptr_t)(st + 0x10), o->lastblk, sizeof o->lastblk);
+    uint64_t cb[10]; int ncb = ctrl_blocks(cb, 10); static uint8_t cs[10][0xa0];
+    for (int k = 0; k < ncb; k++) { if (cb[k] == st) { cb[k] = 0; continue; } memcpy(cs[k], (const void *)(uintptr_t)(cb[k] + 0x10), 0xa0); memcpy((void *)(uintptr_t)(cb[k] + 0x10), o->lastblk, sizeof o->lastblk); }
+    volatile int32_t *ctl = (volatile int32_t *)(uintptr_t)(pl + PLAYER_CTL); int32_t c0 = *ctl; *ctl = 0;
+    g_main_update(c);
+    *ctl = c0; memcpy((void *)(uintptr_t)(st + 0x10), saved, sizeof saved);
+    for (int k = 0; k < ncb; k++) if (cb[k]) memcpy((void *)(uintptr_t)(cb[k] + 0x10), cs[k], 0xa0);
+    InterlockedIncrement(&g_mu_wraps);
+}
 static void input_step_hook(Ctx *c) {
     uint64_t pl = c->x[0];
     Ob *o = ob_find(pl);
@@ -797,10 +826,19 @@ static void input_step_hook(Ctx *c) {
     brain(o, pl, frame_now(), &lx, &ly, &rx, &ry, &btn);
     /* the bot's pad in the global controller state, only for this step */
     /* held = +0x10; pressed-this-frame ("trigger", what one-shot actions like the special read) = +0x94 */
-    uint32_t sb = *(volatile uint32_t *)(uintptr_t)(st + 0x10), st94 = *(volatile uint32_t *)(uintptr_t)(st + 0x94); float ss[4]; memcpy(ss, (const void *)(uintptr_t)(st + 0xa0), sizeof ss);
-    float bs[4] = {lx, ly, rx, ry};
-    *(volatile uint32_t *)(uintptr_t)(st + 0x10) = btn; o->trig = btn & ~o->prev_btn; o->held = btn; *(volatile uint32_t *)(uintptr_t)(st + 0x94) = o->trig; o->prev_btn = btn;
-    memcpy((void *)(uintptr_t)(st + 0xa0), bs, sizeof bs);
+    /* the whole pad block (0x7101962e48 builds it): +0x10 held, +0x14 + 4 b = frames bit b is held, +0x94 pressed,
+     * +0x98 released, +0x9c repeat, +0xa0 sticks. All of it is the bot's during its step (the special reads more than
+     * held/pressed: E071), then the local player's is put back. */
+    uint8_t saved[0xa0]; memcpy(saved, (const void *)(uintptr_t)(st + 0x10), sizeof saved);
+    uint64_t cb[10]; int ncb = g_specials_on ? ctrl_blocks(cb, 10) : 0; static uint8_t csaved[10][0xa0];
+    for (int k = 0; k < ncb; k++) { if (cb[k] == st) { cb[k] = 0; continue; } memcpy(csaved[k], (const void *)(uintptr_t)(cb[k] + 0x10), 0xa0); }
+    uint32_t blk[0x28]; memset(blk, 0, sizeof blk); float bs[4] = {lx, ly, rx, ry};
+    o->trig = btn & ~o->prev_btn; o->held = btn;
+    for (int k = 0; k < 32; k++) o->hcnt[k] = (btn >> k & 1) ? o->hcnt[k] + 1 : 0;
+    blk[0] = btn; for (int k = 0; k < 32 && k + 1 < 0x21; k++) blk[1 + k] = o->hcnt[k];
+    blk[0x21] = o->trig; blk[0x22] = o->prev_btn & ~btn; blk[0x23] = o->trig; memcpy(&blk[0x24], bs, sizeof bs);
+    memcpy((void *)(uintptr_t)(st + 0x10), blk, sizeof blk); o->prev_btn = btn; memcpy(o->lastblk, blk, sizeof blk);
+    for (int k = 0; k < ncb; k++) if (cb[k]) memcpy((void *)(uintptr_t)(cb[k] + 0x10), blk, sizeof blk);
     volatile int32_t *ctl = (volatile int32_t *)(uintptr_t)(pl + PLAYER_CTL);
     if (o->ctl_keep > 0 && --o->ctl_keep == 0) *ctl = o->ctl_saved;      /* the special's few pad-driven frames are over */
     int32_t ctl0 = o->ctl_keep > 0 ? o->ctl_saved : *ctl;
@@ -818,7 +856,8 @@ static void input_step_hook(Ctx *c) {
             *(int *)(uintptr_t)(pl + 0x10e4), *(uint32_t *)(uintptr_t)(pl + 0x354), *(uint8_t *)(uintptr_t)(pl + 0x430), *(uint8_t *)(uintptr_t)(pl + 0x10e0),
             (unsigned long long)np, lx, ly, sb[0], sb[1], btn, ink_of(pl), 10); fflush(stdout);
     }
-    *(volatile uint32_t *)(uintptr_t)(st + 0x10) = sb; *(volatile uint32_t *)(uintptr_t)(st + 0x94) = st94; memcpy((void *)(uintptr_t)(st + 0xa0), ss, sizeof ss);
+    memcpy((void *)(uintptr_t)(st + 0x10), saved, sizeof saved);
+    for (int k = 0; k < ncb; k++) if (cb[k]) memcpy((void *)(uintptr_t)(cb[k] + 0x10), csaved[k], 0xa0);
 }
 
 static void report(long long fr) {
@@ -865,11 +904,12 @@ static void watch(uint64_t pl, long long fr) {
     {   /* SPLAT_OFFBAT_FULLSP=1 research: the local player's special points kept high ([pl + 0x1000] + 0x30) */
         static int fs = -1; if (fs < 0) fs = getenv("SPLAT_OFFBAT_FULLSP") ? 1 : 0;
         if (fs < 0) {} else if (fs == 1 && getenv("SPLAT_OFFBAT_FULLSP")[0] == '2') fs = 2;
-        if (fs == 2 && fr == 1200) for (int i = 0; i < g_nob; i++) { uint64_t c = *(const uint64_t *)(uintptr_t)(g_ob[i].obj + 0x1000); if (c && g_ob[i].obj != g_local) *(int32_t *)(uintptr_t)(c + 0x30) = 1000; }
-        if (fs == 2 && fr % 60 == 0 && fr >= 1140 && fr <= 2400 && pl == g_local) { char ln[400]; int n = snprintf(ln, sizeof ln, "offbat_sp %lld:", fr);
+        static long long fsat = -1; if (fsat < 0) { const char *e = getenv("SPLAT_OFFBAT_FULLSP_AT"); fsat = e ? atoll(e) : 1200; }
+        if (fs == 2 && fr == fsat) for (int i = 0; i < g_nob; i++) { uint64_t c = *(const uint64_t *)(uintptr_t)(g_ob[i].obj + 0x1000); if (c && (g_ob[i].obj != g_local || getenv("SPLAT_OFFBAT_FULLSP_LOCAL"))) *(int32_t *)(uintptr_t)(c + 0x30) = 1000; }
+        if (fs == 2 && fr % 60 == 0 && fr >= fsat - 60 && fr <= fsat + 1200 && pl == g_local) { char ln[400]; int n = snprintf(ln, sizeof ln, "offbat_sp %lld:", fr);
             for (int i = 0; i < g_nob && n < 360; i++) n += snprintf(ln + n, sizeof ln - (size_t)n, " %d:%d/%d", i, sp_points(g_ob[i].obj), *(uint8_t *)(uintptr_t)(g_ob[i].obj + 0x11c4));
             printf("%s%c", ln, 10); }
-        if (fs && pl == g_local) { uint64_t c = *(const uint64_t *)(uintptr_t)(pl + 0x1000); if (c && (fs == 1 || fr == 1200)) *(int32_t *)(uintptr_t)(c + 0x30) = 1000;
+        if (fs && pl == g_local) { uint64_t c = *(const uint64_t *)(uintptr_t)(pl + 0x1000); if (c && fs == 1) *(int32_t *)(uintptr_t)(c + 0x30) = 1000;
             if (fr % (fs == 2 ? 60 : 300) == 0) printf("offbat_fullsp: fr %lld pts %d ready11c4 %d fa0+2c %.2f%c", fr, c ? *(int32_t *)(uintptr_t)(c + 0x30) : -1, *(uint8_t *)(uintptr_t)(pl + 0x11c4), sp_ready(pl), 10); }
     }
     if (fld == -2) { fld = -1; const char *e = getenv("SPLAT_OFFBAT_WATCH"); if (e) sscanf(e, "%i,%i,%i,%lld", &fld, &wo, &wl, &wf); }
@@ -894,6 +934,7 @@ void offbat_player_tick(uint64_t pl) {
             g_specials_on = getenv("SPLAT_OFFBAT_SPECIALS") && atoi(getenv("SPLAT_OFFBAT_SPECIALS"));
             int hq = g_specials_on && g_pad_held && g_pad_trig && rt_replace_direct(BTN_HELD_Q, btn_held_q_hook) && rt_replace_direct(BTN_TRIG_Q, btn_trig_q_hook);
             printf("offbat: button query hooks %s%c", hq ? "on" : "off", 10);
+            if (g_specials_on) { g_main_update = rt_hook_direct(0x7100ff25bcull, main_update_hook); printf("offbat: main update hook %s%c", g_main_update ? "on" : "NOT available", 10); }
             printf("offbat: bots %s, input step hook %s%c", g_bots ? "on" : "off", g_input_step ? "on" : "NOT available", 10); fflush(stdout);
             if (!g_input_step) g_bots = 0;
             if (g_bots) rt_at_exit(at_exit_save);
@@ -932,6 +973,16 @@ known:;
         memcpy(o->last_p, p, sizeof o->last_p);
     }
     if (g_bots && pl == g_local && fr % 1800 == 0) nav_save();
+    if (pl == g_local) {   /* SPLAT_OFFBAT_LWATCH=<hex off>,<frame>[,a] research: watch the local player's field (,a = in its aim component) */
+        static int on = -1; static unsigned wo; static long long wf; static char wa;
+        if (on < 0) { const char *e = getenv("SPLAT_OFFBAT_LWATCH"); on = e && sscanf(e, "%x,%lld,%c", &wo, &wf, &wa) >= 2; }
+        if (on && fr == wf) {
+            uint64_t base = wa == 'a' ? *(const uint64_t *)(uintptr_t)(pl + PLAYER_AIMC) : wa == 's' ? *(const uint64_t *)(uintptr_t)(pl + 0x1000) : pl, len = 4;
+            if (wa >= '0' && wa <= '9') { uint64_t cb[10]; int n = ctrl_blocks(cb, 10); printf("offbat: pad blocks: merged %llx", (unsigned long long)ctrl_state());
+                for (int k = 0; k < n; k++) printf(" [%d] %llx", k, (unsigned long long)cb[k]); printf("%c", 10);
+                base = wa - '0' < n ? cb[wa - '0'] : ctrl_state(); if (wa == '9') base = ctrl_state(); len = 0xa0; }
+            rt_watch_arm(base + wo, len, 4000); printf("offbat: local watch %llx +%x armed%c", (unsigned long long)base, wo, 10); }
+    }
     if (pl == g_local) {   /* test runs: SPLAT_OFFBAT_EXIT_AT_END=1 quits once the match is over (every player down together for
                             * 2 s after frame 9000: the end screen); SPLAT_OFFBAT_EXIT_FRAME=<n> quits at frame n */
         static int ea = -1; static long long ef = -1, all_since;
