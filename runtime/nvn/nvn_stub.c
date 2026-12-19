@@ -70,7 +70,7 @@ void print_devinfo_summary(FILE *out) {
 
 /* ---- memory pools and buffers: the game supplies the memory, so mapping must work for real.
  * Guest objects are opaque; what each one refers to is kept in a side table keyed by address. */
-typedef struct NvnObj { uint64_t key, memory, size, pool, offset, flags; int resv; struct NvnObj *next; } NvnObj;      /* resv: Splat2PC, memory is our VirtualAlloc (virtual pool) */
+typedef struct NvnObj { uint64_t key, memory, size, pool, offset, flags; int resv; struct NvnObj *next; } NvnObj;      /* resv: Splat2nRecomp, memory is our VirtualAlloc (virtual pool) */
 static NvnObj *g_objs[4096];
 static SRWLOCK g_objs_lock = SRWLOCK_INIT;
 /* 2026-12-02: the high bits of a 64-bit multiply (the low 12 bits of (key >> 3) * odd depended only on the key's low bits:
@@ -128,7 +128,7 @@ static void pool_builder_flags(Ctx *c) { nobj(A0)->flags = A1; }                
 void nvn_front_pool_made(uint64_t memory, uint64_t size);      /* nvn_gl.c: V1 session 6, a pool laid over the code section of a shader container announces the container */
 static void pool_initialize(Ctx *c) {
     log_call(c); NvnObj *p = nobj(A0), *b = nobj(A1); p->memory = b->memory; p->size = b->size; p->flags = b->flags;
-    /* Splat2PC: a virtual pool (flag 0x200, no storage of its own) gets a reserved host range; nvnMemoryPoolMapVirtual commits
+    /* Splat2nRecomp: a virtual pool (flag 0x200, no storage of its own) gets a reserved host range; nvnMemoryPoolMapVirtual commits
      * the mapped pages (see pool_map_virtual) */
     if ((p->flags & 0x200) && !p->memory && p->size) {
         p->memory = (uint64_t)(uintptr_t)VirtualAlloc(NULL, (SIZE_T)p->size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);   /* committed: untouched pages cost nothing */
@@ -137,7 +137,7 @@ static void pool_initialize(Ctx *c) {
     }
     nvn_front_pool_made((uint64_t)p->memory, (uint64_t)p->size); RET(1);
 }
-/* Splat2PC: nvnMemoryPoolMapVirtual(pool, n, const NVNmappingRequest *req): request 0x28 bytes {+0 physical pool, +8 physical
+/* Splat2nRecomp: nvnMemoryPoolMapVirtual(pool, n, const NVNmappingRequest *req): request 0x28 bytes {+0 physical pool, +8 physical
  * offset, +0x10 virtual offset, +0x18 size, +0x20 storage class}.
  * One request that maps the WHOLE virtual range from one physical pool (Splatoon 2 maps 128 MB 1:1 at start) makes the
  * virtual pool an alias: its memory becomes the physical pool's memory + offset, so CPU writes into either are seen by both
@@ -197,7 +197,7 @@ int nvn_pool_range(uint64_t pool, uint64_t *mem, uint64_t *size) {
     return p->memory != 0;
 }
 static void pool_map(Ctx *c) { log_call(c); RET(nobj(A0)->memory); }
-uint64_t nvn_pool_memory(uint64_t pool) { return pool ? nobj(pool)->memory : 0; }      /* Splat2PC test aid (E026): what nvnMemoryPoolMap returns */
+uint64_t nvn_pool_memory(uint64_t pool) { return pool ? nobj(pool)->memory : 0; }      /* Splat2nRecomp test aid (E026): what nvnMemoryPoolMap returns */
 static void pool_size(Ctx *c) { log_call(c); RET(nobj(A0)->size); }
 static void buffer_builder_storage(Ctx *c) {                         /* (builder, pool, offset, size) */
     log_call(c);

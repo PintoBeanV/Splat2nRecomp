@@ -364,7 +364,7 @@ static DWORD WINAPI wd_main(void *arg) {
             continue;
         }
         double s = (double)(tk() - b) / (double)fq.QuadPart;
-        {   /* Splat2PC (E018, 2026-11-26): SPLAT_HANG_S=<seconds>: no frame for that long ends the run (hang.txt, exit 7) */
+        {   /* Splat2nRecomp (E018, 2026-11-26): SPLAT_HANG_S=<seconds>: no frame for that long ends the run (hang.txt, exit 7) */
             static double hang = -1; if (hang < 0) { const char *h = getenv("SPLAT_HANG_S"); hang = h ? atof(h) : 0; }
             if (hang > 0 && s >= hang && !IsIconic((HWND)nvn_front_hwnd())) { extern void rt_write_hang(void); extern void report_and_exit(int);
                 printf("nvn_vk_watchdog: SPLAT_HANG_S: no frame for %.0f s: ending the run (hang.txt)%s", s, "\n"); fflush(stdout); rt_write_hang(); report_and_exit(7); }
@@ -384,7 +384,7 @@ static DWORD WINAPI wd_main(void *arg) {
     }
     return 0;
 }
-/* Splat2PC (2026-11-27, perf item 3), TEST: SPLAT_CPUPROF=<from frame>:<to frame>. A sampling CPU profiler: about once a
+/* Splat2nRecomp (2026-11-27, perf item 3), TEST: SPLAT_CPUPROF=<from frame>:<to frame>. A sampling CPU profiler: about once a
  * millisecond between those frames every thread is suspended for its unwind (nothing allocated meanwhile). Per thread: the
  * samples, how many were in a wait (leaf in ntdll), the costliest functions by self time (leaf; lifted game code as
  * "guest f_<address>") and the guest functions by inclusive time (anywhere on the stack). Report: logs/cpuprof.txt, a

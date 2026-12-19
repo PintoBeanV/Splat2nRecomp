@@ -1,11 +1,11 @@
-// Splat2PC: first-pass subsystem map from the call graph. Headless post-script (run with -noanalysis on an analysed program).
+// Splat2nRecomp: first-pass subsystem map from the call graph. Headless post-script (run with -noanalysis on an analysed program).
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Args: <out dir> [keyword,keyword,...]
 // Writes <out>/map_import_callers.tsv  (namespace, import, caller entry, caller name)
 //        <out>/map_owners.tsv          (function, #distinct import namespaces, namespaces) -- per function
 //        <out>/map_strings.tsv         (keyword, string address, string, referencing function)
 // and prints a short summary to the script log.
-//@category Splat2PC
+//@category Splat2nRecomp
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.symbol.Reference;

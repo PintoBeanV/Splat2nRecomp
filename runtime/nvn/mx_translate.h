@@ -66,7 +66,7 @@ typedef struct {
      * per real pixel of the pass, 1.0 on a target that is not scaled), and the coordinates of a texelFetch from a 2D sampler
      * are mapped from the game's texel grid (the size table in c2) to the image's real one (textureSize). */
     int screen_scale;
-    /* Splat2PC: vertex stage, target 1: the game uses NVN depth mode NEAR_IS_MINUS_W (clip z in -w..w, the NVN default);
+    /* Splat2nRecomp: vertex stage, target 1: the game uses NVN depth mode NEAR_IS_MINUS_W (clip z in -w..w, the NVN default);
      * Vulkan clips z to 0..w, so gl_Position.z = (z + w) / 2 after the code (the depth values written stay those of NVN). */
     int depth_minus_w;
 } MxIn;

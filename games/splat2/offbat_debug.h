@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC offline battles: bot debug window (offbat_debug.c). The game thread copies what each bot knows and does into
+ * Splat2nRecomp offline battles: bot debug window (offbat_debug.c). The game thread copies what each bot knows and does into
  * g_obd every frame (offline_battle.c); the window thread only draws that copy, never the game's own objects. */
 #pragma once
 #include <stdint.h>

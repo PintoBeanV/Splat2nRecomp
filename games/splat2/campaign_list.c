@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC campaigns: the campaign files and the picker behind the Campaign Kettle (2026-11-30, user design in
+ * Splat2nRecomp campaigns: the campaign files and the picker behind the Campaign Kettle (2026-11-30, user design in
  * MODDED_FEATURES.md "Campaigns, picker, trackers").
  *
  * Files (one mod can hold several campaigns):

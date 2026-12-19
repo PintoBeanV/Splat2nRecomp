@@ -1,4 +1,4 @@
-# Splat2PC recompiler/extract/nso2elf.py -- NSO0 -> AArch64 ELF (ET_DYN, vaddr 0) for Ghidra's ELF loader and the lifter.
+# Splat2nRecomp recompiler/extract/nso2elf.py -- NSO0 -> AArch64 ELF (ET_DYN, vaddr 0) for Ghidra's ELF loader and the lifter.
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Ported from OpenSmash-Ultimate/ssbu-recomp tools/extract/nso2elf.py (GPL-3.0). Changes: no hard lz4 dependency,
 # importable, .bss address taken relative to MOD0 (as the format defines it), checks for the symbol tables' place.

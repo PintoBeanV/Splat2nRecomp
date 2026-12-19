@@ -22,7 +22,7 @@ typedef struct VStage {
     uint32_t local[3];
     VSmp smp[64];
     VkShaderModule mod; struct VStage *next, *next_h;
-    uint64_t spvh;                                 /* Splat2PC: hash of its SPIR-V = name of the GLSL dump / spv file */
+    uint64_t spvh;                                 /* Splat2nRecomp: hash of its SPIR-V = name of the GLSL dump / spv file */
     uint32_t cbneed[18]; int cbneed_ok;            /* 2026-12-15 (ubo trim): bytes of uniform buffer n the stage can read (0xffffffff: all); in memory only */
     VkPipeline lib, lib2; volatile LONG lib_state, lib2_state;      /* session 9 (SSBU_VK_GPL=2): the stage's pipeline library; lib2: a vertex stage with the empty fragment shader state */
 } VStage;
@@ -208,7 +208,7 @@ static VkShaderModule module_from_spv(uint64_t h) {              /* any thread; 
     free(words); fclose(fp);
     return mod;
 }
-void glsl_dump(const char *what, uint64_t h, const char *glsl);      /* Splat2PC: nvn_vk_draw.c */
+void glsl_dump(const char *what, uint64_t h, const char *glsl);      /* Splat2nRecomp: nvn_vk_draw.c */
 static VkShaderModule module_from_glsl(int stage, const char *glsl, const char *what, uint64_t *spv_hash) {      /* any thread */
     char path[128], log[2000];
     uint32_t *words = NULL;
@@ -329,7 +329,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
     char path[128];
     StageRec r;
     snprintf(path, sizeof path, "%s/stage/%d_%016llx.var", vkc_dir(), s, (unsigned long long)v->hb);
-    FILE *fp = getenv("SPLAT_GLSL_DUMP") || getenv("SPLAT_NAN_PROBE") || getenv("SPLAT_GLSL_OVERRIDE") || getenv("SPLAT_GLSL_DIR") || getenv("SPLAT_GLSL_TINT") ? NULL : fopen(path, "rb");      /* Splat2PC: dumping/probing = translate again (SPIR-V still cached by its hash) */
+    FILE *fp = getenv("SPLAT_GLSL_DUMP") || getenv("SPLAT_NAN_PROBE") || getenv("SPLAT_GLSL_OVERRIDE") || getenv("SPLAT_GLSL_DIR") || getenv("SPLAT_GLSL_TINT") ? NULL : fopen(path, "rb");      /* Splat2nRecomp: dumping/probing = translate again (SPIR-V still cached by its hash) */
     if (fp) {
         VarRec e;
         while (!done && fread(&e, 1, sizeof e, fp) == sizeof e) {
@@ -346,7 +346,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
         memset(&in, 0, sizeof in); memset(&out, 0, sizeof out);
         in.stage = s; in.code = src->code; in.code_len = src->code_len; in.cdata = src->cdata; in.cdata_size = src->cdata ? src->cdata_size : 0;
         in.int_attrs = v->key[0]; in.sint_attrs = v->key[1]; in.int_tex = v->key[2]; in.sint_tex = v->key[3]; in.force_out = v->fo;
-        in.depth_minus_w = s == 0 && (nvn_front_clip_modes() >> 8) == 0;      /* Splat2PC: NVN depth mode NEAR_IS_MINUS_W */
+        in.depth_minus_w = s == 0 && (nvn_front_clip_modes() >> 8) == 0;      /* Splat2nRecomp: NVN depth mode NEAR_IS_MINUS_W */
         in.target = 1; in.binding_base = 40u * (unsigned)s; in.ssbo_base = 40u * (unsigned)s + 20; in.tex_base = 40u * (unsigned)s; in.image_base = 40u * (unsigned)s + 32; in.wmask_binding = 40u * (unsigned)s + 38;
         if (s == 5) {                              /* compute has a layout of its own (design, section 4): the bindings of stage 0 */
             in.binding_base = 0; in.ssbo_base = 20; in.tex_base = 0; in.image_base = 32; in.wmask_binding = 38; in.track_writes = 1;
@@ -366,7 +366,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
                 v->mod = module_from_glsl(s, out.glsl, what, &spv_hash); v->spvh = spv_hash;
             }
             free(rg);
-            {   const char *dd = getenv("SPLAT_GLSL_DUMP");      /* Splat2PC 2026-11-28: the machine code too (header + code), for
+            {   const char *dd = getenv("SPLAT_GLSL_DUMP");      /* Splat2nRecomp 2026-11-28: the machine code too (header + code), for
                                                                   * Ryujinx.ShaderTools (refs/ryujinx-src) to translate the same stage */
                 if (dd && s != 5) { char rp[400]; snprintf(rp, sizeof rp, "%s/raw_%016llx.bin", dd, (unsigned long long)spv_hash);
                                     FILE *rf = fopen(rp, "wb"); if (rf) { fwrite(src->code, 1, (size_t)src->code_len, rf); fclose(rf); } } }
@@ -432,7 +432,7 @@ static VStage *stage_ensure(const SSrc *src, uint64_t hb, const uint32_t *key, u
  * default: the picture is wrong for the frames in which something is left out. */
 static int skip_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_NOHOLD"); on = e ? atoi(e) != 0 : gfx_options()->shader_skip; } return on; }
 static int fight_recent(void);
-/* Splat2PC: no "fight" here. SPLAT_ASYNC_SHADERS=1: always leave out a draw whose stage or pipeline is not made yet (a
+/* Splat2nRecomp: no "fight" here. SPLAT_ASYNC_SHADERS=1: always leave out a draw whose stage or pipeline is not made yet (a
  * worker makes it) instead of waiting. Off by default (the owner's call, 2026-11-25: wait once, with the counter in the
  * window title, rather than play with missing draws; skipping left the tutorial level blue) */
 static int async_shaders(void) { static int a = -1; if (a < 0) { const char *e = getenv("SPLAT_ASYNC_SHADERS"); a = e ? atoi(e) != 0 : 0; } return a; }
@@ -447,7 +447,7 @@ static void skip_note(int what, uint64_t vh, uint64_t fh) {
 static DWORD g_render_tid;                         /* (tentative; defined again below) */
 static DWORD g_rec_tid;                            /* MTREC: the record thread (0: none) */
 static int rt_side(void) { DWORD t = GetCurrentThreadId(); return t == g_render_tid || (g_rec_tid && t == g_rec_tid); }      /* the render thread or the record thread (a draw is being recorded) */
-static void area_draw_wait(void);                  /* Splat2PC 2026-12-07 (with the area mode, further down) */
+static void area_draw_wait(void);                  /* Splat2nRecomp 2026-12-07 (with the area mode, further down) */
 static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     Stage *st = &p->st[s];
     VStage *v = st->vk;
@@ -456,7 +456,7 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     if (!st->code) return NULL;
     if (v && v->state == 2 && v->fo == fo && key_fits(s, key, v->key, v->dep, v->tex_units)) return v->ok ? v : NULL;
     if (!ssrc_of(&src, p, s)) return NULL;
-    if (rt_side()) area_draw_wait();      /* Splat2PC 2026-12-07: a stage not ready for this draw while a newly loaded area's work runs: that work first (run 6: the look-ahead's workers made the stages, the render thread waited for them in the middle of the Plaza's cutscene) */
+    if (rt_side()) area_draw_wait();      /* Splat2nRecomp 2026-12-07: a stage not ready for this draw while a newly loaded area's work runs: that work first (run 6: the look-ahead's workers made the stages, the render thread waited for them in the middle of the Plaza's cutscene) */
     if (s != 5 && skip_active()) {                 /* shader_wait = skip: only what is ready */
         VStage *busy = NULL;
         uint64_t hb = ssrc_hb(&src);
@@ -732,7 +732,7 @@ static void gpl_universal(void) {
 }
 static int gpl_opt_on(void);
 static int stage_fits_universal(const VStage *v) { for (int i = 0; i < v->nsmp; i++) { unsigned b = v->smp[i].binding; if (b >= 240) b -= 240; if (b >= 80 || b % 40u >= 32) return 0; } return 1; }      /* texture units 0..31 only */
-static void area_draw_wait(void);                 /* Splat2PC 2026-12-07 (below, with the area mode) */
+static void area_draw_wait(void);                 /* Splat2nRecomp 2026-12-07 (below, with the area mode) */
 /* Any thread, no lock held: the library of one stage (alone: a vertex stage that is drawn without a fragment stage). */
 static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     VkPipeline *lib = alone ? &v->lib2 : &v->lib;
@@ -774,7 +774,7 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     FbRec fb_all = {0, 0}, fb_st = {0, 0};
     FbInfo fbi = {(VkStructureType)1000192000, NULL, &fb_all, 1, &fb_st};
     ri.pNext = &fbi;
-    static int slog = -1; if (slog < 0) slog = getenv("SPLAT_STAGELOG") != NULL;      /* Splat2PC: a start without a "done" = the stage the driver hangs on */
+    static int slog = -1; if (slog < 0) slog = getenv("SPLAT_STAGELOG") != NULL;      /* Splat2nRecomp: a start without a "done" = the stage the driver hangs on */
     if (slog) { printf("splat_stagelib: start %s spv %016llx%s\n", isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone ? " alone" : ""); fflush(stdout); }
     VkResult r = pw_graphics(g_pcache, &gi, lib);
     if (slog) { printf("splat_stagelib: done spv %016llx (%.0f ms)\n", (unsigned long long)v->spvh, (double)(tk() - t0) * 1000.0 / (double)({ LARGE_INTEGER f_; QueryPerformanceFrequency(&f_); f_.QuadPart; })); }
@@ -851,7 +851,7 @@ static void gpl_optimise(Pipe *p) {                /* a worker */
 /* Makes the pipeline of p->k (any thread, no lock: the device calls are thread-safe, the pipeline cache is synchronised by
  * the driver), then marks it made. Returns the milliseconds it took. */
 static double pipe_build_inner(Pipe *p);
-/* Splat2PC: pipe_build timed; a build over 2 s (AMD's compiler took 323 s on one, E015) is reported with its stages'
+/* Splat2nRecomp: pipe_build timed; a build over 2 s (AMD's compiler took 323 s on one, E015) is reported with its stages'
  * SPIR-V hashes (= names of the SPLAT_GLSL_DUMP files) */
 static double pipe_build(Pipe *p) {
     VStage *vs = p->vs, *fs = p->fs;
@@ -1047,7 +1047,7 @@ static int sig_note(const PKey *k, int *idx) {     /* g_sh_lock held: the index 
 static void cont_learn(PairRec *pr);
 static void gpl_shared_vs(VStage *vs);
 /* ---- the job queue of the workers */
-typedef struct Job { struct Job *next; int kind, sshade, cont, has[3], prep; /* prep (session 10): a variation of the preparation (queue g_pq) */ Pipe *pipe; VStage *lvs, *lfs; /* kind 5 (session 9): the pair library of these two stages */ PKey k; uint32_t key0[4], key1[4]; SSrc src[3]; uint64_t cbase, csize, cobase; /* kind 4 (session 7): a copy of a container to walk, its size, the address it was copied from */ LONG64 wt; int gfrom; /* Splat2PC 2026-12-07: the job's estimated cost (stage_wt), and 1 / 2 = it waits on the giant queue g_gq for the background / preparation queue */ int vlf; /* 2026-12-08 (E056): 1 + the container file it was walked from (its vertex layouts, vertex_layouts.txt), 0 = none */ int bfile; /* 2026-12-08, the shader builder: 1 + container file + (group << 16), 0 = not its job */ uint8_t data[1]; } Job;      /* kind: 0 a program handed over, 1 one pipeline, 2 the stages and the pipeline of a draw the look-ahead met */
+typedef struct Job { struct Job *next; int kind, sshade, cont, has[3], prep; /* prep (session 10): a variation of the preparation (queue g_pq) */ Pipe *pipe; VStage *lvs, *lfs; /* kind 5 (session 9): the pair library of these two stages */ PKey k; uint32_t key0[4], key1[4]; SSrc src[3]; uint64_t cbase, csize, cobase; /* kind 4 (session 7): a copy of a container to walk, its size, the address it was copied from */ LONG64 wt; int gfrom; /* Splat2nRecomp 2026-12-07: the job's estimated cost (stage_wt), and 1 / 2 = it waits on the giant queue g_gq for the background / preparation queue */ int vlf; /* 2026-12-08 (E056): 1 + the container file it was walked from (its vertex layouts, vertex_layouts.txt), 0 = none */ int bfile; /* 2026-12-08, the shader builder: 1 + container file + (group << 16), 0 = not its job */ uint8_t data[1]; } Job;      /* kind: 0 a program handed over, 1 one pipeline, 2 the stages and the pipeline of a draw the look-ahead met */
 static Job *g_jq_head, *g_jq_tail, *g_bq_head, *g_bq_tail;      /* g_bq: the background queue (container scan, session 6): taken only when g_jq is empty */
 static LONG64 g_jq_queued, g_jq_done, g_bq_queued, g_bq_done;
 /* Session 10, the PREPARATION queue: every variation of every container of the game's data (prep_main, end of this file).
@@ -1374,7 +1374,7 @@ static void spawn_stage_fo(const SSrc *src, const uint32_t *key) {      /* as sp
 static LONG64 g_bar_n, g_bar_tk, g_bar_max, g_bar_timeout;
 static void m4_barrier(LONG64 frame, LONG64 draws) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("SSBU_VK_BARRIER"); on = e ? atoi(e) != 0 : 0; }      /* Splat2PC: off by default (it held loading frames to ~5 fps) */
+    if (on < 0) { const char *e = getenv("SSBU_VK_BARRIER"); on = e ? atoi(e) != 0 : 0; }      /* Splat2nRecomp: off by default (it held loading frames to ~5 fps) */
     if (!on || draws > 60 || !g_pw_nthread) return;
     int save = 0;
     EnterCriticalSection(&g_sh_lock);
@@ -1429,7 +1429,7 @@ static void variants_known(const SSrc *src, uint64_t hb) {
 }
 static int g_pix_ready;
 static LONG64 g_pix_ambiguous;
-#define PREP_MAX_FILES 4096                        /* container files of the preparation (Splat2PC 2026-12-06: Splatoon 2 has 3113, one per model archive; SSBU had 393) */
+#define PREP_MAX_FILES 4096                        /* container files of the preparation (Splat2nRecomp 2026-12-06: Splatoon 2 has 3113, one per model archive; SSBU had 393) */
 static __declspec(thread) int t_walk_f = -1;       /* the container file being walked on this thread (-1: none) */
 static uint8_t g_pix_announced[PREP_MAX_FILES];
 static int pix_find(uint64_t hb, int *files);
@@ -1544,8 +1544,8 @@ static int pix_find(uint64_t hb, int *files) {     /* any thread: the container 
     return nf;
 }
 typedef struct { char name[40]; uint32_t size; uint8_t layout /* a layout archive's container ("...ArchiveShader...") */, late /* its pool was laid inside a fight (this run or an earlier one) */,
-                 common /* Splat2PC area mode: on the first-run list (common.txt) */, done /* area mode: prepared by an earlier run (area_done.txt) */, pack /* 2 Hero Mode pack, 4 Octo Expansion pack (pack_*.txt) */; int nvar; } PrepFile;
-/* Splat2PC 2026-12-06, AREA MODE (SPLAT_PREP_AREA=1): the first start prepares only the containers named in the store's
+                 common /* Splat2nRecomp area mode: on the first-run list (common.txt) */, done /* area mode: prepared by an earlier run (area_done.txt) */, pack /* 2 Hero Mode pack, 4 Octo Expansion pack (pack_*.txt) */; int nvar; } PrepFile;
+/* Splat2nRecomp 2026-12-06, AREA MODE (SPLAT_PREP_AREA=1): the first start prepares only the containers named in the store's
  * common.txt (tools/51_bnsh_extract.py: everything that is not a model's own archive); a model's container is prepared
  * into the cache (background queue) when the game lays its pool (its loading), once per PC: area_done.txt in the cache
  * folder lists them under the preparation's marker name. Stages over SPLAT_PREP_BIG bytes (default 12288, 0 = no limit)
@@ -1558,7 +1558,7 @@ static LONG64 g_prep_total, g_pdbg_bigskip, g_area_ann, g_area_skip, g_area_open
 static volatile LONG64 g_area_pending, g_area_queued_all;
 static volatile LONG g_area_save_want;
 static HANDLE g_big_sem;                           /* at most big_par() giant stages compiled at a time (run of 2026-12-06: 14 GB with 6 in parallel) */
-/* Splat2PC 2026-12-07 (later), MODE PACKS and an HONEST PROGRESS SCREEN (user: "the loading screens often have wrong time
+/* Splat2nRecomp 2026-12-07 (later), MODE PACKS and an HONEST PROGRESS SCREEN (user: "the loading screens often have wrong time
  * estimates, and pause on large shaders; I want to see how much of a current shader is complete").
  * - Packs (tools/52_mode_packs.py): pack_start.txt is the first-start list (common.txt's place); pack_hero.txt and
  *   pack_octo.txt are prepared all at once the first time the game opens one of pack_<mode>_triggers.txt (a level's own
@@ -1736,7 +1736,7 @@ static BOOL CALLBACK vl_load(PINIT_ONCE o, PVOID a, PVOID *c) {
 static int vl_file(void) { if (t_walk_f < 0) return 0; InitOnceExecuteOnce(&g_vl_once, vl_load, NULL, NULL); return g_vl_n[t_walk_f] ? t_walk_f + 1 : 0; }
 static PrepSt g_prep_st[1 << 17];
 static LONG64 g_prep_stages, g_prep_fromrec, g_prep_dup, g_prep_had, g_prep_libs, g_prep_tr_tk, g_prep_lib_tk;
-/* Splat2PC 2026-12-06: what the debug screen (nvn_vk_draw.c prep_first_hold, SPLAT_PREP_DEBUG) shows: the stage being made
+/* Splat2nRecomp 2026-12-06: what the debug screen (nvn_vk_draw.c prep_first_hold, SPLAT_PREP_DEBUG) shows: the stage being made
  * now, the slowest so far, failures, the container file being read. Racy reads by the render thread; display only. */
 static volatile LONG64 g_pdbg_busy, g_pdbg_fail, g_pdbg_last_hb, g_pdbg_last_us, g_pdbg_last_stage, g_pdbg_max_hb, g_pdbg_max_us, g_pdbg_max_stage, g_pdbg_cur_hb, g_pdbg_cur_t0;
 static char g_pdbg_file[48];
@@ -1752,7 +1752,7 @@ static PrepSt prep_stage(const SSrc *src, uint32_t fo, int alone, const uint32_t
     int how;
     memset(&r, 0, sizeof r);
     int big = prep_big() > 0 && src->code_len > prep_big();
-    if (big && !area_on()) {      /* Splat2PC: a giant stage is left to its first draw (SPLAT_PREP_BIG) in the full pass; area / pack mode makes it (2026-12-07: giant queue first, behind the hold screens) */
+    if (big && !area_on()) {      /* Splat2nRecomp: a giant stage is left to its first draw (SPLAT_PREP_BIG) in the full pass; area / pack mode makes it (2026-12-07: giant queue first, behind the hold screens) */
         LONG64 n = InterlockedIncrement64(&g_pdbg_bigskip);
         if (n <= 20 && pdbg_on()) { printf("nvn_vk_prep_dbg: stage %016llx (%d bytes) left out: over SPLAT_PREP_BIG=%d (file %s)\n", (unsigned long long)hb, (int)src->code_len, prep_big(), g_pdbg_file); fflush(stdout); }
         r.done = 1;
@@ -1905,7 +1905,7 @@ static DWORD WINAPI pw_main(void *arg) {           /* arg: the worker's number (
         Job *j = g_jq_head;
         int bg = 0;
         if (j) { g_jq_head = j->next; if (!g_jq_head) g_jq_tail = NULL; }
-        else if (!g_m4_quit && GQ_OK) { j = g_gq_head; g_gq_head = j->next; if (!g_gq_head) g_gq_tail = NULL; bg = j->gfrom; g_gq_running++; if (bg == 2) g_pq_running++; }      /* Splat2PC: a giant first (its own cap) */
+        else if (!g_m4_quit && GQ_OK) { j = g_gq_head; g_gq_head = j->next; if (!g_gq_head) g_gq_tail = NULL; bg = j->gfrom; g_gq_running++; if (bg == 2) g_pq_running++; }      /* Splat2nRecomp: a giant first (its own cap) */
         else if (!g_m4_quit && (j = g_bq_head) != NULL) { g_bq_head = j->next; if (!g_bq_head) g_bq_tail = NULL; bg = 1; }      /* at exit the background work is left undone */
         else if (!g_m4_quit && PQ_OK) { j = g_pq_head; g_pq_head = j->next; if (!g_pq_head) g_pq_tail = NULL; bg = 2; g_pq_running++; }
         Pipe *p = NULL;
@@ -2025,7 +2025,7 @@ void nvn_vk_program_set(void *prog) {
     /* session 6: outside a fight (no compute dispatch in the last frame) the caller is also held while the container scan
      * still has work: loading ends when everything the container holds is ready */
     int fr = fight_recent();
-    {   static int hold = -1;      /* Splat2PC: the hold is off by default (SSBU_VK_SETHOLD=1 on): it kept Splatoon 2's scene load at ~1.4 s per program */
+    {   static int hold = -1;      /* Splat2nRecomp: the hold is off by default (SSBU_VK_SETHOLD=1 on): it kept Splatoon 2's scene load at ~1.4 s per program */
         if (hold < 0) hold = getenv("SSBU_VK_SETHOLD") && atoi(getenv("SSBU_VK_SETHOLD"));
         if (!hold) fr = 1;
     }
@@ -2041,7 +2041,7 @@ void nvn_vk_program_set(void *prog) {
     LeaveCriticalSection(&g_sh_lock);
 }
 static int piperec_cmp(const void *a, const void *b) { return memcmp(a, b, sizeof(PipeRec)); }
-static DWORD WINAPI pcache_periodic(void *arg) {      /* Splat2PC: the pipeline cache written every 90 s (SPLAT_PCSAVE_S=<s>, 0 = off), so a
+static DWORD WINAPI pcache_periodic(void *arg) {      /* Splat2nRecomp: the pipeline cache written every 90 s (SPLAT_PCSAVE_S=<s>, 0 = off), so a
                                                       * killed or crashed run keeps what the driver compiled */
     (void)arg;
     int s = getenv("SPLAT_PCSAVE_S") ? atoi(getenv("SPLAT_PCSAVE_S")) : 90;
@@ -2083,7 +2083,7 @@ static void prewarm_start(void) {
      * (scan_list below) names exactly what a batch needs instead. */
     g_predict = D.has_eds3 && D.has_vids && getenv("SSBU_VK_PREDICT") && atoi(getenv("SSBU_VK_PREDICT"));
     g_scan_on = D.has_eds3 && !(getenv("SSBU_VK_LOOKAHEAD") && !atoi(getenv("SSBU_VK_LOOKAHEAD")));
-    g_cscan = getenv("SSBU_VK_CSCAN") && atoi(getenv("SSBU_VK_CSCAN"));   /* Splat2PC: off by default (SSBU container layout) */                              /* session 6: the container scan */
+    g_cscan = getenv("SSBU_VK_CSCAN") && atoi(getenv("SSBU_VK_CSCAN"));   /* Splat2nRecomp: off by default (SSBU container layout) */                              /* session 6: the container scan */
     g_cpredict = D.has_eds3 && D.has_vids && !(getenv("SSBU_VK_CPREDICT") && !atoi(getenv("SSBU_VK_CPREDICT")));      /* and the pipelines of a container's pass signatures for all its pairs */
     g_cscan_log = getenv("SSBU_VK_CSCAN_LOG") && atoi(getenv("SSBU_VK_CSCAN_LOG"));
     if (getenv("SSBU_VK_CSCAN_STEP") && atoi(getenv("SSBU_VK_CSCAN_STEP")) >= 8) g_cscan_step = (uint64_t)atoi(getenv("SSBU_VK_CSCAN_STEP")) & ~7ull;
@@ -2137,7 +2137,7 @@ static void prewarm_start(void) {
     g_pw_nthread = (int)si.dwNumberOfProcessors - 2;
     if (g_pw_nthread < 1) g_pw_nthread = 1;
     if (g_pw_nthread > 16) g_pw_nthread = 16;
-    /* Splat2PC (2026-11-27, runs 135-137): at most 4 by default. 14 workers on an 8-core AMD laptop fought over the driver's
+    /* Splat2nRecomp (2026-11-27, runs 135-137): at most 4 by default. 14 workers on an 8-core AMD laptop fought over the driver's
      * pipeline-cache lock: ~5000 stage libraries (mostly cache HITS) cost 830 s of driver time in a 3-minute run and the game
      * ran at ~15 fps in character creation; with 4: 190 s and ~25 fps. SSBU_VK_WORKERS=<n> overrides. */
     /* 2026-12-10 (E058): the start-up list is now made while the game waits (nothing else runs), so up to 8 work on it
@@ -2258,7 +2258,7 @@ static void scan_list(uint64_t handle, int depth, Scan *s) {
         off += m->size;
     }
 }
-/* Splat2PC: shader jobs done / queued so far (stages + pipelines, the startup list included), for the window title (display.c) */
+/* Splat2nRecomp: shader jobs done / queued so far (stages + pipelines, the startup list included), for the window title (display.c) */
 void nvn_vk_shader_progress(long long *done, long long *queued) {
     int pw_over = !g_pw_gate || WaitForSingleObject(g_pw_gate, 0) == WAIT_OBJECT_0;
     *done = (long long)(g_jq_done + g_pw_pipes);
@@ -2295,7 +2295,7 @@ static void prewarm_wait(void) {                   /* render thread, before its 
         }
     }
     if (wr == WAIT_TIMEOUT) {
-        /* Splat2PC: AMD takes ~20 s per whole pipeline on a cold cache; do not hold the first frame for all of them. The
+        /* Splat2nRecomp: AMD takes ~20 s per whole pipeline on a cold cache; do not hold the first frame for all of them. The
          * workers go on (their records stay allocated); a draw whose pipeline is not made yet is left out (skip_active) */
         printf("nvn_vk: pipelines made ahead: not finished after the wait (%lld of %d; SSBU_VK_PREWARM_WAIT_MS): the game starts, the rest are made in the background\n", (long long)g_pw_pipes, g_pw_n);
         fflush(stdout);
@@ -2330,7 +2330,7 @@ static void m4_report(void) {
     printf("nvn_vk_skip: shader_wait = %s; draws left out because a stage or pipeline was not ready: %lld in %lld frames (stage not ready %lld, pipeline not ready %lld)\n", skip_on() ? "skip (near a fight)" : "hold (the default)", (long long)g_skip_n, (long long)g_skip_frames, (long long)g_skip_stage, (long long)g_skip_pipe);
     if (area_on()) printf("nvn_vk_prep: AREA MODE at exit: %lld game files opened, %lld containers queued by them; %lld containers prepared at their loading in this run, %lld were prepared already; stages left out (over SPLAT_PREP_BIG, first-run pass only) %lld; area jobs still pending %lld\n",
                           (long long)g_area_opens, (long long)g_area_hits, (long long)g_area_ann, (long long)g_area_skip, (long long)g_pdbg_bigskip, (long long)g_area_pending);
-        {   LARGE_INTEGER gf; QueryPerformanceFrequency(&gf);      /* Splat2PC 2026-12-07: what the giants really cost (the screen's estimate learns from this) */
+        {   LARGE_INTEGER gf; QueryPerformanceFrequency(&gf);      /* Splat2nRecomp 2026-12-07: what the giants really cost (the screen's estimate learns from this) */
             printf("nvn_vk_pack: at exit: %lld giant stages (over %d bytes) made in this run, %.0f s of worker time, %.1f s each on average, %.2f ms per KB^2 (%d at a time); weight done %lld of %lld queued\n",
                    (long long)g_big_n, prep_big(), (double)g_big_tk_done / (double)gf.QuadPart, g_big_n ? (double)g_big_tk_done / (double)gf.QuadPart / (double)g_big_n : 0.0,
                    big_secs_per_wt() * 1000.5 * 1000.0, big_par(), (long long)g_wt_done, (long long)g_wt_queued);
@@ -2681,7 +2681,7 @@ static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t
             for (int i = 0; i < 3; i++) if (has[i] && !used_has(ssrc_hb(&s[i]))) { u = 0; break; }
             if (u != (g_walk_filter == 1)) continue;
         }
-        if (tag == -6) {                           /* Splat2PC 2026-12-07: the plan only (the weight of the first-start list, for its screen) */
+        if (tag == -6) {                           /* Splat2nRecomp 2026-12-07: the plan only (the weight of the first-start list, for its screen) */
             for (int i = 0; i < 3; i++) if (has[i]) g_wt_plan += wt_new(0, ssrc_hb(&s[i]), s[i].code_len, s[i].stage);
             (*njobs)++;
             continue;
@@ -2698,7 +2698,7 @@ static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t
         Job *j = calloc(1, sizeof *j + need);
         uint8_t *d = j->data;
         j->cont = tag < 0 ? 0 : tag;               /* tag -1 / -2 (session 10): a container of the preparation, read from the game's data: no pair bookkeeping, its own queue (-1 made into memory, -2 into the cache only); -4: a container file announced from the index (background queue, as the scan's) */
-        j->prep = tag == -4 ? 3 : tag == -5 ? 2 : tag < 0 ? -tag : 0;      /* -5 (Splat2PC area mode): into the cache only, on the background queue (ahead of the preparation's) */
+        j->prep = tag == -4 ? 3 : tag == -5 ? 2 : tag < 0 ? -tag : 0;      /* -5 (Splat2nRecomp area mode): into the cache only, on the background queue (ahead of the preparation's) */
         j->bfile = g_walk_bfile;
         if (tag == -1 || tag == -2 || tag == -5) j->vlf = vl_file();      /* E056 */
         for (int i = 0; i < 3; i++) if (has[i]) job_copy_src(j, &d, i, &s[i]);
@@ -2707,7 +2707,7 @@ static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t
         if (holdlog_on() && !g_offline) for (int i = 0; i < 2; i++) if (has[i]) ho_note(ssrc_hb(&s[i]), tag < 0 ? 2 : 1);
         if (tag == -5) { InterlockedIncrement64(&g_area_pending); InterlockedIncrement64(&g_area_queued_all); }      /* the area hold waits for it */
         int giant = 0;
-        if (tag == -5 || tag == -2) {              /* Splat2PC 2026-12-07: the job's weight; a job with a new giant stage waits on the giant queue */
+        if (tag == -5 || tag == -2) {              /* Splat2nRecomp 2026-12-07: the job's weight; a job with a new giant stage waits on the giant queue */
             for (int i = 0; i < 3; i++) if (has[i]) { LONG64 w = wt_new(1, ssrc_hb(&s[i]), s[i].code_len, s[i].stage); j->wt += w; if (w > 0 && area_on() && prep_big() > 0 && s[i].code_len > prep_big()) giant = 1; }      /* 2026-12-08: w > 0, not > 100: a .var record is written BEFORE the driver compile, so a giant killed by a builder restart came back "small" and 12 workers compiled giants at once (19-22 GB, a restart loop) */
             InterlockedAdd64(&g_wt_queued, j->wt);
         }
@@ -2729,7 +2729,7 @@ static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t
  * section. A container not met before is scanned whole. */
 void nvn_vk_container_seen(uint64_t control, uint64_t prog) {
     if (!control || !prog) return;
-    int scan = g_cscan && g_m4_on;                 /* Splat2PC area mode: only the index lookup of a pool below, no header search */
+    int scan = g_cscan && g_m4_on;                 /* Splat2nRecomp area mode: only the index lookup of a pool below, no header search */
     if (!scan && !(area_on() && control == prog && g_pix_ready)) return;
     if (g_cscan_log) { static LONG nl; if (InterlockedIncrement(&nl) <= 6) { printf("nvn_vk_cscan: control %llx, variation program %llx:", (unsigned long long)control, (unsigned long long)prog); for (int i = 0; i < 16; i++) printf(" %llx", (unsigned long long)g64(prog + (uint64_t)i * 8)); printf("\n"); } }
     int from_pool = control == prog;               /* nvn_front_pool_made: a container's code section was given a pool */
@@ -2898,7 +2898,7 @@ static int g_prep_loadall;                          /* shader_load = start on a 
 static void pcache_save(void);
 static volatile int g_store_pct;
 #include "nvn_vk_store.c"                          /* session 11: the container store made by the host from data.arc */
-/* Splat2PC 2026-12-06, the debug screen: the container's own name (BNSH +0x10, e.g. the model it belongs to) as the file
+/* Splat2nRecomp 2026-12-06, the debug screen: the container's own name (BNSH +0x10, e.g. the model it belongs to) as the file
  * being read; with SPLAT_PREP_DEBUG on (default) a log line BEFORE the walk, so a crash's last line names the file. */
 static void pdbg_file(const uint8_t *buf, size_t n, int i, const char *what) {
     uint32_t no = *(const uint32_t *)(buf + 0x10);
@@ -2908,7 +2908,7 @@ static void pdbg_file(const uint8_t *buf, size_t n, int i, const char *what) {
     snprintf(g_pdbg_file, sizeof g_pdbg_file, "%s", nm[0] ? nm : g_prep_file[i].name);
     if (pdbg_on()) { printf("nvn_vk_prep_dbg: %s file %d of %d: %s (%s, %u KB)\n", what, i + 1, g_prep_nfiles, g_prep_file[i].name, nm, (unsigned)(n >> 10)); fflush(stdout); }
 }
-/* Splat2PC 2026-12-06, area mode trigger: Splatoon 2 lays ONE big pool over all its shader code (run 3: 2 pools in the
+/* Splat2nRecomp 2026-12-06, area mode trigger: Splatoon 2 lays ONE big pool over all its shader code (run 3: 2 pools in the
  * whole run, neither a container), so the pool hook cannot tell which model loaded. The game's FILE OPENS can: the store's
  * sources.txt says which game file holds which container ("<file>.bnsh\t<path under the mount>"); hle_fs.c calls
  * area_file_opened for every file opened for reading, and the containers of that file are queued (job kind 8, a worker
@@ -2928,7 +2928,7 @@ static uint64_t area_path_hash(const char *p) {     /* the path after its mount 
     return h ? h : 1;
 }
 static int asrc_cmp(const void *a, const void *b) { const AreaSrc *x = a, *y = b; return x->ph < y->ph ? -1 : x->ph > y->ph; }
-typedef struct { uint64_t ph; int mode; } PackTrig;      /* Splat2PC 2026-12-07: a game file that starts a mode pack (pack_<mode>_triggers.txt) */
+typedef struct { uint64_t ph; int mode; } PackTrig;      /* Splat2nRecomp 2026-12-07: a game file that starts a mode pack (pack_<mode>_triggers.txt) */
 static PackTrig *g_ptrig;
 static int g_nptrig;
 static const char *const g_pack_names[3] = {"", "HERO MODE", "OCTO EXPANSION"};
@@ -3016,7 +3016,7 @@ static void area_load_sources(const char *dir) {    /* the preparation thread, a
     }
     if (sf) fclose(sf);
     if (g_nasrc) qsort(g_asrc, (size_t)g_nasrc, sizeof *g_asrc, asrc_cmp);
-    {   static const char *const pm[3] = {"", "hero", "octo"};      /* Splat2PC 2026-12-07: the mode packs and their triggers */
+    {   static const char *const pm[3] = {"", "hero", "octo"};      /* Splat2nRecomp 2026-12-07: the mode packs and their triggers */
         int np[3] = {0, 0, 0}, nt = 0, tcap = 0;
         for (int m = 1; m <= 2; m++) {
             snprintf(path, sizeof path, "%s/pack_%s.txt", dir, pm[m]);
@@ -3500,10 +3500,10 @@ static DWORD WINAPI prep_main(void *arg) {
         printf("nvn_vk_prep: index of the game's containers ready %.1f s after the start of the preparation (frame %lld): %d files, %lld MB, %lld (variation, file) entries, %lld of them a variation that another file holds too\n", (double)(tk() - ti) / (double)fq.QuadPart, (long long)nvn_front_frame_next(), g_prep_nfiles, bytes >> 20, (long long)g_pix_n, (long long)g_pix_shared);
         fflush(stdout);
     }
-    if (area_on()) {   /* Splat2PC area mode: the first-run list and the containers an earlier run prepared at their loading */
+    if (area_on()) {   /* Splat2nRecomp area mode: the first-run list and the containers an earlier run prepared at their loading */
         char ln[400], mk[300];
         int nc = 0, nd = 0, ok = 0;
-        snprintf(path, sizeof path, "%s/pack_start.txt", dir);      /* Splat2PC 2026-12-07: the start pack (tools/52) if there, else common.txt */
+        snprintf(path, sizeof path, "%s/pack_start.txt", dir);      /* Splat2nRecomp 2026-12-07: the start pack (tools/52) if there, else common.txt */
         FILE *cf = fopen(path, "rb");
         const char *clist = cf ? "pack_start.txt" : "common.txt";
         if (!cf) { snprintf(path, sizeof path, "%s/common.txt", dir); cf = fopen(path, "rb"); }
@@ -3704,7 +3704,7 @@ static void prep_start(void) {
         while (lf && (ln = fread(lb, 1, sizeof lb, lf)) > 0) lh = fnv(lh, lb, ln);
         if (lf) fclose(lf);
         snprintf(kv, sizeof kv, "_pack_vl%06x", (unsigned)(lh & 0xFFFFFF));
-    }      /* 2026-12-08 E056: _vl = the vertex layout versions (vertex_layouts.txt); every container is looked at again once */      /* Splat2PC: the area / pack mode's first-start list has a marker of its own (2026-12-07: "_pack", the start pack replaced common.txt) */      /* Splat2PC: the area mode's first-run list has a marker of its own (not the full preparation's) */
+    }      /* 2026-12-08 E056: _vl = the vertex layout versions (vertex_layouts.txt); every container is looked at again once */      /* Splat2nRecomp: the area / pack mode's first-start list has a marker of its own (2026-12-07: "_pack", the start pack replaced common.txt) */      /* Splat2nRecomp: the area mode's first-run list has a marker of its own (not the full preparation's) */
     snprintf(g_prep_marker, sizeof g_prep_marker, "%s/prepared_v%u%s_s%d_%s_%04x_%04x_%08x.txt", vkc_dir(), MX_VK_VERSION, kv, RS_TR ? 1 : 0, D.has_gpl && gpl_sep() ? "lib" : D.has_vids ? "nolib" : "novi" /* a pass without libraries (SSBU_VK_PREP=1, run s10n0) must not make a later run with libraries skip theirs */, (unsigned)V.props.vendorID, (unsigned)V.props.deviceID, (unsigned)V.props.driverVersion);
     if (on && GetFileAttributesA(g_prep_marker) != INVALID_FILE_ATTRIBUTES && !(e && atoi(e) == 2)) {
         /* 2026-10-16, the owner's order ("all of them during the white screen at the start, with a small loading screen"):
@@ -3721,7 +3721,7 @@ static void prep_start(void) {
         /* session 11: the thread still runs: it makes the INDEX (hashing, under a second), so that a container is announced
          * whole at its loading screen on every start; it queues nothing (before: no thread, so no index, on a marked start) */
     }
-    /* Splat2PC 2026-12-06: with handover off (SSBU_VK_HANDOVER=0) the preparation still runs when SSBU_VK_PREP is set: it
+    /* Splat2nRecomp 2026-12-06: with handover off (SSBU_VK_HANDOVER=0) the preparation still runs when SSBU_VK_PREP is set: it
      * needs only the workers. Its index is used only by the handover and the container scan, so a start already prepared
      * makes nothing (no index, no shader_load = start: Splatoon 2's 22k stage libraries would be cache hits of ~46 ms each). */
     if (on && !g_m4_on && e && atoi(e)) {

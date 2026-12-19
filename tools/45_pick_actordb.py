@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Splat2PC tools/45 helper: among decrypted files, the BYML list whose entries have ClassName and ResName -> out path.
+# Splat2nRecomp tools/45 helper: among decrypted files, the BYML list whose entries have ClassName and ResName -> out path.
 #   python -I tools/45_pick_actordb.py <dir> <out.byml>
 import os, sys
 import oead

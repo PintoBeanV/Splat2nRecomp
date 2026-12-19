@@ -35,9 +35,9 @@ typedef struct VNode { EView e; TexObj o; struct VNode *next; } VNode;
 typedef struct Tex {
     TexBuilder b;
     volatile LONG dead;
-    struct Tex *alias;                     /* Splat2PC: the live texture over the same memory found for this dead one (nvn_front_tex_live) */
-    volatile LONG vk_dropped;              /* Splat2PC: the Vulkan back end has dropped its image (vk_drop); until then a dead texture stays usable */
-    volatile LONG zombie;                  /* Splat2PC: finalized, but its memory still holds it (pool descriptors keep sampling it) until a new texture is made over that memory */
+    struct Tex *alias;                     /* Splat2nRecomp: the live texture over the same memory found for this dead one (nvn_front_tex_live) */
+    volatile LONG vk_dropped;              /* Splat2nRecomp: the Vulkan back end has dropped its image (vk_drop); until then a dead texture stays usable */
+    volatile LONG zombie;                  /* Splat2nRecomp: finalized, but its memory still holds it (pool descriptors keep sampling it) until a new texture is made over that memory */
     uint8_t *mem, *limit;                  /* storage in the memory pool and the end of that pool */
     uint64_t guest;                        /* the NVNtexture */
     size_t storage, data_size;
@@ -149,9 +149,9 @@ int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v
 /* Present bookkeeping shared by the back ends: counts the frame, prints the frame-rate line, feeds the scripted input,
  * collects old command lists. Returns the number of the frame just presented. */
 long long nvn_front_frame_end(long long draws, long long skipped, long long clears);
-Tex *nvn_front_tex_live(Tex *t);                                          /* Splat2PC: t if alive, else the live texture over its memory (or NULL) */
-long long nvn_front_apply_deferred_count(void);                           /* Splat2PC: nvnDeviceApplyDeferredFinalizes calls so far */
-int nvn_front_tex_alive(const Tex *t);                                    /* Splat2PC: not dead, or dead but its Vulkan image not dropped yet */
+Tex *nvn_front_tex_live(Tex *t);                                          /* Splat2nRecomp: t if alive, else the live texture over its memory (or NULL) */
+long long nvn_front_apply_deferred_count(void);                           /* Splat2nRecomp: nvnDeviceApplyDeferredFinalizes calls so far */
+int nvn_front_tex_alive(const Tex *t);                                    /* Splat2nRecomp: not dead, or dead but its Vulkan image not dropped yet */
 void nvn_set_diag_tag(unsigned long long a, unsigned long long b);            /* printed by SPLAT_DRAWLOG (diagnostics) */
 unsigned long long nvn_tls_draw_count(void);
 void nvn_drawlog_start_at(long long frame);                                  /* starts SPLAT_DRAWLOG at that frame (diagnostics) */                                /* draw commands recorded so far by this thread (diagnostics) */

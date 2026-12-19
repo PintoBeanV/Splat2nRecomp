@@ -19,7 +19,7 @@ static void oe_focus(Ctx *c) { RET(1); }                          /* FocusState_
 static void oe_pop_notification(Ctx *c) { RET(0); }               /* (u32 *) -> false: none */
 static void oe_pop_launch_param(Ctx *c) { RET(0); }               /* (size_t *, buf, size) -> false: none */
 /* The language the title runs in: the system language if the title supports it, else one of the same language (en-US <->
- * en-GB, fr-CA -> fr, es-419 -> es, zh-* by script), else the title's first language. Splat2PC (2026-11-27): the dump is the
+ * en-GB, fr-CA -> fr, es-419 -> es, zh-* by script), else the title's first language. Splat2nRecomp (2026-11-27): the dump is the
  * EUROPEAN Splatoon 2 (0100F8F0000A2000); handing it en-US made it run as a US copy -> US message files, whose untranslated
  * placeholders it then showed (Japanese "product placement" notice, missing button labels). Ryujinx gives it en-GB. */
 static const char *desired_language(void) {
@@ -41,8 +41,10 @@ static void oe_language(Ctx *c) {                                 /* returns set
     memcpy(&v, l, strlen(l) < 8 ? strlen(l) : 8);
     RET(v);
 }
-static void oe_display_version(Ctx *c) { memset((void *)(uintptr_t)A0, 0, 16); }     /* (DisplayVersion *): empty string */
-static void oe_device_id(Ctx *c) { static const uint8_t id[16] = "Splat2PC-device"; memcpy((void *)(uintptr_t)A0, id, 16); }
+static char g_display_version[16];                  /* nn::oe::DisplayVersion is char[16]; set by the game layer, else empty */
+void rt_set_display_version(const char *v) { snprintf(g_display_version, sizeof g_display_version, "%s", v ? v : ""); }
+static void oe_display_version(Ctx *c) { char *o = (char *)(uintptr_t)A0; memset(o, 0, 16); memcpy(o, g_display_version, strlen(g_display_version)); }     /* (DisplayVersion *) */
+static void oe_device_id(Ctx *c) { static const uint8_t id[16] = "Splat2nRecomp-device"; memcpy((void *)(uintptr_t)A0, id, 16); }
 static void oe_get_volume(Ctx *c) { float one = 1.0f; memcpy((void *)(uintptr_t)A0, &one, 4); memcpy((void *)(uintptr_t)A1, &one, 4); }
 static void nifm_available(Ctx *c) { RET(0); }
 static void nifm_no_network(Ctx *c) { RET(R_NIFM_NO_NETWORK); }

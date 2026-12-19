@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Ported from OpenSmash-Ultimate/ssbu-recomp tools/lifter/recomp_eh.py (GPL-3.0). Splat2PC changes: the EH table
+# Ported from OpenSmash-Ultimate/ssbu-recomp tools/lifter/recomp_eh.py (GPL-3.0). Splat2nRecomp changes: the EH table
 # cache lives next to the output (RECOMP_EH_CACHE, set by main()) instead of the current directory; game constants
 # come from recomp.py's game config (RECOMP_GAME).
 """Lifts MAIN with C++ landing-pad resume entries, the scheme ro_study\\recomp_nro.py uses for the modules

@@ -1,4 +1,4 @@
-/* Splat2PC test cheats (2026-11-28), for testing only (offline, single player): shown as checkboxes on the menu's
+/* Splat2nRecomp test cheats (2026-11-28), for testing only (offline, single player): shown as checkboxes on the menu's
  * Testing page (testing.h toggles). Environment for automated runs: SPLAT_INFINK=1 starts with infinite ink on.
  *
  * Infinite ink. Found with ink_scan.c (SPLAT_INKSCAN) and write watches, version 5.5.2:

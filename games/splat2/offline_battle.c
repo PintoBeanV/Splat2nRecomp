@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC offline battles (OFFLINE_BATTLES_PLAN.md): the game's own online modes, offline, with bots in place of people.
+ * Splat2nRecomp offline battles (OFFLINE_BATTLES_PLAN.md): the game's own online modes, offline, with bots in place of people.
  *
  * Phase 0 (2026-12-17): jumped straight to scene 2 "Versus", the game runs a full Turf War offline with placeholder
  * players of its own ("Player1".."Player8"; 3 v 3 when jumped). They stand still: nothing drives them.

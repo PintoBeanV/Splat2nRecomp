@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC offline battles: a learned walk graph per stage, for the bots (offline_battle.c).
+ * Splat2nRecomp offline battles: a learned walk graph per stage, for the bots (offline_battle.c).
  *
  * There is no map knowledge in our code (the game's own Rival AI uses per-map rails/areas we have not decoded). So the
  * stage is learned from what players do: the floor is cut into cells (NAV_CELL units on x/z, NAV_LAYER units in height);

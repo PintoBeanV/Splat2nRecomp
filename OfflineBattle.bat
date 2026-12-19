@@ -1,5 +1,5 @@
 @echo off
-rem Splat2PC offline battle test (OFFLINE_BATTLES_PLAN.md, Phase 0/1): a Turf War on Humpback Pump Track, you + bots (3 v 3).
+rem Splat2nRecomp offline battle test (OFFLINE_BATTLES_PLAN.md, Phase 0/1): a Turf War on Humpback Pump Track, you + bots (3 v 3).
 rem Plays on a COPY of the Claude save (saves\_offtest), so no real save is touched. Never online. Close the window to stop.
 cd /d "%~dp0"
 if not exist saves\_offtest mkdir saves\_offtest

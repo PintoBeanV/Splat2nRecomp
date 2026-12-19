@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Splat2PC shader helper. Built inside refs/ryujinx-src/src (its Directory.Build.props / package versions) by
+  <!-- Splat2nRecomp shader helper. Built inside refs/ryujinx-src/src (its Directory.Build.props / package versions) by
        tools/33_build_shader_helper.ps1; Ryujinx.Graphics.Shader is MIT (refs/ryujinx-src/LICENSE.txt). -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>

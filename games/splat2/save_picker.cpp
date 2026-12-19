@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Splat2PC save-slot screen (MODDED_FEATURES.md M005): opens before the game boots when Play.bat starts it (SPLAT_PICKER=1).
+// Splat2nRecomp save-slot screen (MODDED_FEATURES.md M005): opens before the game boots when Play.bat starts it (SPLAT_PICKER=1).
 // Drawn with Direct2D / DirectWrite in the game's style from the player's own dump, read at run time (nothing is shipped):
 // art from Layout/*.szs (BNTX textures: zigzag band, squid pattern, ink splashes, the save-book cover), text in the game's
 // own fonts (Font/ScalableFont.szs: BlitzBold / BlitzMain), button hints from the Kenney Input Prompts (M003).
@@ -726,7 +726,7 @@ void draw_footer() {
         x += text_w(wl, true, 24) + 44;
     }
     if (!S.naming && S.screen == 1) prompt("mouse_right,keyboard_k", "xbox_button_color_x", "Details", x - 20, y + 16, 40, 24, D2D1::ColorF(1, 1, 1, 1));      // icons drawn like the others: y - 4 .. y + 36
-    if (S.screen == 1) text("Splat2PC", W - 260, y - 2, 200, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
+    if (S.screen == 1) text("Splat2nRecomp", W - 260, y - 2, 200, AL_R, false, 18, D2D1::ColorF(1, 1, 1, 0.75f));
     if (S.msg[0] && S.t < S.msg_until) text(S.msg, 0, LIST_BOT - 6, W, AL_C, true, 20, c4(YELLOW), true);
 }
 
@@ -779,7 +779,7 @@ void shd_start() {
     if (shd_running()) return;
     if (!(G.groups & 31)) { say("Tick at least one shader group first"); return; }
     if (!G.map) {
-        snprintf(G.shm, sizeof G.shm, "Local\\Splat2PC_Shaders_%lu", GetCurrentProcessId());
+        snprintf(G.shm, sizeof G.shm, "Local\\Splat2nRecomp_Shaders_%lu", GetCurrentProcessId());
         G.map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(SbShared), G.shm);
         G.sb = G.map ? (SbShared *)MapViewOfFile(G.map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SbShared)) : NULL;
         if (!G.sb) { say("Could not start the shader builder (shared memory)"); return; }
@@ -970,7 +970,7 @@ void draw_shd_saving() {
 }
 
 // ------------------------------------------------------------------ the main menu (launcher, user 2026-12-10)
-/* A main menu with the Splat2PC logo and, below it, in this order: Continue (the save played last), Save Files (the cards),
+/* A main menu with the Splat2nRecomp logo and, below it, in this order: Continue (the save played last), Save Files (the cards),
  * Shaders (the panel above), Options, Mods, Exit. */
 enum { MM_CONT, MM_SAVES, MM_SHD, MM_OPT, MM_MODS, MM_EXIT, MM_N };
 const char *const MM_LAB[MM_N] = {"Continue", "Save Files", "Shaders", "Options", "Mods", "Exit"};
@@ -2301,12 +2301,12 @@ extern "C" const char *splat2_save_picker(void) {
     }
     if (shot_path && shot_path[0]) { shot(shot_path); return ""; }
 
-    WNDCLASSA wc = {}; wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "Splat2PCSavePicker";
+    WNDCLASSA wc = {}; wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "Splat2nRecompSavePicker";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hIcon = LoadIconA(GetModuleHandleA(NULL), MAKEINTRESOURCEA(1));
     RegisterClassA(&wc);
     RECT r = {0, 0, (LONG)W, (LONG)H}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     int ww = r.right - r.left, wh = r.bottom - r.top;
-    S.hwnd = CreateWindowExA(0, wc.lpszClassName, "Splat2PC", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    S.hwnd = CreateWindowExA(0, wc.lpszClassName, "Splat2nRecomp", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                              (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2, ww, wh, NULL, NULL, wc.hInstance, NULL);
     if (!S.hwnd) return "";
     SetForegroundWindow(S.hwnd);

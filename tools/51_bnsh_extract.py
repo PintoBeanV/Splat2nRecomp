@@ -1,4 +1,4 @@
-"""Splat2PC tools/51_bnsh_extract.py: every shader container ("BNSH") of the game's data, for the first-run preparation.
+"""Splat2nRecomp tools/51_bnsh_extract.py: every shader container ("BNSH") of the game's data, for the first-run preparation.
 
 Walks dump/romfs and dump/dlc_romfs: Yaz0 (.szs) -> SARC (nested too) -> any file; every "BNSH" header with byte-order
 mark 0xFEFF at +0x0C (embedded in .bfsha / .bfres / effect files, or a file of its own) is cut out at its file size (u32

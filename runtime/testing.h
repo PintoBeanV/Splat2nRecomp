@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC testing aids (game-agnostic): start scenes, the "save state" of the options menu's Testing tab.
+ * Splat2nRecomp testing aids (game-agnostic): start scenes, the "save state" of the options menu's Testing tab.
  * The game layer reports the scenes the game knows (testing_set_scenes) and asks which one to start in
  * (testing_start_scene); the menu lists them, saves a start scene (<exe folder>\..\config\start_scene.txt) and restarts
  * the game into one (testing_restart: the same exe and command line, SPLAT_SCENE=<name>, then this process exits). */

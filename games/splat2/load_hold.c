@@ -1,4 +1,4 @@
-/* Splat2PC games/splat2/load_hold.c (2026-12-15, user: "extend the game's own loading screen state to cover shader
+/* Splat2nRecomp games/splat2/load_hold.c (2026-12-15, user: "extend the game's own loading screen state to cover shader
  * loading and other processes", PERF_PLAN step H)
  * The GAME's loading screen is kept up (its own layout and animation, nothing of ours drawn) while the render side still
  * has work it would otherwise do in the first gameplay frames: textures on the ahead-of-use list and shader jobs.

@@ -32,6 +32,7 @@ def main():
     ap.add_argument('--gen', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--clang', required=True)
+    ap.add_argument('--exe', default='', help='host exe file name (default <game>pc.exe)')
     ap.add_argument('--host-only', action='store_true')
     ap.add_argument('--compile-only', action='store_true', help='compile shim + host files, link nothing (quick check)')
     a = ap.parse_args()
@@ -42,7 +43,7 @@ def main():
     headers = [os.path.join(RUNTIME, h) for h in os.listdir(RUNTIME) if h.endswith('.h')] + [os.path.abspath(__file__)]
     nvn_inc = [os.path.join(NVN, h) for h in os.listdir(NVN) if h.endswith('.h') or h.startswith('nvn_vk_') or h == 'loading_anim.c']
     dll = os.path.join(a.out, a.game + '_game.dll')
-    exe = os.path.join(a.out, a.game + 'pc.exe')
+    exe = os.path.join(a.out, a.exe or a.game + 'pc.exe')
     rc = 0
 
     # 1. shim

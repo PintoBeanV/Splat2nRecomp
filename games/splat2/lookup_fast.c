@@ -1,4 +1,4 @@
-/* Splat2PC games/splat2/lookup_fast.c (2026-12-11, hub perf pass)
+/* Splat2nRecomp games/splat2/lookup_fast.c (2026-12-11, hub perf pass)
  * 0x710178d39c, natively: an object finds the index of its name in a list (25 % of the remaining hub dips, all of it
  * call dispatch and byte-by-byte compares in lifted code). What the game's function does:
  *   - nothing when [this+112] is 0 (x0 stays this);

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC 2026-11-28: the shader helper (libs/ryu_shader_helper, Ryujinx's MIT shader translator in a child process,
+ * Splat2nRecomp 2026-11-28: the shader helper (libs/ryu_shader_helper, Ryujinx's MIT shader translator in a child process,
  * built by tools/33_build_shader_helper.ps1 into <exe folder>\shader_helper\). Game-agnostic. Included by nvn_vk.c.
  * mx_translate turns any stage with jumps into one for(;;) switch dispatcher that the GPU compiler cannot optimise;
  * Ryujinx's translator emits structured control flow (tutorial: GPU 35 -> 10 ms per frame, PERFORMANCE.md). Used for

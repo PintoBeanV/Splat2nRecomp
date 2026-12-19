@@ -113,7 +113,7 @@ static void rec_init(void) {
     if (g_rec_mode >= 0) return;
     const char *r = getenv("SPLAT_INPUT_RECORD"), *p = getenv("SPLAT_INPUT_REPLAY");
     g_rec_mode = 0;
-    if (r && *r && !(p && *p)) { g_rec_f = fopen(r, "w"); if (g_rec_f) { g_rec_mode = 1; g_anchor2 = 1; fprintf(g_rec_f, "# Splat2PC input recording: buttons lx ly rx ry gyro_yaw gyro_pitch per game frame%c#anchor 2%c", 10, 10);
+    if (r && *r && !(p && *p)) { g_rec_f = fopen(r, "w"); if (g_rec_f) { g_rec_mode = 1; g_anchor2 = 1; fprintf(g_rec_f, "# Splat2nRecomp input recording: buttons lx ly rx ry gyro_yaw gyro_pitch per game frame%c#anchor 2%c", 10, 10);
         fprintf(g_rec_f, "#start scene=%s save=%s%c", getenv("SPLAT_SCENE") ? getenv("SPLAT_SCENE") : "", getenv("SPLAT_SAVE") ? getenv("SPLAT_SAVE") : "", 10); fflush(g_rec_f);
             /* 2026-12-12 (octo_a06 replay loaded the wrong station: the user played on the save it was recorded from, so the
              * save had moved on): the start save is kept next to the recording, <name>.save.dat; tools/36 replays on it */
@@ -147,7 +147,7 @@ static void rec_init(void) {
         rt_log("hid", "input replay: %s, %d segments, %d frames", p, g_nseg, tot);
         printf("input_replay: %s: %d segments, %d frames%c", p, g_nseg, tot, 10); fflush(stdout);
         /* SPLAT_INPUT_RECORD as well (2026-12-04): the replay is written out again, with this run's position checkpoints */
-        if (r && *r && (g_rec_f = fopen(r, "w"))) { fprintf(g_rec_f, "# Splat2PC input recording (re-recorded from %s)%c%s%s", p, 10, g_anchor2 ? "#anchor 2\n" : "", start); fflush(g_rec_f); }
+        if (r && *r && (g_rec_f = fopen(r, "w"))) { fprintf(g_rec_f, "# Splat2nRecomp input recording (re-recorded from %s)%c%s%s", p, 10, g_anchor2 ? "#anchor 2\n" : "", start); fflush(g_rec_f); }
     }
 }
 /* the game layer: a scene change (a new segment) and the moment the player can act (frames count from here) */

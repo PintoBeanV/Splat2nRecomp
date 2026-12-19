@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC testing aids (game-agnostic): start scenes and "restart into scene". See testing.h. */
+ * Splat2nRecomp testing aids (game-agnostic): start scenes and "restart into scene". See testing.h. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,4 +1,4 @@
-/* Splat2PC: copied from ssbu-recomp runtime/menu_imconfig.h (GPL-3.0). */
+/* Splat2nRecomp: copied from ssbu-recomp runtime/menu_imconfig.h (GPL-3.0). */
 /* U1: Dear ImGui's compile-time configuration for the settings menu (build.py compiles imgui with
  * -DIMGUI_USER_CONFIG="menu_imconfig.h"). A failed ImGui check is logged (a few times), it does not stop the game. */
 #pragma once

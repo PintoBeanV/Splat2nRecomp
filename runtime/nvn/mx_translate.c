@@ -46,7 +46,7 @@ typedef struct {
     uint16_t *stk_of;
     char ring[24][1200]; int ri;
     char exitcode[4096];
-    int any_brx, jbrk; unsigned nback, back_lo[256], back_hi[256];      /* Splat2PC: structured mode (mx_struct) */
+    int any_brx, jbrk; unsigned nback, back_lo[256], back_hi[256];      /* Splat2nRecomp: structured mode (mx_struct) */
     unsigned lmem_words, ssbo_word0;
     struct { uint8_t unit, shadow; uint16_t binding; char type[24]; } smp[64]; int nsmp;      /* target 1: named samplers used (SMP) */
 } Mx;
@@ -360,7 +360,7 @@ static void op_tex(Mx *e, uint64_t i) {
         emit(e, "float sv = %s; vec4 tv = vec4(sv, sv, sv, 1.0);", call);
     } else {
         if (off && t <= 4) {
-            /* Splat2PC: the offset comes from a register, and GLSL wants a constant for textureOffset / textureLodOffset
+            /* Splat2nRecomp: the offset comes from a register, and GLSL wants a constant for textureOffset / textureLodOffset
              * (glslang: "texel offset: argument must be compile-time constant"): sample at coordinates moved by offset / size */
             const char *L = explicit_lod ? S(e, "int(%s)", lodv) : "0", *ts = S(e, "textureSize(%s, %s)", smp, L);
             switch (t) {
@@ -1288,7 +1288,7 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
     case MXOP_TLD4: op_tld4(e, i); break;
     case MXOP_TLD4S: op_tld4s(e, i); break;
     case MXOP_TMML: op_tmml(e, i); break;
-    case MXOP_TMML_b: {      /* Splat2PC: bindless LOD query (handle in a register, no bindless here): report LOD 0 */
+    case MXOP_TMML_b: {      /* Splat2nRecomp: bindless LOD query (handle in a register, no bindless here): report LOD 0 */
         unsigned mask = MXB(i, 31, 4), r = MXB(i, 0, 8);
         for (unsigned k = 0; k < 4; k++) { if (!(mask >> k & 1)) continue; if (r != 255) { emit(e, " %s = 0u;", D(e, r)); r++; } }
         break; }
@@ -1542,11 +1542,11 @@ static const char *const k_prelude =
     "  if (kind == 3u) return uint(int(clamp(f, -32768.0, 32767.0)));\n"
     "  return uint(clamp(f, 0.0, 65535.0)); }\n";
 
-/* Splat2PC (E016, 2026-11-26): SPLAT_FRAG_FINITE (default 1): fragment outputs with NaN become 0 and +-Inf become +-65504
+/* Splat2nRecomp (E016, 2026-11-26): SPLAT_FRAG_FINITE (default 1): fragment outputs with NaN become 0 and +-Inf become +-65504
  * (assumed Maxwell behaviour when writing small float formats; AMD keeps them: NaN/Inf specks in the R11G11B10F scene
  * smeared by bloom over the whole picture). =0: the old text (and its cached stages). */
 static int frag_finite(void) { static int v = -1; if (v < 0) { const char *e = getenv("SPLAT_FRAG_FINITE"); v = e ? atoi(e) != 0 : 1; } return v; }
-/* Splat2PC (2026-11-27, perf): SPLAT_MX_STRUCT (default 0 = the dispatcher; 1 = loop-free stages structured, 2 = all). A stage with jumps was one loop around a switch on the program
+/* Splat2nRecomp (2026-11-27, perf): SPLAT_MX_STRUCT (default 0 = the dispatcher; 1 = loop-free stages structured, 2 = all). A stage with jumps was one loop around a switch on the program
  * counter: the GPU compiler could optimise nothing across its cases (run 152: two such fragment stages = 46 % of a frame's
  * GPU time, 370 KB of SPIR-V each, ~10 s of AMD compile). Now, without BRX: its blocks in program order, each run when
  * "pc" names it ("if (pc == K) { do { ... } while (false); }": a jump's "continue" leaves the block), a do-while only
@@ -1756,7 +1756,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
         if (e->any_jump) emit(&h, st ? " uint pc = 1u;\n" : " uint pc = 1u;\n for (;;) { switch (pc) {\n");
         const char *vertex_entry = !(vk && in->stage == MX_VERTEX) ? "" :
             in->depth_minus_w ? "\nvoid main() { mx_vertex_main(); gl_Position = mx_position; gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5; }\n"
-                              : "\nvoid main() { mx_vertex_main(); gl_Position = mx_position; }\n";      /* Splat2PC: depth_minus_w */
+                              : "\nvoid main() { mx_vertex_main(); gl_Position = mx_position; }\n";      /* Splat2nRecomp: depth_minus_w */
         size_t need = h.len + e->len + strlen(e->exitcode) + strlen(vertex_entry) + 256;
         res = malloc(need);
         memcpy(res, h.s, h.len);

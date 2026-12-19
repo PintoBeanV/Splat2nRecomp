@@ -1,4 +1,4 @@
-# Splat2PC
+# Splat2nRecomp
 
 An unofficial static recompilation of Splatoon 2 (v5.5.2) to PC. Single-player and offline only.
 
@@ -21,7 +21,7 @@ This repository contains **no game code or assets**. You need your own legally d
 - **RAMDRAGONS / BlitzPatches** (GPL-3.0) and its patch authors: function labels for 5.5.2, imported into Ghidra.
 - **open-ead** (sead, agl) and the nnheaders project: library reference.
 - **Kenney** (www.kenney.nl): Input Prompts 1.5 (CC0), the keyboard, mouse and gamepad icons in the options menu.
-- Splat2PC by Splat_Prodder.
+- Splat2nRecomp by Splat_Prodder.
 
 Splatoon is a trademark of Nintendo. This project is not affiliated with or endorsed by Nintendo.
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC offline battles: learned walk graph per stage (offbat_nav.c). */
+ * Splat2nRecomp offline battles: learned walk graph per stage (offbat_nav.c). */
 #pragma once
 #include <stdint.h>
 int  nav_load(const char *stage);                  /* (re)load cache\offbat_nav\<stage>.nav; returns the node count */

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later. Splat2PC: copied from ssbu-recomp (OpenSmash-Ultimate) runtime/nvn_vk_menu.c, GPL-3.0. */
+/* SPDX-License-Identifier: GPL-3.0-or-later. Splat2nRecomp: copied from ssbu-recomp (OpenSmash-Ultimate) runtime/nvn_vk_menu.c, GPL-3.0. */
 /* U1: the settings menu's drawing (menu.cpp builds the Dear ImGui frame; plan\phases\U1_settings_menu.md). Included by
  * nvn_vk_draw.c: render thread only, uses that file's device (V), loader functions, memory and command helpers.
  *

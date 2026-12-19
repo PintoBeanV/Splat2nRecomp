@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC scene jump (2026-11-28, the "save state" of the Testing tab): SPLAT_SCENE=<name> starts the game in that scene
+ * Splat2nRecomp scene jump (2026-11-28, the "save state" of the Testing tab): SPLAT_SCENE=<name> starts the game in that scene
  * instead of the one the boot sequence picks (PlayerMake for a new save, Plaza later). Names: the game's scene table,
  * e.g. Tutorial, Plaza, World, ShootingRange, Shop, Customize, PlayerMake, Lobby/Local, Match/Versus, MissionOcta,
  * BaseCampOcta, StaffRoll, DbgSetting (64 in all, printed at the first scene change). Also set from the options menu's

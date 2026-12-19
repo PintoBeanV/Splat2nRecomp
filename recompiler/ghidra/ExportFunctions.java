@@ -1,7 +1,7 @@
-// Splat2PC: export the function list as TSV: entry, size, name, source, thunk, callers, callees. Headless post-script.
+// Splat2nRecomp: export the function list as TSV: entry, size, name, source, thunk, callers, callees. Headless post-script.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Args: <out tsv path>. Prints one summary line to the script log.
-//@category Splat2PC
+//@category Splat2nRecomp
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.symbol.SourceType;

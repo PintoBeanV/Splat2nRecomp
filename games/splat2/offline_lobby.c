@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC: the Deca Tower's lobby offline (OFFLINE_BATTLES_PLAN.md Phase 5, user 2026-12-19: the REAL lobby menus
+ * Splat2nRecomp: the Deca Tower's lobby offline (OFFLINE_BATTLES_PLAN.md Phase 5, user 2026-12-19: the REAL lobby menus
  * without connecting). Research stage: switches that make the game's network manager answer "connected" / "logged in",
  * and a log of the lobby's state machines, to see how far the real lobby gets with no server. Never online: the
  * runtime has no sockets (unimplemented imports do nothing), so nothing can leave the PC whatever the game tries.

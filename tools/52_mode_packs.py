@@ -1,4 +1,4 @@
-"""Splat2PC tools/52_mode_packs.py: which shader containers each game MODE needs (the runtime's per-mode shader packs).
+"""Splat2nRecomp tools/52_mode_packs.py: which shader containers each game MODE needs (the runtime's per-mode shader packs).
 
 Needs tools/51 (cache/vk_containers2 with sources.txt, common.txt) and the ActorDb (cache/editor/ActorDb.byml, tools/45).
 Reads every map (dump/romfs/Map, dump/dlc_romfs/Map: Yaz0 -> SARC -> BYML), takes its objects' UnitConfigName (and any

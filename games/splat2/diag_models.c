@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC TEST ONLY (2026-11-26, E020 Inkling body never drawn): SPLAT_MODELDUMP=1 dumps the model draw lists the renderer
+ * Splat2nRecomp TEST ONLY (2026-11-26, E020 Inkling body never drawn): SPLAT_MODELDUMP=1 dumps the model draw lists the renderer
  * builds its per-view draw list from, to see why the body model is left out.
  *
  * Found by reading the game: 0x710183de78 (renderer object in x19) calls GetTlsValue first (return address 0x710183ded8)

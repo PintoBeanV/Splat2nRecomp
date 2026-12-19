@@ -1,6 +1,6 @@
-# Splat2PC tools/11_link_boot.ps1
+# Splat2nRecomp tools/11_link_boot.ps1
 # Runtime bootstrap: links the lifted objects (build\splat2\obj_O1, from tools/10 -Opt -O1) + runtime\game_shim.c into
-# build\splat2\bin\splat2_game.dll, links the host exe (runtime\*.c + games\splat2\*.c) into splat2pc.exe, then does a
+# build\splat2\bin\splat2_game.dll, links the host exe (runtime\*.c + games\splat2\*.c) into splat2nrecomp.exe, then does a
 # first boot run: map main at 0x7100000000, nninitStartup -> static constructors -> nnMain, until it crashes, traps,
 # hangs (killed after -Timeout seconds) or exits. Unimplemented imports return 0 and are counted.
 # Output: logs\run\summary.log (read this first), unimplemented.txt, imports.log, crash.txt, boot.log, game.log.
@@ -24,7 +24,7 @@ if (-not (Test-Path 'dump\elf\main.elf')) { Write-Host 'FAILED: dump\elf\main.el
 Write-Host "Linking (game DLL from $Obj + host exe). The DLL link can take a few minutes..."
 $t0 = Get-Date
 $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-& python -I recompiler\build\link.py --game splat2 --obj $Obj --gen build\splat2\gen --out build\splat2\bin --clang $Clang 2>&1 |
+& python -I recompiler\build\link.py --game splat2 --obj $Obj --gen build\splat2\gen --out build\splat2\bin --clang $Clang --exe splat2nrecomp.exe 2>&1 |
     ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $LogDir 'link.log') | Select-Object -Last 12 | ForEach-Object { Write-Host $_ }
 $rc = $LASTEXITCODE; $ErrorActionPreference = $old
 Write-Host ("link: {0:N1} min, full log logs\11_link\link.log" -f ((Get-Date) - $t0).TotalMinutes)
@@ -38,7 +38,7 @@ $runArgs = @('--phase', "$Phase", '--logs', 'logs\run') + @(if ($Strict) { '--st
 $env:SPLAT_HIDE = '1'      # test runs keep the window off-screen (tools/20 shows it)
 $env:SPLAT_WATCHDOG = [string]([Math]::Max(5, $Timeout - $Grace))   # the exe writes hang.txt, the exit reports (graphics: pipeline cache save) and exits (7) before the kill
 Write-Host "Boot run (phase limit $Phase, timeout $Timeout s)..."
-$p = Start-Process -FilePath 'build\splat2\bin\splat2pc.exe' -ArgumentList $runArgs -NoNewWindow -PassThru `
+$p = Start-Process -FilePath 'build\splat2\bin\splat2nrecomp.exe' -ArgumentList $runArgs -NoNewWindow -PassThru `
         -RedirectStandardOutput (Join-Path $Run 'stdout.txt') -RedirectStandardError (Join-Path $Run 'stderr.txt')
 $null = $p.Handle      # keep the handle open, or ExitCode reads empty
 if (-not $p.WaitForExit($Timeout * 1000)) {

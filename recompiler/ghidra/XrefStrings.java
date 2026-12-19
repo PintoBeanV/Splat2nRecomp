@@ -2,7 +2,7 @@
 // Ghidra headless post-script: for each given string, find every place it is stored (null-terminated, any memory block)
 // and list the functions that reference it (direct references from Ghidra's analysis).
 // Args: <out file> <string> [<string> ...]. Output: one line per (string, address, function entry, function name, ref addr).
-//@category Splat2PC
+//@category Splat2nRecomp
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;

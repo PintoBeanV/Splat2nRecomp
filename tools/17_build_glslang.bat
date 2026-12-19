@@ -1,6 +1,6 @@
 @echo off
 rem 17_build_glslang.bat: builds splat_glslang.dll (runtime\nvn\vk_glslang_shim.c + the glslang 16.6.0 release libraries in
-rem deps\glslang, see tools\16_fetch_gfx_deps.ps1) with MSVC, into build\splat2\bin next to splat2pc.exe. A DLL because the
+rem deps\glslang, see tools\16_fetch_gfx_deps.ps1) with MSVC, into build\splat2\bin next to splat2nrecomp.exe. A DLL because the
 rem glslang libraries are MSVC C++ built against /MD; the exe is C built by clang (ssbu-recomp build_glslang.bat, same reason).
 setlocal
 set ROOT=%~dp0..

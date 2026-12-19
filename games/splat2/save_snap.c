@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC save snapshots (MODDED_FEATURES.md M005, step 2): plaintext copies of the save's main progress section, for
+ * Splat2nRecomp save snapshots (MODDED_FEATURES.md M005, step 2): plaintext copies of the save's main progress section, for
  * the save-slot screen's stats.
  *
  * save.dat (v8) = 0x10 header + AES-CBC body (0x88D50) + 0x30 footer (SciresM's splatsave.py covers this outer layer).

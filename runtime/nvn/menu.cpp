@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC options menu: Dear ImGui (MIT, deps\imgui-1.91.9b) drawn over the game's picture. Game-agnostic.
+ * Splat2nRecomp options menu: Dear ImGui (MIT, deps\imgui-1.91.9b) drawn over the game's picture. Game-agnostic.
  * The plumbing (window messages queued for the render thread, menu_frame building ImGui's draw data for nvn_vk_menu.c, the
  * game's input held while open) follows ssbu-recomp's runtime/menu.cpp (U1, GPL-3.0); the pages are this project's own.
  *
@@ -234,7 +234,7 @@ static void im_init(int h) {
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = NULL; io.LogFilename = NULL;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.BackendPlatformName = "splat2pc_menu (display.c window messages)";
+    io.BackendPlatformName = "splat2nrecomp_menu (display.c window messages)";
     io.BackendRendererName = "nvn_vk_menu (Vulkan, dynamic rendering)";
     ImGui::StyleColorsDark();
     ImGuiStyle &st = ImGui::GetStyle();
@@ -735,7 +735,7 @@ static void device_combo(const char *id, int input) {
 }
 static bool g_mic_test;
 /* ------------------------------------------------------------------ Video page (2026-12-10)
- * The keys of graphics.ini (gfx_options.c), the same ones a front end (the Splat2PC launcher's Options) sets before play.
+ * The keys of graphics.ini (gfx_options.c), the same ones a front end (the Splat2nRecomp launcher's Options) sets before play.
  * Written at once with gfx_ini_set; the renderer reads them at start, so most apply at the next start (marked). */
 static char g_v_val[16][32]; static int g_v_loaded;
 static const char *const V_KEYS[] = {"window", "width", "height", "resolution_scale", "vsync", "anisotropic_filtering", "latency",
@@ -826,7 +826,7 @@ static void page_audio(void) {
     if (g_status[0] && GetTickCount64() - g_status_at < 6000) ImGui::TextColored(ACC2, "%s", g_status);
     else ImGui::TextDisabled("Changes are saved at once (config\\audio.ini).");
     if (!audio_out_available()) {
-        ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), "No sound: SDL3.dll's audio could not start (is SDL3.dll next to splat2pc.exe?).");
+        ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), "No sound: SDL3.dll's audio could not start (is SDL3.dll next to splat2nrecomp.exe?).");
         return;
     }
     ImGui::SeparatorText("Output");
@@ -980,7 +980,7 @@ static void draw_menu(int width, int height) {
     ImGui::SetNextWindowPos(ImVec2(width * 0.5f, height * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(width * 0.94f, height * 0.92f), ImGuiCond_Always);
     bool open = true;
-    ImGui::Begin("Splat2PC Options", &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::Begin("Splat2nRecomp Options", &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
     if (ImGui::BeginTabBar("tabs")) {
         static int tab_ctl = -1;      /* SPLAT_MENU_TAB=Controls (test aid) */
         if (tab_ctl < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_ctl = e && !_stricmp(e, "Controls") ? 1 : 0; }

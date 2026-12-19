@@ -1,4 +1,4 @@
-/* Splat2PC: copied from ssbu-recomp runtime/menu_spv.h (GPL-3.0): the menu's SPIR-V (menu_vk.vert / menu_vk.frag). */
+/* Splat2nRecomp: copied from ssbu-recomp runtime/menu_spv.h (GPL-3.0): the menu's SPIR-V (menu_vk.vert / menu_vk.frag). */
 /* U1: SPIR-V of menu_vk.vert / menu_vk.frag, made with reference\upstream\glslang-16.6.0\bin\glslang.exe -V --vn k_menu_vert_spv menu_vk.vert (and k_menu_frag_spv menu_vk.frag). */
 	// 1116.6.0
 	 #pragma once

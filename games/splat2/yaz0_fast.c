@@ -1,4 +1,4 @@
-/* Splat2PC games/splat2/yaz0_fast.c (2026-12-16, PERF_PLAN step 6)
+/* Splat2nRecomp games/splat2/yaz0_fast.c (2026-12-16, PERF_PLAN step 6)
  * 0x7101aa9e5c, natively: the game's Yaz0 (SZS) decoder. tools/66 (octo_a07): it is the top function of the SceneLoad /
  * SceneGeneralSub threads in the loading dips (boot, Plaza, base camp, mission start). Lifted, every byte is a guest load,
  * a store and a few branches; here back-references that do not overlap their own output are memcpy.

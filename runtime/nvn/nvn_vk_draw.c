@@ -87,7 +87,7 @@ static void vkd_fail(const char *fmt, ...) {
 /* Session 11: the pipeline-library mode. SSBU_VK_GPL wins (0 = whole pipelines, the path before session 9; 1 = a library per
  * stage pair, a measurement mode; 2 = a library per stage + preparation + barrier); without it VK_GPL_DEFAULT. */
 #ifndef VK_GPL_DEFAULT
-#define VK_GPL_DEFAULT 2                           /* Splat2PC 2026-11-25: stage libraries (each stage compiled once, kept in the pipeline cache). Whole pipelines (SSBU_VK_GPL=0) were worse on amdvlk: not kept in the cache, compiled per render state, 7-60 s each */
+#define VK_GPL_DEFAULT 2                           /* Splat2nRecomp 2026-11-25: stage libraries (each stage compiled once, kept in the pipeline cache). Whole pipelines (SSBU_VK_GPL=0) were worse on amdvlk: not kept in the cache, compiled per render state, 7-60 s each */
 #define VK_GPL_DEFAULT_SSBU 2                           /* session 11: on by default where the driver has the extension (validation run s11v3 and the first-run table of V1_vulkan.md "Session 11"); -DVK_GPL_DEFAULT=0 or SSBU_VK_GPL=0 for the old path */
 #endif
 static int vk_gpl_mode(void) {
@@ -143,7 +143,7 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     if (has_name(dext, ndext, "VK_KHR_push_descriptor") && !(getenv("SSBU_VK_PUSH") && !atoi(getenv("SSBU_VK_PUSH")))) { D.has_push = 1; D.exts[D.next++] = "VK_KHR_push_descriptor"; }
     vkGetPhysicalDeviceFeatures2(V.gpu, &D.f2);                    /* every supported feature of these structures is enabled */
     D.has_fault = D.has_fault && D.fault.deviceFault; D.fault.deviceFaultVendorBinary = VK_FALSE;
-    /* Splat2PC (2026-11-27, perf): robust buffer / image access add a bounds check to every shader read (costly on AMD);
+    /* Splat2nRecomp (2026-11-27, perf): robust buffer / image access add a bounds check to every shader read (costly on AMD);
      * emulators leave them off. SSBU_VK_ROBUST=0 turns both off (the game's host sets the default). */
     if (getenv("SSBU_VK_ROBUST") && !atoi(getenv("SSBU_VK_ROBUST"))) {
         D.f2.features.robustBufferAccess = VK_FALSE; D.f13.robustImageAccess = VK_FALSE;
@@ -192,8 +192,8 @@ typedef struct { VkDeviceMemory mem; uint64_t size; void *map; uint32_t type; in
 static VBlock *g_blk[2048];
 static int g_nblk;
 static LONG64 g_mem_total, g_mem_leak;
-static LONG64 g_cls_live[5], g_cls_n[5];        /* Splat2PC: live bytes / allocations per class (0 images, 1 buffers, 2 host CBs, 3 device CBs, 4 large) */
-static LONG64 g_fmt_bytes[256], g_fmt_n[256];     /* Splat2PC: texture image bytes made per NVN format (never decremented) */
+static LONG64 g_cls_live[5], g_cls_n[5];        /* Splat2nRecomp: live bytes / allocations per class (0 images, 1 buffers, 2 host CBs, 3 device CBs, 4 large) */
+static LONG64 g_fmt_bytes[256], g_fmt_n[256];     /* Splat2nRecomp: texture image bytes made per NVN format (never decremented) */
 static int cls_ix(int cls) { return cls >= 100 ? 4 : cls < 0 || cls > 3 ? 1 : cls; }
 static void vmem_report(void) {
     static const char *nm[5] = {"images", "buffers", "host cbufs", "device cbufs", "large (own block)"};
@@ -395,7 +395,7 @@ static struct {
 } R;
 
 static void blk_flush(void);      /* E022: block images of this pass -> their compressed textures */
-/* Splat2PC 2026-11-28, E031 (squid cannot sink into ink): REAL samples-passed counters (NVN counter type 1). Splatoon
+/* Splat2nRecomp 2026-11-28, E031 (squid cannot sink into ink): REAL samples-passed counters (NVN counter type 1). Splatoon
  * checks whose ink a character stands on with pixel counts (one test for ally ink, one for enemy ink: yuzu progress report
  * Aug 2023); the old fake (+0x10000 per report) made both tests pass. Every run of draws between two counter events gets
  * an occlusion query; the reports and resets are kept per command buffer in order and resolved when its fence has
@@ -623,7 +623,7 @@ static void cmd_begin(void) {
     garbage_collect();
 }
 static volatile LONG g_in_fight;
-/* Splat2PC (2026-11-27, perf): SPLAT_DRAWTIME=<frame>: a GPU timestamp after every draw of that one frame (and at every
+/* Splat2nRecomp (2026-11-27, perf): SPLAT_DRAWTIME=<frame>: a GPU timestamp after every draw of that one frame (and at every
  * pass start); a draw's cost = its timestamp minus the one before. Report: logs/drawtime.txt (every draw, then the costliest
  * fragment / vertex stages), summary on stdout. TEST aid, game-agnostic. */
 #define DTM_MAX 8192
@@ -920,8 +920,8 @@ struct VTex {
     int rs; float sx, sy;                          /* track O: rs = 1 when the image is scaled from the game's texture, smaller or larger (w, h are the image's; sx, sy = image / game; PR #8) */
     VView *views; VTex *next, *prev;
     VTex *shadow; int shadow_ok;                   /* 2026-10-21 (AMD render bugs): a copy of this depth target for the shaders that sample it while it is bound (depth_copy_on) */
-    int refs; VTex *hnext; const uint8_t *kmem;    /* Splat2PC (E016): texture records sharing this image (same memory + layout), share-table chain, key memory */
-    VkImage blk; VMem blk_mem; VkImageView *blk_views; VkFormat blk_fmt; int blk_nlay, blk_nlvl;      /* Splat2PC (E022/E024): block image for rendering INTO a compressed texture (blk_target), a view per layer x level */
+    int refs; VTex *hnext; const uint8_t *kmem;    /* Splat2nRecomp (E016): texture records sharing this image (same memory + layout), share-table chain, key memory */
+    VkImage blk; VMem blk_mem; VkImageView *blk_views; VkFormat blk_fmt; int blk_nlay, blk_nlvl;      /* Splat2nRecomp (E022/E024): block image for rendering INTO a compressed texture (blk_target), a view per layer x level */
 };
 /* ---- Track O: internal resolution scale (graphics.ini resolution_scale; SSBU_VK_SCALE wins; plan\phases\O1_options.md, session 7).
  * A texture of the screen class (2D, one layer, attachable, the game's size exactly 1920x1080 >> k, k = 0..6) gets an image
@@ -965,17 +965,17 @@ static LONG64 g_rs_mixed;
 static int splat_passlog_on(void);
 static int splat_passlog_full(void);
 static int g_szf_w, g_szf_h; static LONG64 g_szf_draw = -1, g_szf_frame = -1;      /* E037: SPLAT_PASSLOG_FULL=size:<w>x<h> */
-static LONG64 g_tiny_draw = -1, g_tiny_frame = -1;      /* Splat2PC: the last draw that sampled a texture of 256 pixels or less */
+static LONG64 g_tiny_draw = -1, g_tiny_frame = -1;      /* Splat2nRecomp: the last draw that sampled a texture of 256 pixels or less */
 static LONG64 g_tgt_kept, g_tgt_lost, g_tgt_alias;
 #define PL_TGT_MAX 40
 static Tex *g_pl_tgt[PL_TGT_MAX]; static int g_pl_ntgt;
 static int g_fb_barrier = -1; static LONG64 g_fb_barriers, g_pass_no, g_fb_at_pass = -1;     /* E035: SPLAT_FB_BARRIER (feedback draws: a barrier before each) */
-static volatile LONG64 g_rframe;      /* Splat2PC: frames the render thread has finished (counted where R.frame_draws is reset) */
+static volatile LONG64 g_rframe;      /* Splat2nRecomp: frames the render thread has finished (counted where R.frame_draws is reset) */
 static LONG64 splat_passlog_at(void);
 void splat_passlog_request(void);
 static volatile LONG64 g_passlog_shot;
 static volatile LONG64 g_passlog_at;
-static Tex *g_last_off;      /* Splat2PC: SPLAT_SHOT_OFF */
+static Tex *g_last_off;      /* Splat2nRecomp: SPLAT_SHOT_OFF */
 static int wintex_is(const Tex *t) { if (nvn_front_tex_is_window(t)) return 1; for (int i = 0; i < 8; i++) if (g_wintex[i] == t) return 1; return 0; }
 static void wintex_note(Tex *t) { if (!t || wintex_is(t)) return; for (int i = 0; i < 8; i++) if (!g_wintex[i]) { g_wintex[i] = t; return; } }
 static int rs_ui_native(void) { static int on = -1; if (on < 0) on = getenv("SSBU_VK_UI_NATIVE") && atoi(getenv("SSBU_VK_UI_NATIVE")); return on; }
@@ -1010,7 +1010,7 @@ static void vt_layout(VTex *vt, VkImageLayout to) {
 }
 static LONG64 g_depth_copies;                         /* depth_shadow: copies made */
 static void vt_check(VTex *vt) { if (vt->magic != 0x56544558) vkd_fail("an image is used after it was destroyed (texture record %p)", (void *)vt); }
-/* Splat2PC (E016): the game names a texture by its memory: it re-creates texture objects over the same memory (agl, every
+/* Splat2nRecomp (E016): the game names a texture by its memory: it re-creates texture objects over the same memory (agl, every
  * frame), keeps finalized copies and samples through old pool entries. One VkImage per texture object split one GPU
  * texture into several images (written through one, read through another -> zeros). A new texture record whose memory
  * and layout equal those of an image holding GPU-written content now shares that image (refcounted). SPLAT_SHARE_IMG=0: off. */
@@ -1076,7 +1076,7 @@ static void garbage_collect(void) {
     }
     g_ngarbage = n;
 }
-/* Splat2PC (E016): a finalized texture's image is dropped only after the render thread has finished SPLAT_DROP_DELAY (3) more
+/* Splat2nRecomp (E016): a finalized texture's image is dropped only after the render thread has finished SPLAT_DROP_DELAY (3) more
  * frames: the game runs ahead and frees textures that commands it already recorded (not yet run here) still use. Until then
  * nvn_front_tex_alive() says it is usable. 0 = drop at once (the old rule). */
 static void vk_drop_now(Tex *t);
@@ -1101,7 +1101,7 @@ static void vk_drop_now(Tex *t) {
     t->vk = NULL;
     for (int i = 0; i < 8; i++) if (RN.col[i].tex == t) { pass_end(); RN.col[i].tex = NULL; }
     if (RN.depth.tex == t) { pass_end(); RN.depth.tex = NULL; }
-    if (--vt->refs > 0) return;      /* Splat2PC (E016): other texture records still use this image */
+    if (--vt->refs > 0) return;      /* Splat2nRecomp (E016): other texture records still use this image */
     vsh_remove(vt);
     if (g_ngarbage == g_garbage_cap) { g_garbage_cap = g_garbage_cap ? g_garbage_cap * 2 : 256; g_garbage = realloc(g_garbage, sizeof *g_garbage * (size_t)g_garbage_cap); }
     g_garbage[g_ngarbage].vt = vt; g_garbage[g_ngarbage++].serial = R.serial + 1;       /* the command buffer being recorded may still name it */
@@ -1333,7 +1333,7 @@ static VTex *vt_get2_(Tex *t, int sync) {
     VTex *vt = t->vk;
     LONG64 tu0 = 0, ub0 = R.upload_bytes;
     long long as0 = t->ahead_seen; int created = 0, zeroed = 0;      /* SPLAT_SPIKELOG classes (uc_note); zeroed: cleared to 0 just now */
-    if (!vt && !t->vk_dropped && (vt = vsh_find(t)) != NULL) {      /* Splat2PC (E016): the image of this memory already exists */
+    if (!vt && !t->vk_dropped && (vt = vsh_find(t)) != NULL) {      /* Splat2nRecomp (E016): the image of this memory already exists */
         vt->refs++; t->vk = vt; t->gpu_written = 1; t->uploaded = 1; g_vsh_shared++;
         e035_note(t, "shares the image of another texture at this memory", vt->w, vt->h, vt->fmt, 0);
     }
@@ -1753,7 +1753,7 @@ typedef struct {
 static void nvk_vi_pipe(const void *key, VkDynamicState *dyn, VkGraphicsPipelineCreateInfo *gi, NvkVi *s);
 static int nvk_vl_rec_ok(const void *key);         /* a key of the pipeline list whose layout is known (else it is not prewarmed) */
 #define NVK_VI_PIPE(k, dyn, gi) NvkVi nvk_vi_; nvk_vi_pipe(k, dyn, gi, &nvk_vi_);
-#include "nvn_vk_ryu.c"                            /* Splat2PC: the shader helper (Ryujinx translator, child process) */
+#include "nvn_vk_ryu.c"                            /* Splat2nRecomp: the shader helper (Ryujinx translator, child process) */
 #include "nvn_vk_m4.c"                             /* session 4: stages, pipelines, workers (M4) */
 #ifndef __APPLE__
 /* The layout table: 8192 slots, open addressing by number. Filled only by the render thread (vi_key) and at start
@@ -1840,7 +1840,7 @@ static void nvk_vi_pipe(const void *key, VkDynamicState *dyn, VkGraphicsPipeline
     if (nvdd) { s->di.vertexBindingDivisorCount = nvdd; s->di.pVertexBindingDivisors = s->dd; s->vi.pNext = &s->di; }
     gi->pVertexInputState = &s->vi;
 }
-/* Splat2PC, SPLAT_GLSL_DUMP=<dir>: every translated stage as <dir>/<what>_<hash>.glsl (also when its SPIR-V is cached) */
+/* Splat2nRecomp, SPLAT_GLSL_DUMP=<dir>: every translated stage as <dir>/<what>_<hash>.glsl (also when its SPIR-V is cached) */
 void glsl_dump(const char *what, uint64_t h, const char *glsl) {
     const char *dir = getenv("SPLAT_GLSL_DUMP"); if (!dir) return;
     char name[96], path[400]; int n = 0; for (const char *s = what; *s && n < 80; s++) name[n++] = (*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ? *s : '_'; name[n] = 0;
@@ -2145,7 +2145,7 @@ static VkImageView target_view(const TargetRef *r, VTex *vt) {
 }
 static void fl_pass(int w, int h, int fmt, int win, int ncol, int depth);      /* nvn_vk_flash.c (session 13) */
 static int g_vk_test;                              /* session 13, TEST ONLY: SSBU_VK_TEST (see the dynamic state) */
-/* Splat2PC (E022, 2026-11-27): rendering INTO a compressed texture. A game may encode BC textures on the GPU: it binds a BC
+/* Splat2nRecomp (E022, 2026-11-27): rendering INTO a compressed texture. A game may encode BC textures on the GPU: it binds a BC
  * texture (16-byte 4x4 blocks: BC2/3/5/6H/7) as colour target through a view of a 16-byte uncompressed format (RGBA32UI/F)
  * and writes one block per "pixel" (Splatoon 2: the ui2d capture panes behind the character creation button labels, BC5).
  * Vulkan cannot attach a compressed image, so the pass renders into a block image (same format as the view, size in
@@ -2297,14 +2297,14 @@ static int pass_begin(void) {
             printf("%s\n", buf); break;
         }
     }
-    if (splat_passlog_on()) for (int i = 0; i < RN.ncol; i++) {      /* Splat2PC: every distinct colour target of the pass-logged frame, saved at its present */
+    if (splat_passlog_on()) for (int i = 0; i < RN.ncol; i++) {      /* Splat2nRecomp: every distinct colour target of the pass-logged frame, saved at its present */
         Tex *ct = RN.col[i].tex; int k;
         if (!ct || wintex_is(ct)) continue;
         for (k = 0; k < g_pl_ntgt && g_pl_tgt[k] != ct; k++) {}
         if (k == g_pl_ntgt && g_pl_ntgt < PL_TGT_MAX) g_pl_tgt[g_pl_ntgt++] = ct;
-    }      /* Splat2PC: SPLAT_SHOT_OFF */
+    }      /* Splat2nRecomp: SPLAT_SHOT_OFF */
     { Tex *c0 = RN.ncol ? RN.col[0].tex : NULL; fl_pass(w, h, c0 ? (int)c0->b.format : 0, c0 && wintex_is(c0), RN.ncol, ri.pDepthAttachment != NULL); }      /* session 13: the flash detector's pass list */
-    {   /* Splat2PC, SPLAT_PASSLOG=<frame>: every pass begun in that presented frame, with the draws of the frame so far */
+    {   /* Splat2nRecomp, SPLAT_PASSLOG=<frame>: every pass begun in that presented frame, with the draws of the frame so far */
         int pl = (int)g_rframe;
         if (splat_passlog_on()) {
             Tex *c0 = RN.ncol ? RN.col[0].tex : NULL, *dt = RN.depth.tex && !RN.depth.tex->dead ? RN.depth.tex : NULL;
@@ -2645,11 +2645,11 @@ static void resolve_sampler(int s, VStage *v, int i) {
     int r = u < 32 ? nvn_front_handle(RN.tpool, RN.spool, RN.nvn_tex[s][u], &t, &view, &sp) : 0;
     { LONG64 n_ = STK(); g_rsx[0] += n_ - rs_t; rs_t = n_; }
     if ((r & 1) && t && t->b.height == 1 && t->b.width <= 256 && t->b.format == 0x2e) { g_tiny_draw = R.frame_draws; g_tiny_frame = g_rframe; }
-    if ((r & 1) && t && g_szf_w && t->b.width == g_szf_w && t->b.height == g_szf_h) { g_szf_draw = R.frame_draws; g_szf_frame = g_rframe; }      /* E037: size:WxH full log */      /* a 1-row RGBA32F texture (exposure, histogram); not small LUTs or 1x1 stand-ins */      /* Splat2PC: SPLAT_PASSLOG_FULL=tiny */
+    if ((r & 1) && t && g_szf_w && t->b.width == g_szf_w && t->b.height == g_szf_h) { g_szf_draw = R.frame_draws; g_szf_frame = g_rframe; }      /* E037: size:WxH full log */      /* a 1-row RGBA32F texture (exposure, histogram); not small LUTs or 1x1 stand-ins */      /* Splat2nRecomp: SPLAT_PASSLOG_FULL=tiny */
     DTexInfo *di = D.has_ckpt ? &g_dtex_info[g_ndtex] : NULL;      /* PR #32: for the device loss report, only with the markers on */
     if (di) { memset(di, 0, sizeof *di); di->dim = v->smp[i].dim; di->unit = (uint8_t)u; di->stage = (uint8_t)s; di->dummy = 1; }
     g_dtex[g_ndtex].view = g_dummy.v[v->smp[i].dim]; g_dtex[g_ndtex].smp = g_smp_default; g_dtex[g_ndtex].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    {   int pl = splat_passlog_full();      /* Splat2PC, SPLAT_PASSLOG=<frame>: what each sampler of each draw resolves to */
+    {   int pl = splat_passlog_full();      /* Splat2nRecomp, SPLAT_PASSLOG=<frame>: what each sampler of each draw resolves to */
         if (pl)
             printf("splat_smp: draw %lld %s sampler %d unit %u dim %d handle %llx -> %s %dx%d format 0x%x%s (tpool %p) mem %p layers %d levels %d target %d view set 0x%x format 0x%x\n", (long long)R.frame_draws, s ? "fragment" : "vertex", i, u, v->smp[i].dim,
                    (unsigned long long)(u < 32 ? RN.nvn_tex[s][u] : 0), (r & 1) ? "texture" : "DUMMY", (r & 1) ? t->b.width : 0, (r & 1) ? t->b.height : 0, (r & 1) ? t->b.format : 0,
@@ -4177,7 +4177,7 @@ static int dp_record(unsigned prim, DPkt *pk) {
             const float *u = (const float *)P(RN.ubo[st][b].addr); int nf = (int)(RN.ubo[st][b].size / 4), mx_ = getenv("SPLAT_UBO_FLOATS") ? atoi(getenv("SPLAT_UBO_FLOATS")) : 48; if (nf > mx_) nf = mx_;      /* E035: SPLAT_UBO_FLOATS=<n> (default 48) */
             printf("splat_ubo: draw %lld %s ubo%d %llx size %llu:", (long long)R.frame_draws, st ? "fragment" : "vertex", b, (unsigned long long)RN.ubo[st][b].addr, (unsigned long long)RN.ubo[st][b].size);
             for (int q = 0; q < nf; q++) printf(" %g", u[q]); printf("\n"); }
-        {   /* Splat2PC, SPLAT_WATCH_DRAW=<draw>[,<byte off>[,<len>]]: write watch on that draw's vertex ubo0 (rt.log "watch") */
+        {   /* Splat2nRecomp, SPLAT_WATCH_DRAW=<draw>[,<byte off>[,<len>]]: write watch on that draw's vertex ubo0 (rt.log "watch") */
             static const char *wd; static int wd_read;      /* (read once: getenv per draw was 16% of the render thread's samples, 2026-12-12) */
             if (!wd_read) { wd = getenv("SPLAT_WATCH_DRAW"); wd_read = 1; }
             if (wd && atoll(wd) == R.frame_draws && RN.ubo[0][0].addr) {
@@ -4380,7 +4380,7 @@ static void vk_write_texels(void *arg) {
     WriteJob *j = arg;
     if (V.alive && j->tex && !j->tex->dead) write_region(j->tex, j->has_view ? &j->view : NULL, j->region, j->data, j->row_stride, 0);
 }
-/* Splat2PC 2026-11-28, E026 (every shadow far too dark): the game renders its SH ambient (IrradianceMap::drawCubeMapToSH2)
+/* Splat2nRecomp 2026-11-28, E026 (every shadow far too dark): the game renders its SH ambient (IrradianceMap::drawCubeMapToSH2)
  * into eight 8x8 RGBA32F LINEAR textures and reads them on the CPU through nvnMemoryPoolMap + offset (0x710011a658), after
  * its fence wait. On NVN the pool is coherent; we render into VkImages, so the CPU read zeros -> zero ambient in the
  * environment UBO every lit shader uses. Now every LINEAR colour target (NVN texture flags 0x10 LINEAR / 0x40 LINEAR_RENDER_TARGET: pitch
@@ -4717,13 +4717,13 @@ static uint64_t g_dt_voff[16];
 static VkBuffer g_dt_vb[16];
 static void *dt_host(uint64_t a) { return P(a); }
 static const uint8_t *dt_map(VkBuffer b) { if (b == R.ring) return R.ring_mem.map; for (int i = 0; i < 256; i++) if (g_cb[i].state && g_cb[i].buf == b) return g_cb[i].mem.map; return NULL; }
-/* Splat2PC: the frame SPLAT_PASSLOG logs: SPLAT_PASSLOG=<frame>, or set at run time by splat_passlog_request() (F3 in
+/* Splat2nRecomp: the frame SPLAT_PASSLOG logs: SPLAT_PASSLOG=<frame>, or set at run time by splat_passlog_request() (F3 in
  * input_host.c, or SPLAT_PASSLOG_DRAWS=<n>: the first time 120 frames in a row have n draws or more). */
 static volatile LONG64 g_passlog_at = -2;
 static LONG64 splat_passlog_at(void) { if (g_passlog_at == -2) { LONG64 v = getenv("SPLAT_PASSLOG") ? atoi(getenv("SPLAT_PASSLOG")) : -1; if (InterlockedCompareExchange64(&g_passlog_at, v, -2) == -2 && v > 0) g_passlog_shot = v; } return g_passlog_at; }
 void report_and_exit(int code);
 static DWORD WINAPI passlog_quit(LPVOID p) { (void)p; report_and_exit(0); return 0; }      /* off the render thread: the exit shuts the renderer down */
-/* Splat2PC 2026-11-28, E031 diagnostic (squid cannot sink into ink): SPLAT_RTREAD=1. Every 120 frames the guest memory of
+/* Splat2nRecomp 2026-11-28, E031 diagnostic (squid cannot sink into ink): SPLAT_RTREAD=1. Every 120 frames the guest memory of
  * every texture the GPU has drawn into (gpu_written, up to 8 MB each) is made inaccessible; the first access of game code
  * to such a page is logged (game function, texture size / format, offset, read or write) and the page opened again.
  * Our Vulkan renderer never writes GPU results back to a texture's guest memory, so a game function READING one here
@@ -4818,7 +4818,7 @@ void rdoc_capture(unsigned n);
 static int g_passlog_nodelay;                          /* the SPLAT_PASSLOG_DRAWS trigger already waited SPLAT_PASSLOG_DELAY (2026-11-28 fix) */
 void splat_passlog_request(void) { if (getenv("SPLAT_RENDERDOC")) rdoc_capture(8); LONG64 f = g_rframe + 2 + (!g_passlog_nodelay && getenv("SPLAT_PASSLOG_DELAY") ? atoi(getenv("SPLAT_PASSLOG_DELAY")) : 0); g_passlog_at = f; g_passlog_shot = f; printf("splat_pass: pass log requested for frame %lld\n", (long long)f); fflush(stdout); }
 /* the per-draw part (samplers, alpha/blend, UBOs, DT draw state) is slow (seconds per 30 draws): only with SPLAT_PASSLOG_FULL=1 */
-/* Splat2PC TEST ONLY (2026-11-26, E020): SPLAT_DRAW_SKIP=<a-b>[,<a-b>...]: draws a..b of every frame (numbered like
+/* Splat2nRecomp TEST ONLY (2026-11-26, E020): SPLAT_DRAW_SKIP=<a-b>[,<a-b>...]: draws a..b of every frame (numbered like
  * "draws so far") are not drawn, to see in a capture what they are. */
 static int splat_draw_skip(long long d) {
     static int n = -1; static long long lo[8], hi[8];
@@ -5214,7 +5214,7 @@ static void exec_(const Cmd *m, int depth) {
         break;
     }
     case OP_CALL: for (int i = 0; i < (int)a[0]; i++) { uint64_t h; memcpy(&h, blob + i * 8, 8); if (depth < 8) replay(h, depth + 1); } break;
-    /* Splat2PC: counters and report values, as nvn_gl.c writes them: {counter, timestamp ns} (statistics counters read 0) */
+    /* Splat2nRecomp: counters and report values, as nvn_gl.c writes them: {counter, timestamp ns} (statistics counters read 0) */
     /* 2026-11-26 (Inkling body missing): a statistics counter (samples passed = occlusion query, primitives, ...) that always
      * reads 0 tells the game "nothing visible" and it stops drawing what it tested. With SPLAT_FAKE_COUNTERS (default 1) each
      * counter grows by 0x10000 per report and goes back to 0 on reset: any before/after difference is > 0, i.e. visible. */
@@ -5581,7 +5581,7 @@ static void vk_submit(void *arg) {
     nvn_front_count(3, 1);
 }
 static void vk_submit_async(void *arg) { SubmitJob *j = arg; j->handles = (const uint64_t *)(j + 1); vk_submit(j); }
-/* Splat2PC (E016): dropping finalized objects whenever the render thread runs dry freed textures that the game was still
+/* Splat2nRecomp (E016): dropping finalized objects whenever the render thread runs dry freed textures that the game was still
  * recording commands for (it runs ahead): a game that calls nvnDeviceApplyDeferredFinalizes (the housekeeping job, in
  * command order) gets its drops only there; the idle drop stays for games that never call it (none seen in 300 frames).
  * SPLAT_IDLE_DROP=1: the old rule. */
@@ -5695,7 +5695,7 @@ static void vk_reset_status(void *arg) { *(int *)arg = 0; }       /* NVN_QUEUE_G
 static void vk_no_grid(void *arg) { nvn_vk_missing("nvnMultisampleStateGetSampleLocationsGrid"); ((int *)arg)[0] = ((int *)arg)[1] = 1; }
 
 /* The window texture as a 24-bit BMP, the file save_bmp of the OpenGL path writes (row 0 of the texture is the top row). */
-/* Splat2PC, SPLAT_SHOT_OFF=1: with every SSBU_SHOT frame, also the colour target of the frame's last offscreen pass
+/* Splat2nRecomp, SPLAT_SHOT_OFF=1: with every SSBU_SHOT frame, also the colour target of the frame's last offscreen pass
  * (off_<frame>.bmp): 8-bit RGBA, RGBA16F and R11G11B10F are converted (floats clamped to 0..1), with the channel maxima */
 static float half_f(uint16_t h) { int e = (h >> 10) & 31, m = h & 1023; float v = e == 0 ? m / 16777216.0f : e == 31 ? 65504.0f : (float)(1024 + m) * (float)(1u << e) / 33554432.0f; return (h & 0x8000) ? -v : v; }
 static float uf_f(uint32_t v, int mb) { int e = (int)(v >> mb) & 31, m = (int)(v & ((1u << mb) - 1)); float f = e == 0 ? (float)m / (float)(1 << mb) / 16384.0f : (float)((1 << mb) + m) / (float)(1 << mb) * (e >= 15 ? (float)(1u << (e - 15)) : 1.0f / (float)(1u << (15 - e))); return f; }
@@ -6005,7 +6005,7 @@ static void present_progress(float frac) { if (!g_ovl.bar_arg) return; g_ovl.fra
  * NOT covered (said in the log line at the end): pipelines of pairs never drawn on this PC are still linked at their first
  * loading screen or draw (a link is 0.011 ms on NVIDIA, up to 3.9 ms on Intel). */
 extern volatile LONG g_display_close;              /* display.c */
-/* Splat2PC 2026-12-06: the debug lines of the preparation screens (lines 4-9; SPLAT_PREP_DEBUG=0 hides them) */
+/* Splat2nRecomp 2026-12-06: the debug lines of the preparation screens (lines 4-9; SPLAT_PREP_DEBUG=0 hides them) */
 static void pdbg_lines(double el, LONG64 dn, LONG64 qd) {
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
         static const char *const sn[] = {"VS", "FS", "S2", "S3", "S4", "S5"};
@@ -6020,14 +6020,14 @@ static void pdbg_lines(double el, LONG64 dn, LONG64 qd) {
         snprintf(g_ovl.text[8], sizeof g_ovl.text[8], "SLOWEST %016llX %s %.1fS", (unsigned long long)g_pdbg_max_hb, mst >= 0 && mst < 6 ? sn[mst] : "-", (double)g_pdbg_max_us / 1e6);
         snprintf(g_ovl.text[9], sizeof g_ovl.text[9], "ELAPSED %d:%02d  RATE %.1f /S  MEMORY %llu MB  BIG LEFT OUT %lld", (int)el / 60, (int)el % 60, el > 1 ? (double)g_prep_stages / el : 0.0, (unsigned long long)(pm.PrivateUsage >> 20), (long long)g_pdbg_bigskip);
 }
-/* Splat2PC 2026-12-07, THE AREA HOLD (user: "we need the shaders behind loading screens"; run 5: 79 containers queued at
+/* Splat2nRecomp 2026-12-07, THE AREA HOLD (user: "we need the shaders behind loading screens"; run 5: 79 containers queued at
  * their files' opening, 38 done when the game drew them = black flashes while their stages compiled at the draw). While
  * work of the area mode is left (g_area_pending: the containers of files the game opened, nvn_vk_m4.c area_queue), the
  * render thread keeps the present and shows "PREPARING SHADERS" over the last picture, ten times a second, every worker at
  * normal priority. Only that work is waited for (not the game's own programs: the old barrier held every loading frame
  * and made them ~5 fps), so a known area never holds. At the end the pipeline cache is written if the periodic save asked
  * (area mode never writes it during play). SPLAT_AREA_HOLD=0: no hold (the work runs in the background as before). */
-/* Splat2PC 2026-12-07 (later): the giant stages being made, on two lines: their time so far against the time expected for
+/* Splat2nRecomp 2026-12-07 (later): the giant stages being made, on two lines: their time so far against the time expected for
  * their size (nvn_vk_m4.c big_secs_per_wt: learned from the giants finished; an ESTIMATE, the driver reports nothing) */
 static void big_lines(int row) {
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
@@ -6140,7 +6140,7 @@ static void prep_first_hold(LONG64 frame) {
         g_prep_urgent = 1;
         WakeAllConditionVariable(&g_jq_cv);
         LONG64 dn = g_pq_done, qd = g_pq_queued, left_files = g_prep_nfiles - g_prep_read;
-        if (g_prep_total > 0) { left_files = 0; if (qd < g_prep_total) qd = g_prep_total; }      /* Splat2PC: the index's real count, not 90 a file */
+        if (g_prep_total > 0) { left_files = 0; if (qd < g_prep_total) qd = g_prep_total; }      /* Splat2nRecomp: the index's real count, not 90 a file */
         double el = (double)(tk() - t0) / (double)fq.QuadPart, f;
         if (loadall) {   /* a safety net, never seen: no job done and no file read for 30 s = let the game go on (the loading screens make the rest) */
             if (dn + g_prep_read != dn_last) { dn_last = dn + g_prep_read; tprog = tk(); }
@@ -6154,7 +6154,7 @@ static void prep_first_hold(LONG64 frame) {
         if (loadall) f = qd > 0 ? (double)dn / (double)(qd + left_files * 90) : 0.0;
         if (f > 0.999) f = 0.999;
         pct = (int)(f * 100.0); eta = f > 0.03 && el > 3 ? (int)(el * (1.0 - f) / f) : -1;
-        if (!loadall && g_wt_plan > 0 && st != 5) {      /* Splat2PC 2026-12-07: by weight (stage size) against the plan of the list */
+        if (!loadall && g_wt_plan > 0 && st != 5) {      /* Splat2nRecomp 2026-12-07: by weight (stage size) against the plan of the list */
             double tot = (double)(g_wt_plan > g_wt_queued ? g_wt_plan : g_wt_queued);
             wt_progress(0.0, tot, el, &f, &eta, &eta_s);
             pct = (int)(f * 100.0);
@@ -6240,7 +6240,7 @@ static void vk_present2(void *arg, int progress) {
     g_wd_where = 1;
     m4_barrier(frame, R.frame_draws);
     prep_first_hold(frame);                        /* session 14: the first-run preparation screen (returns at once on every later present) */
-    area_hold(frame);                              /* Splat2PC 2026-12-07: a newly loaded area's shaders, before its picture goes on */
+    area_hold(frame);                              /* Splat2nRecomp 2026-12-07: a newly loaded area's shaders, before its picture goes on */
     g_wd_where = 0;
     g_ovl.bar_arg = NULL;
     tp[0] = tk();
@@ -6249,7 +6249,7 @@ static void vk_present2(void *arg, int progress) {
     static LONG64 area_base = -1;                  /* g_area_queued_all when this run of area work began */
     static int area_bar = -1;                      /* 2026-12-08: off by default (shaders belong to the launcher now); SPLAT_AREA_BAR=1 shows it */
     if (area_bar < 0) area_bar = getenv("SPLAT_AREA_BAR") && atoi(getenv("SPLAT_AREA_BAR"));
-    if (area_bar && area_on() && g_area_pending > 0) {         /* Splat2PC 2026-12-07: a newly loaded area's shaders: the thin bar over the game's own loading screen */
+    if (area_bar && area_on() && g_area_pending > 0) {         /* Splat2nRecomp 2026-12-07: a newly loaded area's shaders: the thin bar over the game's own loading screen */
         LONG64 pend = g_area_pending, all = g_area_queued_all;
         if (area_base < 0 || all - area_base < pend) area_base = all - pend;
         g_ovl.thick = 4;
@@ -6265,7 +6265,7 @@ static void vk_present2(void *arg, int progress) {
     { int step = nvn_front_take_step_shot(); if (step && vt) { char path[300]; const char *dir = getenv("SSBU_SHOT_DIR"); snprintf(path, sizeof path, "%s%sstep_%03d.bmp", dir ? dir : "", dir ? "/" : "", step - 1); save_bmp_vk(path, vt); } }
     nvn_front_draw_tag_clear();
     if (j->shot_fight && vt) { char path[300]; const char *dir = getenv("SSBU_SHOT_DIR"); snprintf(path, sizeof path, "%s%sfight_%05d.bmp", dir ? dir : "", dir ? "/" : "", j->shot_fight); save_bmp_vk(path, vt); printf("shot: fight frame %d saved at presented frame %lld (Vulkan)\n", j->shot_fight, (long long)frame); }      /* session 13, SSBU_SHOT_FIGHT */
-    if (vt && g_passlog_shot > 0 && g_rframe >= g_passlog_shot) {      /* Splat2PC: window + last offscreen target of the pass-logged frame */
+    if (vt && g_passlog_shot > 0 && g_rframe >= g_passlog_shot) {      /* Splat2nRecomp: window + last offscreen target of the pass-logged frame */
         char path[300]; const char *dir = getenv("SSBU_SHOT_DIR");
         snprintf(path, sizeof path, "%s%spasslog_%lld.bmp", dir ? dir : "", dir ? "/" : "", (long long)frame); save_bmp_vk(path, vt);
         if (g_last_off) { snprintf(path, sizeof path, "%s%spasslog_off_%lld.bmp", dir ? dir : "", dir ? "/" : "", (long long)frame); save_off_bmp(path, g_last_off); }
@@ -6668,7 +6668,7 @@ swap: ;
     if (frame % 600 == 0) { printf("nvn_vk: images made per NVN texture format (format:count):"); for (int i = 0; i < 256; i++) if (g_fmt_hist[i]) printf(" 0x%x:%u", i, g_fmt_hist[i]); printf("\n"); }
     if (frame % 600 == 300 && g_oq_on > 0) { printf("nvn_vk_oq: samples-passed: %lld queries, %lld with pixels, %lld reports written, %lld not counted (full), total now %llu\n", (long long)g_oq_nq, (long long)g_oq_nonzero, (long long)g_oq_nrep, (long long)g_oq_overflow, (unsigned long long)g_oq_total); fflush(stdout); }
     if (frame % 120 == 60) rtread_arm();      /* SPLAT_RTREAD=1 (E031 diagnostic) */
-    {   /* Splat2PC, SPLAT_PASSLOG_DRAWS=<n>: request the pass log once 120 frames in a row had n draws or more;
+    {   /* Splat2nRecomp, SPLAT_PASSLOG_DRAWS=<n>: request the pass log once 120 frames in a row had n draws or more;
          * SPLAT_PASSLOG_QUIT=1 then ends the run 60 frames later (scripted runs) */
         static int n = -2, run, fired, left = -1, delay = -1;      /* SPLAT_PASSLOG_DELAY=<frames> (2026-11-26): after the 120-frame
                                                                   * streak, wait that many frames more, then fire at the next frame with n draws
@@ -6891,7 +6891,7 @@ static void vkd_init(void) {
     R.gen = 1; RN.point_size = 1.0f; RN.line_width = 1.0f; RN.drange[1] = 1.0f; RN.sample_mask = 0xffffffffu; RN.chanmask = 0xffffffffu; RN.logic = 3; RN.poly[2] = 2; RN.poly[1] = 1;
     RN.svmask[0] = RN.svmask[1] = RN.swmask[0] = RN.swmask[1] = 0xff; RN.ds = 0x10 * 2;
     for (int i = 0; i < 8; i++) { RN.blend[i][0] = 2; RN.blend[i][1] = 1; RN.blend[i][2] = 2; RN.blend[i][3] = 1; RN.blend[i][4] = 1; RN.blend[i][5] = 1; }
-    if ((nvn_front_clip_modes() & 0xff) != 1) nvn_vk_missing("a window origin other than upper left (nvnDeviceSetWindowOriginMode)");      /* Splat2PC: depth mode 0 (-w..w) is done in the vertex stage (mx_translate depth_minus_w) */
+    if ((nvn_front_clip_modes() & 0xff) != 1) nvn_vk_missing("a window origin other than upper left (nvnDeviceSetWindowOriginMode)");      /* Splat2nRecomp: depth mode 0 (-w..w) is done in the vertex stage (mx_translate depth_minus_w) */
     cmd_begin();
     g_dummy.d2 = dummy_image(VK_IMAGE_TYPE_2D, 6, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT); g_dummy.d1 = dummy_image(VK_IMAGE_TYPE_1D, 1, 0); g_dummy.d3 = dummy_image(VK_IMAGE_TYPE_3D, 1, 0);
     g_dummy.v[DIM_1D] = dummy_view(g_dummy.d1, VK_IMAGE_VIEW_TYPE_1D, 1); g_dummy.v[DIM_1DA] = dummy_view(g_dummy.d1, VK_IMAGE_VIEW_TYPE_1D_ARRAY, 1);

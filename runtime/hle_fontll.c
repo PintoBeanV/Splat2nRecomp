@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Ported from ssbu-recomp runtime/nnfontll.c (GPL-3.0). Changes for Splat2PC (SDK 3.4.1): environment variables are
+ * Ported from ssbu-recomp runtime/nnfontll.c (GPL-3.0). Changes for Splat2nRecomp (SDK 3.4.1): environment variables are
  * SPLAT_FONTLOG / SPLAT_FONTDUMP; the constructor and Initialize touch only the first 16 bytes of the guest object
  * (ssbu cleared 0xb8 bytes and stored the work buffer at +0xb0: SDK 13 layout, not checked for 3.4.1).
  *

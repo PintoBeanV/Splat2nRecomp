@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Splat2PC shader helper (game-agnostic): Maxwell machine code -> GLSL for our Vulkan renderer, using Ryujinx's shader
+// Splat2nRecomp shader helper (game-agnostic): Maxwell machine code -> GLSL for our Vulkan renderer, using Ryujinx's shader
 // translator (Ryujinx.Graphics.Shader, MIT, refs/ryujinx-src; built by tools/33_build_shader_helper.ps1). Its control
 // flow is structured; ours turns any stage with jumps into a for(;;) switch dispatcher that the GPU compiler cannot
 // optimise (PERFORMANCE.md: tutorial GPU 35 -> 10 ms per frame).

@@ -1,4 +1,4 @@
-/* Splat2PC games/splat2/heap_fast.c (2026-12-11, hub perf pass)
+/* Splat2nRecomp games/splat2/heap_fast.c (2026-12-11, hub perf pass)
  * The heap search behind every free, run natively. operator delete -> 0x710171f75c -> 0x710171e994 asks "which heap holds
  * this pointer": it walks the heap tree from a root (children in an intrusive list: head node at heap+80, first at +88,
  * the node's offset inside a child at s32 heap+100, next at node+8), calling the virtual isInclude (vtable +136) on each

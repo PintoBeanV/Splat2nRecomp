@@ -1,4 +1,4 @@
-# Splat2PC tools/33_build_shader_helper.ps1
+# Splat2nRecomp tools/33_build_shader_helper.ps1
 # Builds the shader helper (libs\ryu_shader_helper: Ryujinx's MIT shader translator as a child process of the game, used
 # for stages our translator would emit as a dispatcher loop) inside refs\ryujinx-src\src, and copies it to
 # build\splat2\bin\shader_helper\ (plus Ryujinx's LICENSE). Needs the .NET 10 SDK. Time: ~1 min.

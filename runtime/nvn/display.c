@@ -364,7 +364,7 @@ static DWORD WINAPI close_watchdog(LPVOID arg) {
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
-/* Splat2PC: "compiling shaders 3/253" in the window title (and beside the loading animation before the first frame) while
+/* Splat2nRecomp: "compiling shaders 3/253" in the window title (and beside the loading animation before the first frame) while
  * shader jobs are pending; a window timer (SHADER_TIMER), so it moves while the game waits for a shader */
 #define SHADER_TIMER 0x5A17
 static char g_title[96];                                 /* (defined below; a tentative definition)*/
@@ -482,10 +482,10 @@ static DWORD WINAPI window_thread(LPVOID arg) {
     char exe[MAX_PATH] = "";
     GetModuleFileNameA(NULL, exe, sizeof exe);
     const char *base = strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe, *show = getenv("SSBU_SHOW");
-    /* Splat2PC: on screen by default; SPLAT_HIDE=1 (tools/11 test runs) keeps it off-screen and out of the taskbar */
+    /* Splat2nRecomp: on screen by default; SPLAT_HIDE=1 (tools/11 test runs) keeps it off-screen and out of the taskbar */
     (void)base;
     int visible = show ? atoi(show) != 0 : !(getenv("SPLAT_HIDE") && atoi(getenv("SPLAT_HIDE")));
-    snprintf(g_title, sizeof g_title, "%s", getenv("SSBU_TITLE") ? getenv("SSBU_TITLE") : "Splat2PC");
+    snprintf(g_title, sizeof g_title, "%s", getenv("SSBU_TITLE") ? getenv("SSBU_TITLE") : "Splat2nRecomp");
     if (visible) {
         g_hwnd = CreateWindowExA(go->window_mode == 2 ? WS_EX_TOPMOST : 0, wc.lpszClassName, g_title, style | WS_VISIBLE, px, py, r.right - r.left,
                                  r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
@@ -980,7 +980,7 @@ void display_present_plan(int vulkan) {
     int on_time = iv && now_n < prev + iv && prev + iv - now_n <= 6;
     if (!iv) at = now_n;
     else if (at < prev + iv) at = prev + iv;
-    /* 2026-11-28 (Splat2PC perf, adaptive vsync): a frame queued after the tick it was due at is presented at once (below),
+    /* 2026-11-28 (Splat2nRecomp perf, adaptive vsync): a frame queued after the tick it was due at is presented at once (below),
      * but the game was still made to wait for the NEXT tick before its next frame: a frame 1 ms late cost a whole refresh,
      * and a game whose frames take ~17-18 ms alternated 16.7 / 33 ms (tutorial 37-41 fps; with the clock pacing 55-56).
      * Now a late frame does not hold the game: it goes on at once (its logic steps by the refreshes it counts, so its speed

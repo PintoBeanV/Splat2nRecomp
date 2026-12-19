@@ -136,7 +136,7 @@ static int prof_write(const char *name, const InputProfile *p) {
     char path[MAX_PATH]; prof_path(name, path, sizeof path);
     FILE *f = fopen(path, "w");
     if (!f) return 0;
-    fprintf(f, "; Splat2PC input profile (written by the options menu: Esc > Input). One line per Switch control: up to %d bindings,\n"
+    fprintf(f, "; Splat2nRecomp input profile (written by the options menu: Esc > Input). One line per Switch control: up to %d bindings,\n"
                "; key:<Windows virtual key> mouse:<0 left 1 right 2 middle 3 X1 4 X2 5 wheel up 6 wheel down> padbtn:<SDL button>\n"
                "; padaxis:<SDL axis><+|->.\n", IM_NBIND);
     fprintf(f, "mouse_mode = %s\nmouse_feel = %s\nmouse_sens_x = %.3f\nmouse_sens_y = %.3f\nmouse_invert_x = %d\nmouse_invert_y = %d\n",

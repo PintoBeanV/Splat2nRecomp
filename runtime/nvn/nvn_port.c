@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC glue for the graphics files ported from ssbu-recomp (runtime/nvn/): what they expect from SSBU's runtime and
+ * Splat2nRecomp glue for the graphics files ported from ssbu-recomp (runtime/nvn/): what they expect from SSBU's runtime and
  * this runtime names differently or does not have.
  *  - nvn_sdk_*: ssbu answers texture storage size / alignment / class with the lifted NVN code of its sdk.elf
  *    (nvn_sdk.c). Our sdk module is not lifted yet, so they come from our own Tegra block-linear layout below

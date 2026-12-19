@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Splat2PC: decompile the functions at the given addresses to one C file each (game-agnostic).
+// Splat2nRecomp: decompile the functions at the given addresses to one C file each (game-agnostic).
 // Args: <out dir> <hex address> [<hex address> ...]
-//@category Splat2PC
+//@category Splat2nRecomp
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.script.GhidraScript;

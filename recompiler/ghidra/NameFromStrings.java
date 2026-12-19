@@ -1,4 +1,4 @@
-// Splat2PC: name functions from strings they reference. Headless post-script; modifies the program.
+// Splat2nRecomp: name functions from strings they reference. Headless post-script; modifies the program.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Rules (only functions that still have a DEFAULT name are touched):
 //   sig   : a __PRETTY_FUNCTION__-style signature ("void Cmn::Cloud::initialize(gsys::ModelScene *, sead::Heap *)")
@@ -6,7 +6,7 @@
 //   class : a bare qualified class name ("Cmn::SoundMgr", "sead::ResourceMgr") referenced by 1..3 functions -> each goes
 //           into that namespace as ref_<addr> (it touches the class; the exact method is unknown).
 // Args: <out tsv> (entry, new name, rule, evidence, refs)
-//@category Splat2PC
+//@category Splat2nRecomp
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.NamespaceUtils;
 import ghidra.program.model.listing.*;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Splat2PC recompiler/build/compile.py: compile lifted C (recomp.py `full` output) to objects, in parallel.
+# Splat2nRecomp recompiler/build/compile.py: compile lifted C (recomp.py `full` output) to objects, in parallel.
 # Based on the compile step of OpenSmash-Ultimate/ssbu-recomp tools/lifter/build.py (GPL-3.0): same flags, largest
 # files first, retry of failed files with fewer jobs (clang crashes without a message when it runs out of memory).
 # Game-agnostic: everything comes from the command line.

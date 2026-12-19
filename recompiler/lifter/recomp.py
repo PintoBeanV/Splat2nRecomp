@@ -1,7 +1,7 @@
 """Static recompiler: AArch64 (Switch NSO, converted to ELF by recompiler/extract/nso2elf.py) -> C.
 
 SPDX-License-Identifier: GPL-3.0-or-later
-Ported from OpenSmash-Ultimate/ssbu-recomp tools/lifter/recomp.py (GPL-3.0). Changes for Splat2PC: game-agnostic;
+Ported from OpenSmash-Ultimate/ssbu-recomp tools/lifter/recomp.py (GPL-3.0). Changes for Splat2nRecomp: game-agnostic;
 the ELF path, image base and extra function roots come from a game config (games/<game>/game.json) instead of
 SSBU 13.0.4 constants.
 
@@ -981,7 +981,7 @@ class Env:
             _, info, _, shndx, value, _ = struct.unpack_from('<IBBHQQ', IMG, FILE_OFF + SYMTAB + i * 24)
             if shndx and (info & 0xf) == 2 and value % 4 == 0:
                 starts.add(BASE + value)
-        # Splat2PC: every FDE in .eh_frame_hdr (MOD0 +0x10) is a compiler-emitted function start; this holds even for
+        # Splat2nRecomp: every FDE in .eh_frame_hdr (MOD0 +0x10) is a compiler-emitted function start; this holds even for
         # modules built without C++ exceptions (Splatoon 2 main: 121,688 FDEs, all "zR", 1,117 not found by the scans above)
         mod0, = struct.unpack_from('<I', IMG, FILE_OFF + 4)
         rel, = struct.unpack_from('<i', IMG, FILE_OFF + mod0 + 0x10)
@@ -991,7 +991,7 @@ class Env:
                 n, = struct.unpack_from('<I', IMG, FILE_OFF + hdr + 8)
                 for i in range(n):
                     starts.add(BASE + hdr + struct.unpack_from('<i', IMG, FILE_OFF + hdr + 12 + i * 8)[0])
-        # entries from the game config (Splat2PC: Ghidra's function list, which also covers tail-call-only targets)
+        # entries from the game config (Splat2nRecomp: Ghidra's function list, which also covers tail-call-only targets)
         self.extra_roots = load_extra_roots()
         self.extra_new = len(self.extra_roots - starts)
         starts |= self.extra_roots

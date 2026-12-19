@@ -1,4 +1,4 @@
-# Splat2PC recompiler/extract/pchtxt2tsv.py -- IPSwitch .pchtxt -> label TSV (address, label, comment) for Ghidra.
+# Splat2nRecomp recompiler/extract/pchtxt2tsv.py -- IPSwitch .pchtxt -> label TSV (address, label, comment) for Ghidra.
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Offsets in a pchtxt are image offsets of the decompressed NSO (offset_shift only matters for IPS output).
 # Usage: python pchtxt2tsv.py <in.pchtxt> <out.tsv> <image base hex> [prefix] [expected build id]

@@ -1,9 +1,9 @@
-// Splat2PC: create functions at every R_AARCH64_RELATIVE target that lands in .text outside known functions
+// Splat2nRecomp: create functions at every R_AARCH64_RELATIVE target that lands in .text outside known functions
 // (vtable slots, callbacks, function-pointer tables), then run analysis on the changes. Headless post-script.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Reads DT_RELA/DT_RELASZ straight from the PT_DYNAMIC block (nso2elf ELFs have no .rela.dyn section).
 // Args: [out tsv of created entries]
-//@category Splat2PC
+//@category Splat2nRecomp
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;

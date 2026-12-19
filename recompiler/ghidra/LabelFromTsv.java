@@ -1,7 +1,7 @@
-// Splat2PC: apply labels + comments from a TSV (hex address <tab> label <tab> comment). Headless post-script.
+// Splat2nRecomp: apply labels + comments from a TSV (hex address <tab> label <tab> comment). Headless post-script.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Args: <tsv path>. Labels are added as USER_DEFINED and made primary only where the current name is a default one.
-//@category Splat2PC
+//@category Splat2nRecomp
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.CodeUnit;

@@ -1,4 +1,4 @@
-/* Splat2PC TEST aid (2026-11-28): find the player's ink tank by a differential scan of the guest heap.
+/* Splat2nRecomp TEST aid (2026-11-28): find the player's ink tank by a differential scan of the guest heap.
  * SPLAT_INKSCAN=<frame F>: autopress stops at F-600 (the tank refills), then, scripted on player 1's pad (ZR = fire):
  *   F-600..F-60 ZL held (squid: the tank refills), then
  *   F       snapshot A: every 4-byte value that is a whole number 1..100000 as a float, or as an int32

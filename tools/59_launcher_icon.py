@@ -1,4 +1,4 @@
-# Splat2PC tools/59_launcher_icon.py (2026-12-10): draws the Splat2PC.exe icon (original art, no game files): a pink ink
+# Splat2nRecomp tools/59_launcher_icon.py (2026-12-10): draws the Splat2nRecomp.exe icon (original art, no game files): a pink ink
 # splat with a yellow "2", at 256/64/48/32/16 px. Called by tools/59_make_launcher.ps1. Run: python -I tools\59_launcher_icon.py <out.ico>
 import math, random, sys
 from PIL import Image, ImageDraw, ImageFont, ImageFilter

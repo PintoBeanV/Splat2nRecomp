@@ -1,11 +1,11 @@
-// Splat2PC: re-link AArch64 PLT stubs to the right imports for an nso2elf ELF (it has no .plt/.rela.plt sections,
+// Splat2nRecomp: re-link AArch64 PLT stubs to the right imports for an nso2elf ELF (it has no .plt/.rela.plt sections,
 // so Ghidra's thunk analysis points every stub at one placeholder). Headless post-script; modifies the program.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // How: read DT_JMPREL/DT_PLTRELSZ/DT_SYMTAB/DT_STRTAB from the PT_DYNAMIC block, map GOT slot -> symbol name; then for
 // every function whose code is `adrp x16,P; ldr x17,[x16,#o]; add x16,x16,#o; br x17` look up GOT=P+o and re-thunk it
 // to the external location whose original imported name is that symbol (or name it, if none).
 // Args: <out tsv>  (plt address, got address, symbol, linked external)
-//@category Splat2PC
+//@category Splat2nRecomp
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;

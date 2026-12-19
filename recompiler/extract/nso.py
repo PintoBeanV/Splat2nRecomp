@@ -1,4 +1,4 @@
-# Splat2PC recompiler/extract/nso.py -- game-agnostic NSO0 reader (Switch executable format, see switchbrew "NSO").
+# Splat2nRecomp recompiler/extract/nso.py -- game-agnostic NSO0 reader (Switch executable format, see switchbrew "NSO").
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Uses the `lz4` module when installed, else a pure-Python LZ4 block decoder.
 import hashlib, struct

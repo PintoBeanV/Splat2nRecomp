@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC offline battles: bot debug window (SPLAT_OFFBAT_DEBUG=1, OfflineBattleDebug.bat).
+ * Splat2nRecomp offline battles: bot debug window (SPLAT_OFFBAT_DEBUG=1, OfflineBattleDebug.bat).
  *
  * A top-down live map of the match beside the game: the stage's walkable ground (walk graph cells; dark red = takes no
  * ink), the bots' paint estimate (the influence map their goals use), and every player: facing and aim cone (pitch in
@@ -249,10 +249,10 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
 
 static DWORD WINAPI debug_thread(LPVOID u) {
     (void)u;
-    WNDCLASSA wc = {0}; wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "Splat2PCBotDebug";
+    WNDCLASSA wc = {0}; wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "Splat2nRecompBotDebug";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW); RegisterClassA(&wc);
     RECT r = {0, 0, MAP_W + PANEL_W, WIN_H}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND hw = CreateWindowA(wc.lpszClassName, "Splat2PC - bot debug (offline battle)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40,
+    HWND hw = CreateWindowA(wc.lpszClassName, "Splat2nRecomp - bot debug (offline battle)", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40,
                             r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (!hw) return 0;
     SetTimer(hw, 1, 66, NULL);

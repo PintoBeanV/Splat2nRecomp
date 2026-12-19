@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Splat2PC host entry point (game-specific settings only; everything else is in runtime/).
- * Usage: splat2pc.exe [--dll splat2_game.dll] [--elf dump\elf\main.elf] [--logs logs\run] [--phase 1|2] [--strict] [--lang en-US]
+ * Splat2nRecomp host entry point (game-specific settings only; everything else is in runtime/).
+ * Usage: splat2nrecomp.exe [--dll splat2_game.dll] [--elf dump\elf\main.elf] [--logs logs\run] [--phase 1|2] [--strict] [--lang en-US]
  * Paths default to the repo layout, relative to the current directory (run from the repo root). */
 #include "gfx_options.h"
 #include <stdio.h>
@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
     const char *bldm = getenv("SPLAT_SHADER_BUILDER");
     int builder = bldm && atoi(bldm) > 0;
     if (builder) {
-        static const char *const be[][2] = {{"SSBU_WINDOW_HIDDEN", "1"}, {"SPLAT_HIDE", "1"}, {"SSBU_SHOW", "0"}, {"SSBU_VK_WATCHDOG", "0"}, {"SSBU_VK_PREWARM", "0"}, {"SSBU_VK_PREP", "1"}, {"SPLAT_PREP_AREA", "1"}, {"SSBU_TITLE", "Splat2PC shader builder"}};
+        static const char *const be[][2] = {{"SSBU_WINDOW_HIDDEN", "1"}, {"SPLAT_HIDE", "1"}, {"SSBU_SHOW", "0"}, {"SSBU_VK_WATCHDOG", "0"}, {"SSBU_VK_PREWARM", "0"}, {"SSBU_VK_PREP", "1"}, {"SPLAT_PREP_AREA", "1"}, {"SSBU_TITLE", "Splat2nRecomp shader builder"}};
         for (int i = 0; i < (int)(sizeof be / sizeof be[0]); i++) _putenv_s(be[i][0], be[i][1]);
         cfg.log_dir = "logs\\shaders";
         /* 2026-12-08: the game's cap of 4 workers (driver cache-lock fights cost frame rate, runs 135-137) left the builder
@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--lang") && i + 1 < argc) cfg.language = argv[++i];
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
     }
-    {   /* 2026-12-19 (user's playthrough): the save slot this run plays, so the NEXT start of Splat2PC.exe / Play.bat moves
+    {   /* 2026-12-19 (user's playthrough): the save slot this run plays, so the NEXT start of Splat2nRecomp.exe / Play.bat moves
          * this run's logs to logs\saves\<slot>\<start time>\ instead of deleting them */
         const char *slot = testing_save_slot();
         if (slot[0] && cfg.log_dir) {
@@ -151,7 +151,7 @@ int main(int argc, char **argv) {
             FILE *f = fopen(mk, "rb");
             if (f) fclose(f);
             else if (gfx_ini_set("resolution_scale", "0.6667") && (f = fopen(mk, "wb")) != NULL) {
-                fputs("Splat2PC: resolution_scale = 0.6667 (1280x720, the Switch's docked size) was written to graphics.ini once. Change it in Options > Video.\n", f);
+                fputs("Splat2nRecomp: resolution_scale = 0.6667 (1280x720, the Switch's docked size) was written to graphics.ini once. Change it in Options > Video.\n", f);
                 fclose(f);
                 gfx_options_reload();
             }
@@ -159,7 +159,7 @@ int main(int argc, char **argv) {
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     rt_stdout_async();
-    printf("Splat2PC (offline, single-player). Not affiliated with Nintendo.\n");
+    printf("Splat2nRecomp (offline, single-player). Not affiliated with Nintendo.\n");
     if (!gamedll_load(dll)) return 1;
     runtime_init(&cfg);
     hle_libc_register();
@@ -191,6 +191,7 @@ int main(int argc, char **argv) {
     { void splat2_yaz0_fast_init(void); splat2_yaz0_fast_init(); }      /* native Yaz0 decoder: loads (yaz0_fast.c) */
     { void splat2_campaign_init(void); splat2_campaign_init(); }        /* campaign kettle card (campaign.c) */
     { void splat2_ink_scan_init(void); splat2_ink_scan_init(); }
+    { void splat2_title_version_init(void); splat2_title_version_init(); }   /* title screen: "Splat2nRecomp Ver. x" (title_version.c) */
     { void splat2_prompt_font_init(void); splat2_prompt_font_init(); }   /* M003: the game's button prompts in the player's device (prompt_font.c) */
     { void splat2_save_snap_init(void); splat2_save_snap_init(); }        /* M005: plaintext save section per slot (save_snap.c) */
     { void splat2_offbat_init(void); splat2_offbat_init(); }
