@@ -1060,7 +1060,9 @@ void mm_choose(int i) {
  * One row per setting: left / right (or a click on the arrows / the bar) changes it; a help line explains the chosen row. */
 enum { OK_CHOICE, OK_SLIDER, OK_BUTTON, OK_INFO };
 struct ORow { const char *label; int kind; char value[96]; float frac; const char *help; bool dim; };
-const char *const OT_NAME[3] = {"VIDEO", "AUDIO", "CONTROLS"};
+const char *const OT_NAME[4] = {"VIDEO", "AUDIO", "CONTROLS", "GAME"};
+extern "C" int offbat_cfg_get(const char *key, int def);   // games/splat2/offline_battle.c: config\game.ini [offline_battles]
+extern "C" void offbat_cfg_set(const char *key, int v);
 struct OptState {
     int tab = 0, sel = 0; bool loaded = false;
     /* video: indexes into the tables below */
@@ -1070,6 +1072,8 @@ struct OptState {
     bool audio = false; int ndev = 0, dev = 0, missing = -1; char devs[16][128] = {};
     /* controls */
     InputProfile ip = {};
+    /* game (offline battles, config\game.ini) */
+    int team = 4, sk_ally = 5, sk_enemy = 5, sp = 1, names = 1;
 } O;
 const int SIZES[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
 const int NSIZE = 5;
@@ -1113,6 +1117,10 @@ void opt_load() {
     ini_get("frame_time_overlay", v, sizeof v); O.ftime = !_stricmp(v, "on");
     ini_get("stats_overlay", v, sizeof v); O.stats = !_stricmp(v, "on");
     input_profile_get(&O.ip);
+    O.team = offbat_cfg_get("team_size", 4) == 3 ? 3 : 4;
+    O.sk_ally = offbat_cfg_get("ally_skill", 5); O.sk_enemy = offbat_cfg_get("enemy_skill", 5);
+    if (O.sk_ally < 1 || O.sk_ally > 10) O.sk_ally = 5; if (O.sk_enemy < 1 || O.sk_enemy > 10) O.sk_enemy = 5;
+    O.sp = offbat_cfg_get("specials", 1) != 0; O.names = offbat_cfg_get("names", 1) != 0;
 }
 void opt_audio() {                                       // the sound device opens with the Audio tab (the game reuses it)
     if (O.audio) return; O.audio = true;
@@ -1125,7 +1133,7 @@ void opt_audio() {                                       // the sound device ope
     for (int i = 1; i < O.ndev; i++) if (cur && !strcmp(cur, O.devs[i])) O.dev = i;
     if (cur && cur[0] && !O.dev && O.ndev < 16) { snprintf(O.devs[O.ndev], 128, "%s", cur); O.missing = O.dev = O.ndev++; }      // the saved choice stays visible
 }
-int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : 10; }
+int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 7; }
 float sens_frac(float s) { return logf(s / 0.1f) / logf(50.0f); }         // 0.1 .. 5.0, logarithmic like the Esc menu
 float frac_sens(float f) { return 0.1f * powf(50.0f, f < 0 ? 0 : f > 1 ? 1 : f); }
 void opt_row(int i, ORow *r) {
@@ -1162,6 +1170,24 @@ void opt_row(int i, ORow *r) {
                : "Where the sound goes. System default follows Windows' choice."; break;
     case 3: r->label = "Test sound"; r->kind = OK_BUTTON; snprintf(r->value, 96, "Play a beep");
         r->help = "A short beep on the chosen device at the volume above."; break;
+    } else if (O.tab == 3) {
+        static const char *const SKN[11] = {"", "1 (beginner)", "2", "3", "4", "5 (normal)", "6", "7", "8", "9", "10 (expert)"};
+        switch (i) {
+        case 0: r->label = "Team size"; snprintf(r->value, 96, O.team == 3 ? "3 v 3" : "4 v 4");
+            r->help = "Players per team in an offline battle: 4 v 4 like the real game, or 3 v 3 (a lighter match)."; break;
+        case 1: r->label = "Teammate skill"; snprintf(r->value, 96, "%s", SKN[O.sk_ally]);
+            r->help = "How well your bot teammates fight: how fast they react to an enemy and how steady their aim is."; break;
+        case 2: r->label = "Opponent skill"; snprintf(r->value, 96, "%s", SKN[O.sk_enemy]);
+            r->help = "The same for the bots on the other team. Set it lower to win more, higher for a challenge."; break;
+        case 3: r->label = "Bot specials"; snprintf(r->value, 96, O.sp ? "On" : "Off");
+            r->help = "Whether bots use their special weapon once its gauge is full (in a fight, or after a while anyway)."; break;
+        case 4: r->label = "Bot names"; snprintf(r->value, 96, O.names ? "Word pairs" : "Player1, Player2 ...");
+            r->help = "Word pairs: made-up names like \"Spicy Seaweed\" (two words, a new mix every start). Never real players' names."; break;
+        case 5: r->label = "Bot looks"; r->kind = OK_INFO; snprintf(r->value, 96, "Inklings (Octolings later)");
+            r->help = "Later: Octolings mix in after the Octo Expansion is beaten, with a setting for how many."; break;
+        case 6: r->label = "How to play"; r->kind = OK_INFO; snprintf(r->value, 96, "OfflineBattle.bat");
+            r->help = "For now an offline battle starts from OfflineBattle.bat in the game folder (a menu entry comes later). Settings apply at the next start."; break;
+        }
     } else switch (i) {
     case 0: r->label = "Mouse moves"; snprintf(r->value, 96, "%s", O.ip.mouse_mode == MOUSE_MOTION ? "Motion controls" : O.ip.mouse_mode == MOUSE_RSTICK ? "Right stick" : "Nothing");
         r->help = "Motion controls: the mouse aims like the Switch's gyro (the game's default). Right stick: the mouse acts as the camera stick."; break;
@@ -1215,6 +1241,16 @@ void opt_change(int i, int d) {                          // d = -1 / +1 (a step)
             } break;
         case 3: if (!d) audio_out_test_tone(); break;
         }
+    } else if (O.tab == 3) {
+        int st = d ? d : 1;
+        switch (i) {
+        case 0: O.team = O.team == 4 ? 3 : 4; offbat_cfg_set("team_size", O.team); break;
+        case 1: O.sk_ally += st; if (O.sk_ally < 1) O.sk_ally = d ? 1 : 10; if (O.sk_ally > 10) O.sk_ally = d ? 10 : 1; offbat_cfg_set("ally_skill", O.sk_ally); break;
+        case 2: O.sk_enemy += st; if (O.sk_enemy < 1) O.sk_enemy = d ? 1 : 10; if (O.sk_enemy > 10) O.sk_enemy = d ? 10 : 1; offbat_cfg_set("enemy_skill", O.sk_enemy); break;
+        case 3: O.sp = !O.sp; offbat_cfg_set("specials", O.sp); break;
+        case 4: O.names = !O.names; offbat_cfg_set("names", O.names); break;
+        default: return;
+        }
     } else {
         InputProfile &p = O.ip; float st = (d ? d : 1) * 0.05f;
         switch (i) {
@@ -1243,8 +1279,13 @@ const float PN_X = 140, PN_Y = 56, PN_W = 1000, PN_H = 600;
 const float OR_Y0 = PN_Y + 92, OR_H = 38, OV_X0 = PN_X + 560, OV_X1 = PN_X + PN_W - 40;
 const float OT_Y = PN_Y + 16, OT_H = 40, OT_W = 200, OT_X0 = PN_X + PN_W - 3 * 210 - 30;
 int opt_row_at(float x, float y) { if (x < PN_X + 20 || x > PN_X + PN_W - 20) return -1; int r = (int)floorf((y - OR_Y0) / OR_H); return y >= OR_Y0 && r >= 0 && r < opt_rows() ? r : -1; }
-int opt_tab_at(float x, float y) { if (y < OT_Y || y > OT_Y + OT_H) return -1; for (int t = 0; t < 3; t++) if (x >= OT_X0 + t * 210 && x < OT_X0 + t * 210 + OT_W) return t; return -1; }
-void opt_tab(int t) { O.tab = (t % 3 + 3) % 3; O.sel = 0; if (O.tab == 1) opt_audio(); }
+const float OT4_STEP = 170, OT4_W = 160, OT4_X0 = PN_X + PN_W - 4 * OT4_STEP - 30;      // Options: 4 tabs (Mods keeps 3)
+int opt_tab_at(float x, float y) {
+    if (y < OT_Y || y > OT_Y + OT_H) return -1;
+    if (S.panel == 1) { for (int t = 0; t < 4; t++) if (x >= OT4_X0 + t * OT4_STEP && x < OT4_X0 + t * OT4_STEP + OT4_W) return t; return -1; }
+    for (int t = 0; t < 3; t++) if (x >= OT_X0 + t * 210 && x < OT_X0 + t * 210 + OT_W) return t; return -1;
+}
+void opt_tab(int t) { O.tab = (t % 4 + 4) % 4; O.sel = 0; if (O.tab == 1) opt_audio(); }
 void opt_move(int d) { int n = opt_rows(); O.sel = ((O.sel + d) % n + n) % n; }
 void opt_click(float x, float y) {
     int tb = opt_tab_at(x, y); if (tb >= 0) { opt_tab(tb); return; }
@@ -1273,15 +1314,16 @@ void draw_options() {
     Col ac = INKS[1];
     S.br->SetColor(c4(ac)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
     otext("OPTIONS", PN_X + 30, PN_Y + 4, 300, AL_L, true, 34, c4(ac));
-    for (int t = 0; t < 3; t++) {                        // tabs, Q / E (LB / RB) either side
-        float x0 = OT_X0 + t * 210;
-        D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, OT_Y, x0 + OT_W, OT_Y + OT_H), 20, 20);
+    for (int t = 0; t < 4; t++) {                        // tabs, Q / E (LB / RB) either side
+        float x0 = OT4_X0 + t * OT4_STEP;
+        D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, OT_Y, x0 + OT4_W, OT_Y + OT_H), 20, 20);
         S.br->SetColor(O.tab == t ? c4(ac) : c4(ac, 0.18f)); S.rt->FillRoundedRectangle(tr, S.br);
-        ctext(OT_NAME[t], x0 + OT_W / 2, OT_Y + OT_H / 2, true, 20, D2D1::ColorF(1, 1, 1, O.tab == t ? 1.0f : 0.6f), true);
+        ctext(OT_NAME[t], x0 + OT4_W / 2, OT_Y + OT_H / 2, true, 20, D2D1::ColorF(1, 1, 1, O.tab == t ? 1.0f : 0.6f), true);
     }
-    prompt("keyboard_q", "xbox_lb", NULL, OT_X0 - 42, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
-    prompt("keyboard_e", "xbox_rb", NULL, OT_X0 + 3 * 210 - 2, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    prompt("keyboard_q", "xbox_lb", NULL, OT4_X0 - 42, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    prompt("keyboard_e", "xbox_rb", NULL, OT4_X0 + 4 * OT4_STEP - 2, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
     if (O.tab == 2) { char pf[96]; snprintf(pf, sizeof pf, "Profile: %s", input_profile_name(input_profile_active())); text(pf, PN_X + 34, PN_Y + 56, 400, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f)); }
+    else if (O.tab == 3) text("Offline battles with bots. Saved at once, used from the next start.", PN_X + 34, PN_Y + 56, 520, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
     else text("Saved at once. The in-game Esc menu uses the same settings.", PN_X + 34, PN_Y + 56, 520, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
     ORow cur = {};
     for (int i = 0; i < opt_rows(); i++) {

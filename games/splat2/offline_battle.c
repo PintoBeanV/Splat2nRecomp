@@ -149,6 +149,8 @@ static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ?
 static float wrap_pi(float a) { while (a > 3.14159265f) a -= 6.2831853f; while (a < -3.14159265f) a += 6.2831853f; return a; }
 
 static Ob *ob_find(uint64_t pl) { for (int i = 0; i < g_nob; i++) if (g_ob[i].obj == pl) return &g_ob[i]; return NULL; }
+static int g_skill_ally = 5, g_skill_enemy = 5;      /* Options > GAME (game.ini) or SPLAT_OFFBAT_ALLY_SKILL / _ENEMY_SKILL */
+static int skill_of(const Ob *o) { const Ob *l = g_local ? ob_find(g_local) : NULL; return (l && l->team == o->team) ? g_skill_ally : g_skill_enemy; }
 static int team_of_spawn(const float *p0) {      /* the local player's team spawns next to it */
     Ob *l = ob_find(g_local); if (!l) return -1;
     float dx = p0[0] - l->p0[0], dz = p0[2] - l->p0[2];
@@ -525,8 +527,9 @@ static void brain(Ob *o, uint64_t pl, long long fr, float *lx, float *ly, float 
     else if (o->enemy >= 0) {
         float d = sqrtf(best);
         /* like a player: a moment to react to a new enemy before firing, and an aim error that shrinks while tracking */
-        if (o->enemy != o->last_enemy) { o->react_until = fr + 12 + rnd(o) % 11; o->anoise = (frand(o) * 2 - 1) * 0.25f; o->anoise_at = 0; }
-        if (fr >= o->anoise_at) { float tr = (float)(fr - (o->react_until - 15)); float amp = 0.25f * expf(-tr / 50.0f) + 0.04f;
+        int sk = skill_of(o); float am = 1.0f + (float)(5 - sk) * 0.15f;      /* skill 1..10 (Options > GAME): reaction 20..2 frames (+0..10), aim error x1.6..x0.25 */
+        if (o->enemy != o->last_enemy) { o->react_until = fr + (22 - 2 * sk) + rnd(o) % 11; o->anoise = (frand(o) * 2 - 1) * 0.25f * am; o->anoise_at = 0; }
+        if (fr >= o->anoise_at) { float tr = (float)(fr - (o->react_until - 15)); float amp = (0.25f * expf(-tr / 50.0f) + 0.04f) * am;
                                   o->anoise_t = (frand(o) * 2 - 1) * amp; o->anoise_at = fr + 12; }
         o->anoise += (o->anoise_t - o->anoise) * 0.15f;
         { float c = cosf(o->anoise), sn = sinf(o->anoise); fx = ex * c + ez * sn; fz = ez * c - ex * sn; }
@@ -955,6 +958,19 @@ static void watch(uint64_t pl, long long fr) {
 
 static void at_exit_save(const char *d) { (void)d; nav_save(); }
 
+/* Settings (launcher Options > GAME, 2026-12-19): config\game.ini next to graphics/audio, section [offline_battles]:
+ * team_size 3|4, ally_skill / enemy_skill 1..10, specials 0|1, names 0|1. Environment variables still win. */
+static char g_cfg_path[MAX_PATH];
+static const char *cfg_path(void) {
+    if (!g_cfg_path[0]) { char exe[MAX_PATH], tmp[MAX_PATH]; GetModuleFileNameA(NULL, exe, MAX_PATH); char *q = strrchr(exe, '\\'); if (q) *q = 0;
+        snprintf(tmp, sizeof tmp, "%s\\..\\config\\game.ini", exe); if (!_fullpath(g_cfg_path, tmp, MAX_PATH)) snprintf(g_cfg_path, sizeof g_cfg_path, "%s", tmp); }
+    return g_cfg_path;
+}
+int offbat_cfg_get(const char *key, int def) { return (int)GetPrivateProfileIntA("offline_battles", key, def, cfg_path()); }
+void offbat_cfg_set(const char *key, int v) { char b[16]; snprintf(b, sizeof b, "%d", v); WritePrivateProfileStringA("offline_battles", key, b, cfg_path()); }
+static int env_or_cfg(const char *env, const char *key, int def) { const char *e = getenv(env); return e ? atoi(e) : offbat_cfg_get(key, def); }
+static int clamp_skill(int k) { return k < 1 ? 1 : k > 10 ? 10 : k; }
+
 /* 4 v 4 (2026-12-19): the Versus dummy match 0x71001b30fc fills 6 player slots, or 8 when the debug flag
  * "EnableMaxPlayerTest" is on. The flag is looked up by name through 0x710170c38c(debug params, SafeString *name, 1),
  * which returns a pointer to the bool or NULL. With bots on we answer that one name with true (SPLAT_OFFBAT_PLAYERS=6:
@@ -968,28 +984,34 @@ static void dbg_lookup_hook(Ctx *c) {
         c->x[0] = (uint64_t)(uintptr_t)&g_true; return; }
     g_dbg_lookup(c);
 }
-/* Bot names (2026-12-19): 0x71001b2764(slot info, ...) fills an empty player slot ("Player%d" at +0x16, UTF-16, at most
- * 16 characters + end; the slot number at +0x10). After it runs, the slot gets a name from our list (a random start per
- * boot, so names change between matches). SPLAT_OFFBAT_NAMES=0: the game's "PlayerN". */
+/* Bot names (2026-12-19; user decision in OFFLINE_BATTLES_PLAN.md section 5: a word bank of two words, "Spicy" +
+ * "Seaweed" -> "Spicy Seaweed", never real players' names). 0x71001b2764(slot info, ...) fills an empty player slot
+ * ("Player%d" at +0x16, UTF-16, at most 16 characters + end; the slot number at +0x10); after it runs, the slot gets a
+ * name from the two lists (a new mix every boot, no word used twice in a match). SPLAT_OFFBAT_NAMES=0: "PlayerN". */
 #define SLOT_FILL 0x71001b2764ull
 static void (*g_slot_fill)(Ctx *c);
-static const char *const g_bot_names[] = { "Inkwell", "Squibble", "Marlin", "Pip", "Coral", "Dash", "Blot", "Nori",
-    "Splotch", "Kelp", "Rook", "Ziggy", "Moss", "Wren", "Juno", "Tidepool", "Brine", "Fizz", "Murk", "Sprig" };
+static const char *const g_name_a[] = { "Spicy", "Salty", "Fizzy", "Soggy", "Zesty", "Inky", "Briny", "Sunny", "Lucky",
+    "Speedy", "Sneaky", "Sleepy", "Bouncy", "Crispy", "Mighty", "Fresh", "Tiny", "Wobbly", "Snappy", "Glossy" };
+static const char *const g_name_b[] = { "Seaweed", "Squid", "Urchin", "Shrimp", "Clam", "Kelp", "Mackerel", "Coral",
+    "Barnacle", "Prawn", "Krill", "Minnow", "Starfish", "Sardine", "Pollock", "Tuna", "Oyster", "Anchovy", "Eel", "Mussel" };
 static void slot_fill_hook(Ctx *c) {
     uint64_t info = c->x[0];
     g_slot_fill(c);
     if (!info) return;
-    static unsigned base = 0xffffffffu; if (base == 0xffffffffu) base = (unsigned)GetTickCount() % 20u;
-    int slot = *(const int32_t *)(uintptr_t)(info + 0x10);
-    const char *nm = g_bot_names[(base + (unsigned)(slot * 7)) % (sizeof g_bot_names / sizeof g_bot_names[0])];
+    enum { NA = sizeof g_name_a / sizeof g_name_a[0], NB = sizeof g_name_b / sizeof g_name_b[0] };
+    static unsigned ra = 0xffffffffu, rb; if (ra == 0xffffffffu) { unsigned t = (unsigned)GetTickCount(); ra = t % NA; rb = (t / NA) % NB; }
+    int slot = *(const int32_t *)(uintptr_t)(info + 0x10); if (slot < 0) slot = 0;
+    char nm[40]; const char *wa = g_name_a[(ra + (unsigned)slot * 3u) % NA], *wb = g_name_b[(rb + (unsigned)slot * 7u) % NB];
+    snprintf(nm, sizeof nm, "%s %s", wa, wb);
+    if (strlen(nm) > 16) snprintf(nm, sizeof nm, "%s", wb);      /* too long for the game's name field */
     uint16_t *w = (uint16_t *)(uintptr_t)(info + 0x16); int k = 0;
     for (; nm[k] && k < 16; k++) w[k] = (uint16_t)(uint8_t)nm[k];
     w[k] = 0;
 }
 void splat2_offbat_init(void) {
     const char *e = getenv("SPLAT_OFFBAT_BOTS"); if (!e || !atoi(e)) return;
-    e = getenv("SPLAT_OFFBAT_NAMES"); if (!e || atoi(e)) { g_slot_fill = rt_hook_direct(SLOT_FILL, slot_fill_hook); printf("offbat: bot names %s%c", g_slot_fill ? "on" : "NOT available", 10); }
-    e = getenv("SPLAT_OFFBAT_PLAYERS"); if (e && atoi(e) == 6) return;
+    if (env_or_cfg("SPLAT_OFFBAT_NAMES", "names", 1)) { g_slot_fill = rt_hook_direct(SLOT_FILL, slot_fill_hook); printf("offbat: bot names %s%c", g_slot_fill ? "on" : "NOT available", 10); }
+    { int n = env_or_cfg("SPLAT_OFFBAT_PLAYERS", "team_size", 4); if (n == 6 || n == 3) return; }      /* 3 = 3 v 3 (the ini), 6 = 6 players (env) */
     g_dbg_lookup = rt_hook_direct(DBG_FLAG_LOOKUP, dbg_lookup_hook);
     printf("offbat: 4 v 4 hook %s%c", g_dbg_lookup ? "on" : "NOT available", 10); fflush(stdout);
 }
@@ -1003,7 +1025,9 @@ void offbat_player_tick(uint64_t pl) {
         if (g_bots || g_diag) {
             g_input_step = rt_hook_direct(INPUT_STEP, input_step_hook);
             g_pad_held = rt_guest_fn(0x71000d5d28ull); g_pad_trig = rt_guest_fn(0x71000d5d58ull);
-            g_specials_on = !(e = getenv("SPLAT_OFFBAT_SPECIALS")) || atoi(e) != 0; g_sp_research = e && atoi(e) == 2;
+            g_specials_on = env_or_cfg("SPLAT_OFFBAT_SPECIALS", "specials", 1) != 0; g_sp_research = (e = getenv("SPLAT_OFFBAT_SPECIALS")) && atoi(e) == 2;
+            g_skill_ally = clamp_skill(env_or_cfg("SPLAT_OFFBAT_ALLY_SKILL", "ally_skill", 5)); g_skill_enemy = clamp_skill(env_or_cfg("SPLAT_OFFBAT_ENEMY_SKILL", "enemy_skill", 5));
+            printf("offbat: skill allies %d enemies %d, specials %s%c", g_skill_ally, g_skill_enemy, g_specials_on ? "on" : "off", 10);
             int hq = g_sp_research && g_pad_held && g_pad_trig && rt_replace_direct(BTN_HELD_Q, btn_held_q_hook) && rt_replace_direct(BTN_TRIG_Q, btn_trig_q_hook);
             printf("offbat: button query hooks %s%c", hq ? "on" : "off", 10);
             if (g_sp_research) { g_main_update = rt_hook_direct(0x7100ff25bcull, main_update_hook); printf("offbat: main update hook %s%c", g_main_update ? "on" : "NOT available", 10); }
