@@ -50,7 +50,7 @@ static int g_next_node = 1;
 #define MCH 24                                        /* mix buffers */
 #define VCH 6                                         /* voice channels */
 
-typedef struct { uint64_t wb, addr, size, ctx; int32_t start, end; uint8_t loop; } QBuf;
+typedef struct { uint64_t wb, addr, size, ctx; int32_t start, end; uint8_t loop, eos; } QBuf;
 typedef struct { int on; float b0, b1, b2, a1, a2; float s0[VCH], s1[VCH]; } Biquad;
 typedef struct Voice {
     uint64_t key; struct Voice *next;
@@ -61,6 +61,8 @@ typedef struct Voice {
     uint64_t rel[64]; int rh, rn;                     /* released, not yet fetched */
     uint64_t pool_addr, pool_size; int pool_state;    /* memory pools use the same record */
     int starved; uint64_t appended, released_n;
+    uint64_t fed;                                     /* E078 trace: samples appended (end - start) since the voice was acquired */
+    int eos_seen, loop_seen;
     uint64_t dest;                                    /* SubMix / FinalMix (guest address) */
     float mixv[VCH][MCH], mixv_prev[VCH][MCH];
     int16_t coef[16]; int16_t h1, h2;                 /* ADPCM */
@@ -403,6 +405,10 @@ static void r_update(Ctx *c) {
             ts = tn; int started = 0, dry = 0;
             for (int i = 0; i < g_nvoices; i++) { Voice *v = g_voices[i]; if (v->valid && v->state == 0) { started++; dry += v->starved; } }
             rt_log("audio", "summary: %d voices started, %d of them dry; output peak %.3f / %.3f", started, dry, audio_out_peak(0), audio_out_peak(1));
+            for (int i = 0; i < g_nvoices; i++) { Voice *v = g_voices[i];      /* E078: long voices, fed vs played (a stream that never ends) */
+                if (!v->valid || v->state != 0 || VSEC(v) < 10.0) continue;
+                rt_log("audio", "  long voice %llx: played %.2f s, fed %.2f s, rate %u, queued %d, appended %llu, released %llu, end-of-stream buffers %d, loop buffers %d",
+                       (unsigned long long)v->key, VSEC(v), (double)v->fed / (double)(v->rate ? v->rate : 48000), v->rate, v->qn, (unsigned long long)v->appended, (unsigned long long)v->released_n, v->eos_seen, v->loop_seen); }
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -443,7 +449,7 @@ static void v_acquire(Ctx *c) {                       /* (config, voice, int rat
     Voice *v = rec(A1);
     int fresh = !v->valid;
     if (v->valid && v->state == 0) { g_ev[5]++; depop(v); }
-    v->valid = 1; v->state = 1; v->rate = (uint32_t)A2; v->pitch = 1.0f; v->played = 0; v->qn = v->rn = 0; v->off = 0;
+    v->valid = 1; v->state = 1; v->rate = (uint32_t)A2; v->pitch = 1.0f; v->played = 0; v->qn = v->rn = 0; v->off = 0; v->fed = 0; v->eos_seen = v->loop_seen = 0;
     v->ch = (int)(uint32_t)A3; if (v->ch < 1) v->ch = 1; if (v->ch > VCH) v->ch = VCH;
     v->fmt = (int)(uint32_t)A4; v->vol = v->vol_prev = 1.0f; v->dest = 0; v->primed = 0; v->frac = 0; v->starved = 0;
     memset(v->mixv, 0, sizeof v->mixv); memset(v->mixv_prev, 0, sizeof v->mixv_prev); memset(v->bq, 0, sizeof v->bq); memset(v->last, 0, sizeof v->last);
@@ -500,8 +506,13 @@ static void v_append(Ctx *c) {                        /* (voice, const WaveBuffe
     int ok = v->qn < 64;
     if (ok) {
         QBuf *b = &v->q[(v->qh + v->qn) & 63];
-        b->wb = A1; b->addr = G64(A1); b->size = G64(A1 + 8); b->start = G32(A1 + 16); b->end = G32(A1 + 20); b->loop = G8(A1 + 24); b->ctx = G64(A1 + 32);
+        b->wb = A1; b->addr = G64(A1); b->size = G64(A1 + 8); b->start = G32(A1 + 16); b->end = G32(A1 + 20); b->loop = G8(A1 + 24); b->eos = G8(A1 + 25); b->ctx = G64(A1 + 32);
         v->qn++; v->appended++;
+        if (b->end > b->start) v->fed += (uint64_t)(b->end - b->start);
+        v->eos_seen += b->eos; v->loop_seen += b->loop;
+        if (alog_on() && (b->eos || b->loop) && (v->eos_seen + v->loop_seen) <= 6) {      /* E078: how a stream says it ends */
+            rt_log("audio", "voice %llx: buffer with%s%s appended: samples %d..%d, fed %.2f s, played %.2f s, rate %u", (unsigned long long)v->key, b->eos ? " END-OF-STREAM" : "", b->loop ? " LOOP" : "", b->start, b->end, (double)v->fed / (double)(v->rate ? v->rate : 48000), VSEC(v), v->rate);
+        }
         if (v->starved && alog_on()) rt_log("audio", "voice %llx: buffers again after running dry (%.2f s played)", (unsigned long long)v->key, VSEC(v));
         v->starved = 0;
     }

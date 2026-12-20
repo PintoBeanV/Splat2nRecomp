@@ -36,7 +36,7 @@ static void keep_last_run(const wchar_t *root, const wchar_t *dir) {
     if (!n) return;
     WIN32_FILE_ATTRIBUTE_DATA a; SYSTEMTIME t; GetLocalTime(&t);
     if (GetFileAttributesExW(p, GetFileExInfoStandard, &a)) {
-        FILETIME lt; FileTimeToLocalFileTime(&a.ftCreationTime, &lt); FileTimeToSystemTime(&lt, &t);
+        FILETIME lt; FileTimeToLocalFileTime(&a.ftLastWriteTime, &lt); FileTimeToSystemTime(&lt, &t);
     }
     swprintf(dst, MAX_PATH, L"%s\\logs\\saves", root); CreateDirectoryW(dst, NULL);
     swprintf(dst, MAX_PATH, L"%s\\logs\\saves\\%s", root, slot); CreateDirectoryW(dst, NULL);
