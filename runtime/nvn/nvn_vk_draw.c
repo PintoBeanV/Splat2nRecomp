@@ -4437,13 +4437,20 @@ static LONG CALLBACK wbg_veh(EXCEPTION_POINTERS *x) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static int g_ov_wbguard;      /* OVERLAP 5 (SPLAT_OVERLAP=3): write-back pages guarded from the capture on; pages rounded OUT inside the texture's storage */
+static int g_wbg_out;         /* E079 2026-12-20, SPLAT_RTWB_GUARD=2: every page the result touches (a 1 KB SH target is inside one page: mode 1 guarded nothing) */
 static void wbg_range(const uint8_t *p, uint64_t n, uint64_t limit, uintptr_t *lo, uintptr_t *hi) {
+    if (g_wbg_out) { *lo = (uintptr_t)p & ~(uintptr_t)4095; *hi = ((uintptr_t)p + n + 4095) & ~(uintptr_t)4095; return; }
     *lo = ((uintptr_t)p + 4095) & ~(uintptr_t)4095; *hi = ((uintptr_t)p + n) & ~(uintptr_t)4095;
     if (g_ov_wbguard && !((uintptr_t)p & 4095)) { uintptr_t h2 = ((uintptr_t)p + n + 4095) & ~(uintptr_t)4095; if (h2 <= (uintptr_t)p + limit) *hi = h2; }
 }
 static void wbg_guard(uint8_t *p, uint64_t n, int si, uint64_t limit) {     /* render thread, at wb_record (and the capture walk, OVERLAP 3) */
     if (g_wbg_on < 0) {
-        const char *e = getenv("SPLAT_RTWB_GUARD"); g_wbg_on = (e && *e == '1') || g_ov_wbguard;     /* off by default (never needed for E059); on for OVERLAP 3 */
+        /* E079 2026-12-20: ON by default, mode 2. The game reads its SH ambient (E026, 8x8 RGBA32F linear targets, 1 KB each) on
+         * the CPU; read before our write-back landed, a bad SH lights the env cube maps, which feed the next SH: the area stays
+         * tinted (blue hub / yellow mission). Mode 2 guards every page a result touches, so such a read waits for the GPU
+         * (TentakeelOutpost replay, SPLAT_SYNC_LAG=7: tinted 3 of 7 without, 0 of 5 with; 2-3 waits per run). 0 = off, 1 = old. */
+        const char *e = getenv("SPLAT_RTWB_GUARD"); g_wbg_on = !(e && *e == '0');
+        g_wbg_out = !(e && *e == '1');
         if (g_wbg_on) AddVectoredExceptionHandler(1, wbg_veh);
         g_wbg_render_tid = GetCurrentThreadId();
     }
