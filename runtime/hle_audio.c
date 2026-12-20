@@ -131,6 +131,8 @@ static void sample_bytes(Ctx *c) { static const int s[] = {0, 1, 2, 3, 4, 4, 0};
 /* ---------------------------------------------------------------- decoding one source sample frame */
 static void release_head(Voice *v) {
     uint64_t wb = v->q[v->qh].wb;
+    if (v->q[v->qh].eos) v->played = 0;               /* E078: nn::audio resets the played sample count when an end-of-stream buffer finishes (Ryujinx VoiceState.cs);
+                                                         * nn::atk times its streams with it, so STRM_News never ended and the first news froze */
     v->qh = (v->qh + 1) & 63; v->qn--; v->off = 0;
     if (v->rn < 64) { v->rel[(v->rh + v->rn) & 63] = wb; v->rn++; }
     v->released_n++;
