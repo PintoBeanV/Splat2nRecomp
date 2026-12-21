@@ -1030,7 +1030,21 @@ static void vsh_remove(VTex *vt) {
 }
 static VTex *vsh_find(Tex *t) {      /* a live image with this texture's memory and layout that holds GPU-written content */
     if (!vsh_on() || !t->mem) return NULL;
-    for (VTex *v = g_vsh[vsh_slot(t->mem)]; v; v = v->hnext) if (v->refs > 0 && v->t && v->t->gpu_written && vsh_same(v->t, t)) return v;
+    for (VTex *v = g_vsh[vsh_slot(t->mem)]; v; v = v->hnext) if (v->refs > 0 && v->t && v->t->gpu_written && vsh_same(v->t, t)) {
+        /* E081 (2026-12-20): the owner was FINALIZED (an earlier level's texture, filled by a GPU copy) and this new texture
+         * is made over the same memory with the same layout: its texels are the new level's file data in guest memory, the
+         * old image is stale (garbled posters / signs after playing other levels first; fine from a cold start). A
+         * compressed texture can never be a render target, so its image is never the live result of a draw: don't share. */
+        if (v->t->zombie || v->t->dead) {
+            Fmt f;
+            if (nvn_front_fmt(t->b.format, &f) && f.kind == 4) {
+                static volatile LONG nl; if (InterlockedIncrement(&nl) <= 20) printf("splat_vsh: E081: %dx%d format 0x%x levels %d mem %p: the image at this memory belongs to a finalized texture: not shared, uploaded from guest memory%c", t->b.width, t->b.height, t->b.format, t->b.levels, (void *)t->mem, 10);
+                continue;
+            }
+            { static volatile LONG nz; if (InterlockedIncrement(&nz) <= 20) printf("splat_vsh: E081 watch: %dx%d format 0x%x mem %p shares the image of a FINALIZED texture (uncompressed: kept; if it looks stale, extend the E081 rule)%c", t->b.width, t->b.height, t->b.format, (void *)t->mem, 10); }
+        }
+        return v;
+    }
     return NULL;
 }
 static void vsh_add(VTex *vt, Tex *t) { if (!vsh_on() || !t->mem) return; vt->kmem = t->mem; unsigned k = vsh_slot(t->mem); vt->hnext = g_vsh[k]; g_vsh[k] = vt; }
