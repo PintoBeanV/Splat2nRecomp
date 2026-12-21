@@ -967,7 +967,7 @@ static int splat_passlog_full(void);
 static int g_szf_w, g_szf_h; static LONG64 g_szf_draw = -1, g_szf_frame = -1;      /* E037: SPLAT_PASSLOG_FULL=size:<w>x<h> */
 static LONG64 g_tiny_draw = -1, g_tiny_frame = -1;      /* Splat2nRecomp: the last draw that sampled a texture of 256 pixels or less */
 static LONG64 g_tgt_kept, g_tgt_lost, g_tgt_alias;
-#define PL_TGT_MAX 40
+#define PL_TGT_MAX 160
 static Tex *g_pl_tgt[PL_TGT_MAX]; static int g_pl_ntgt;
 static int g_fb_barrier = -1; static LONG64 g_fb_barriers, g_pass_no, g_fb_at_pass = -1;     /* E035: SPLAT_FB_BARRIER (feedback draws: a barrier before each) */
 static volatile LONG64 g_rframe;      /* Splat2nRecomp: frames the render thread has finished (counted where R.frame_draws is reset) */
@@ -2656,7 +2656,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
                    (r & 1) && wintex_is(t) ? " WINDOW" : "", (void *)RN.tpool, (r & 1) ? (void *)t->mem : NULL, (r & 1) ? nvn_front_tex_layers(t) : 0, (r & 1) ? nvn_front_tex_levels(t) : 0,
                    (r & 1) ? (int)t->b.target : -1, (unsigned)view.set, (unsigned)view.format);      /* E024: memory/layers/view of what is sampled */
         if (pl && (r & 1)) printf("splat_smpx: draw %lld unit %u gpu_written %d uploaded %d\n", (long long)R.frame_draws, u, (int)t->gpu_written, (int)t->uploaded);      /* E037 */
-        if (pl && (r & 1) && getenv("SPLAT_PASSLOG_SAVE_SMP") && (int)t->b.width == atoi(getenv("SPLAT_PASSLOG_SAVE_SMP"))) {
+        if (pl && (r & 1) && getenv("SPLAT_PASSLOG_SAVE_SMP") && ((int)t->b.width == atoi(getenv("SPLAT_PASSLOG_SAVE_SMP")) || atoi(getenv("SPLAT_PASSLOG_SAVE_SMP")) == 0)) {      /* E081: =0 = every width */
             /* E035 2026-11-29: SPLAT_PASSLOG_SAVE_SMP=<width>: also save the SAMPLED textures of that width (every layer) */
             int k; for (k = 0; k < g_pl_ntgt && g_pl_tgt[k] != t; k++) {}
             if (k == g_pl_ntgt && g_pl_ntgt < PL_TGT_MAX) g_pl_tgt[g_pl_ntgt++] = t;
@@ -5710,6 +5710,28 @@ static int g_save_layer;                           /* save_off_bmp: the array la
 static void save_off_bmp(const char *path, Tex *t) {
     VTex *vt = t ? t->vk : NULL;
     if (!vt || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { printf("splat_shot_off: no offscreen colour target\n"); return; }
+    { const TexFormat *cf = tex_format((int)t->b.format);      /* E081: a compressed texture: decode its GUEST memory (level 0, layer 0), what we upload */
+      if (cf && cf->compressed) {
+        TexLayout TL; const uint8_t *src = t->mem; int w = (int)t->b.width, h = (int)t->b.height;
+        uint8_t *lin = NULL, *px = NULL;
+        if (src && tex_layout(&TL, t->b.target, t->b.format, w, h, t->b.depth, t->b.levels, t->b.flags & ~0x50, 0, t->b.has_layout && t->b.layout[0] <= 4 ? t->b.layout[0] : -1) == 0
+            && (!t->storage || TL.lvl_offset[0] + TL.lvl_size[0] <= t->storage)
+            && (lin = malloc(TL.lvl_linear_size[0])) && (px = malloc((size_t)w * h * 4))) {
+            tex_deswizzle_level(&TL, 0, src + TL.lvl_offset[0], lin);
+            int r = tex_decode_rgba8((int)t->b.format, lin, w, h, px);
+            FILE *f = r >= 0 ? fopen(path, "wb") : NULL;
+            if (f) {
+                uint8_t head[54] = {'B', 'M'}; uint32_t row = ((uint32_t)w * 3 + 3) & ~3u, size = 54 + row * (uint32_t)h, v;
+                memcpy(head + 2, &size, 4); v = 54; memcpy(head + 10, &v, 4); v = 40; memcpy(head + 14, &v, 4); memcpy(head + 18, &w, 4); memcpy(head + 22, &h, 4); head[26] = 1; head[28] = 24;
+                fwrite(head, 1, 54, f); uint8_t *rowb = calloc(1, row);
+                for (int y = h - 1; y >= 0; y--) { for (int x = 0; x < w; x++) { const uint8_t *s = px + ((size_t)y * w + x) * 4; rowb[x * 3] = s[2]; rowb[x * 3 + 1] = s[1]; rowb[x * 3 + 2] = s[0]; } fwrite(rowb, 1, row, f); }
+                free(rowb); fclose(f);
+            }
+            printf("splat_shot_off: %s %dx%d nvn format 0x%x (compressed: guest memory %p decoded, levels %d, block height log2 %d%s)\n", path, w, h, (unsigned)t->b.format, (void *)src, (int)t->b.levels, TL.lvl_bh_log2[0], t->b.has_layout ? ", packaged layout" : "");
+        } else printf("splat_shot_off: %s: compressed texture, guest memory not readable\n", path);
+        free(lin); free(px);
+        return;
+      } }
     int w = vt->rs ? (int)t->b.width : vt->w, h = vt->rs ? (int)t->b.height : vt->h, bpb = vt->bpb, k = vt->fmt;
     int rr[6] = {0, 0, g_save_layer, w, h, 1};
     uint8_t *px = malloc((size_t)w * h * bpb), *o = malloc((size_t)w * h * 3);
