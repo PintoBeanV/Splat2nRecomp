@@ -1269,6 +1269,15 @@ static __declspec(thread) VTex *g_put_vt;
 static uint32_t g_fmt_hist[256];                   /* images made per NVN format (printed with the totals) */
 static Tex *g_e035_tex;                             /* E035: the last texture e035_note saw (the wall-ink tile table) */
 /* E035 test aid (SPLAT_CPUTEX_FORCE=<w>x<h>): every Vulkan-side write into a texture of that size */
+/* E081 (2026-12-21): which path marks a COMPRESSED texture GPU-written (they cannot be render targets: only copies, image
+ * sharing or clears do it, and the mark stops every later upload from guest memory). One line per texture, 60 at most. */
+static void gw_note(Tex *t, const char *site) {
+    Fmt f;
+    if (!t || t->gpu_written || t->gw_said || !nvn_front_fmt(t->b.format, &f) || f.kind != 4) return;
+    t->gw_said = 1;
+    static volatile LONG n; if (InterlockedIncrement(&n) > 60) return;
+    printf("splat_gw: E081: frame %lld: %dx%d format 0x%x levels %d mem %p marked GPU-written by %s%c", (long long)nvn_front_frame_next(), t->b.width, t->b.height, t->b.format, nvn_front_tex_levels(t), (void *)t->mem, site, 10);
+}
 static void e035_note(const Tex *t, const char *what, int a, int b, int c, int d) {
     static int fw = -1, fh; if (fw < 0) { fw = 0; const char *e = getenv("SPLAT_CPUTEX_FORCE"); if (!e) e = getenv("SPLAT_CPUTEX_LOG"); if (e) sscanf(e, "%dx%d", &fw, &fh); }
     if (!fw || !t || (int)t->b.width != fw || (int)t->b.height != fh) return;
@@ -1348,7 +1357,7 @@ static VTex *vt_get2_(Tex *t, int sync) {
     LONG64 tu0 = 0, ub0 = R.upload_bytes;
     long long as0 = t->ahead_seen; int created = 0, zeroed = 0;      /* SPLAT_SPIKELOG classes (uc_note); zeroed: cleared to 0 just now */
     if (!vt && !t->vk_dropped && (vt = vsh_find(t)) != NULL) {      /* Splat2nRecomp (E016): the image of this memory already exists */
-        vt->refs++; t->vk = vt; t->gpu_written = 1; t->uploaded = 1; g_vsh_shared++;
+        vt->refs++; t->vk = vt; gw_note(t, "image sharing (vsh_find)"); t->gpu_written = 1; t->uploaded = 1; g_vsh_shared++;
         e035_note(t, "shares the image of another texture at this memory", vt->w, vt->h, vt->fmt, 0);
     }
     if (!vt) {
@@ -2175,10 +2184,15 @@ static uint32_t blk_dim(int texels, int lvl) { int v = texels >> lvl; if (v < 1)
 static uint32_t blk_chain(int texels, int lvl) { int v = (int)blk_dim(texels, 0) >> lvl; return (uint32_t)(v < 1 ? 1 : v); }      /* level size of the block image */
 static VkImageView blk_target(const TargetRef *r, VTex *vt) {
     static int on = -1; if (on < 0) on = !(getenv("SPLAT_BLKTARGET") && !atoi(getenv("SPLAT_BLKTARGET")));
-    if (!on || vt->decode || vt->bw != 4 || vt->bh != 4 || vt->bpb != 16 || vt->is3d || vt->samples != 1) return VK_NULL_HANDLE;
+    if (!on || vt->decode || vt->bw != 4 || vt->bh != 4 || (vt->bpb != 16 && vt->bpb != 8) || vt->is3d || vt->samples != 1) return VK_NULL_HANDLE;      /* E081 2026-12-21: 8-byte blocks (BC1 / BC4) too */
     if ((r->view.set & 0x84) != 0x84 || !r->view.format) return VK_NULL_HANDLE;
     int ex, dec; VkFormat f = tex_vkfmt(r->view.format, &ex, &dec);
-    if (ex || dec || (f != VK_FORMAT_R32G32B32A32_UINT && f != VK_FORMAT_R32G32B32A32_SINT && f != VK_FORMAT_R32G32B32A32_SFLOAT)) return VK_NULL_HANDLE;
+    if (ex || dec) return VK_NULL_HANDLE;
+    if (vt->bpb == 16 && f != VK_FORMAT_R32G32B32A32_UINT && f != VK_FORMAT_R32G32B32A32_SINT && f != VK_FORMAT_R32G32B32A32_SFLOAT) return VK_NULL_HANDLE;
+    /* E081: the game encodes BC1 posters / signs on the GPU through an RG32 view (one texel = one 8-byte block). Without
+     * this the draw went to a colour view of the compressed image itself (not a valid attachment): nothing on a cold start,
+     * garbage after other levels had used that GPU memory. */
+    if (vt->bpb == 8 && f != VK_FORMAT_R32G32_UINT && f != VK_FORMAT_R32G32_SINT && f != VK_FORMAT_R32G32_SFLOAT && f != VK_FORMAT_R16G16B16A16_UINT && f != VK_FORMAT_R16G16B16A16_SINT) return VK_NULL_HANDLE;      /* the game uses RGBA16UI (NVN 0x2c) */
     int lvl = target_level(r), lay = (r->view.set & 2) ? r->view.lay0 : 0;
     int nlvl = vt->levels < 1 ? 1 : vt->levels, nlay = vt->layers < 1 ? 1 : vt->layers;
     /* a level whose block count differs from the block image's own chain is left out (non-power-of-two sizes: level 0 only) */
@@ -2265,7 +2279,7 @@ static int pass_begin(void) {
         if (!nvn_front_tex_alive(t)) continue;
         VTex *vt = vt_get(t);
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
-        t->gpu_written = 1;
+        gw_note(t, "bound as a colour render target"); t->gpu_written = 1;
         if ((t->b.flags & 0x50) && wb_on() && g_wb_ntgt < 8) { if (target_level(&RN.col[i]) == 0 && t->b.depth <= 1) g_wb_tgt[g_wb_ntgt++] = t; else g_wb_skip++; }      /* E026 */
         else if (!(t->b.flags & 0x50) && wb_bl_on() && g_wb_ntgt < 8 && t->b.target == 1 && t->b.levels == 1 && t->b.depth <= 1 && t->storage && t->storage <= (64u << 10)) g_wb_tgt[g_wb_ntgt++] = t;   /* E059: small block-linear target (the game may read it on the CPU) */
         {   VkImageView bv = blk_target(&RN.col[i], vt);      /* E022: a compressed texture written through an uncompressed view */
@@ -4351,14 +4365,21 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
     View v;
     memset(&v, 0, sizeof v);
     if (vp) v = *vp;
-    VTex *vt = vt_get2(t, 0);
+    /* E081 (2026-12-21): a copy into PART of a texture (one level, one layer or a sub-rectangle) that was never uploaded:
+     * the texels the copy does not cover are the game's own (file data in guest memory), but gpu_written below stops
+     * every later upload, so they stayed whatever the new image held (garbled posters / signs after other levels). Load
+     * the texture from guest memory first, then copy the region over it. */
+    int partial = r[0] != 0 || r[1] != 0 || r[3] < (int)t->b.width || r[4] < (int)t->b.height || nvn_front_tex_levels(t) > 1 || nvn_front_tex_layers(t) > 1;
+    int presync = partial && !t->uploaded && !t->gpu_written && t->mem;
+    if (presync) { static volatile LONG nl; if (InterlockedIncrement(&nl) <= 20) printf("splat_wrsync: E081: copy of %dx%d at %d,%d into %dx%d format 0x%x levels %d (never uploaded): loaded from guest memory first%c", r[3], r[4], r[0], r[1], t->b.width, t->b.height, t->b.format, nvn_front_tex_levels(t), 10); }
+    VTex *vt = vt_get2(t, presync);
     if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || vt->decode || vt->expand) { nvn_vk_missing("CopyBufferToTexture / WriteTexels into a depth, ASTC-decoded or 3-component texture"); return; }
     int level = (v.set & 0x81) == 0x81 ? v.lvl0 : 0, layer = (v.set & 0x82) == 0x82 ? v.lay0 : 0, depth = r[5] > 0 ? r[5] : 1;
     if (t->b.target != 2 && t->b.target != 4 && t->b.target != 9 && t->b.target != 8) layer = 0; else if (t->b.target != 2) layer += r[2];
     /* the texels go into the stream ring packed tight (see copy_layout); only the slices the copy takes (one layer) */
     CopyLayout L;
     copy_layout(vt, r, row_stride, image_stride, vt->is3d ? depth : 1, &L);
-    if (!L.size) { t->gpu_written = 1; t->uploaded = 1; return; }      /* an empty region: no zero-extent copy is recorded (invalid in Vulkan); the texture's flags as before */
+    if (!L.size) { gw_note(t, "write_region (empty region)"); t->gpu_written = 1; t->uploaded = 1; return; }      /* an empty region: no zero-extent copy is recorded (invalid in Vulkan); the texture's flags as before */
     uint64_t off = ring_raw(L.direct ? data : NULL, L.size);      /* may submit what was recorded so far */
     if (!L.direct) {                               /* strides not tight: the rows are packed straight into the ring (no temporary) */
         uint8_t *dst = (uint8_t *)R.ring_mem.map + off;
@@ -4367,7 +4388,7 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
     up_push(vt->rs ? UPQ_RS : UPQ_COPY, vt, level, layer, r[3], r[4], depth, off, 0);      /* OVERLAP 2d: the copy waits in the upload queue */
     { UpQ *u = &g_upq[g_upq_n - 1]; u->ox = r[0]; u->oy = r[1]; u->oz = r[2]; }
     if (!g_up_defer) up_flush();      /* (the capture walk holds g_up_defer) */
-    t->gpu_written = 1; t->uploaded = 1;
+    gw_note(t, "write_region (CopyBufferToTexture / WriteTexels)"); t->gpu_written = 1; t->uploaded = 1;
 }
 static void copy_buf_tex_(const Cmd *m) {
     Tex *t = P(m->a[1]);
@@ -4658,7 +4679,7 @@ static void blit_tex_(Tex *s, const View *sv, const int *sr, Tex *d, const View 
                s->b.width, s->b.height, s->b.format, (void *)s->mem, sr[2], d->b.width, d->b.height, d->b.format, (void *)d->mem, nvn_front_tex_layers(d), dr[0], dr[1], dr[2], dr[3], dr[4], dr[5]);
     VTex *vs = vt_get(s), *vd = vt_get(d);
     VkImageBlit b;
-    d->gpu_written = 1;
+    gw_note(d, "texture-to-texture copy"); d->gpu_written = 1;
     if (vs == vd) { nvn_vk_missing("CopyTextureToTexture within one texture"); return; }
     pass_end(); cmd_begin();
     vt_layout(vs, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); vt_layout(vd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -5059,6 +5080,12 @@ static void exec_(const Cmd *m, int depth) {
                     printf("splat_tbind: frame %lld slot %d/%d tex %p format 0x%x flags 0x%x mem %p alive %d dead %d view set 0x%x format 0x%x -> live %p format 0x%x\n", (long long)g_rframe, i, n, (void *)ot, ot->b.format, ot->b.flags, (void *)ot->mem,
                            nvn_front_tex_alive(ot), (int)ot->dead, col[i].view.set, col[i].view.format, (void *)lt, lt ? lt->b.format : 0);
             }
+            {   Fmt cf_; Tex *ot = col[i].tex;      /* E081: a compressed texture as a colour target: who and how */
+                if (lt && nvn_front_fmt(lt->b.format, &cf_) && cf_.kind == 4 && (lt->b.width >= 512 || !(lt == ot && (col[i].view.set & 4) && col[i].view.format))) { static volatile LONG nk; if (InterlockedIncrement(&nk) <= 40)
+                    printf("splat_ctgt: E081: frame %lld slot %d: target %p %dx%d f0x%x lv%d flags 0x%x alive %d dead %d zombie %d view set 0x%x f0x%x lvl0 %d -> %s %p %dx%d lv%d flags 0x%x gpu_written %d uploaded %d\n",
+                           (long long)g_rframe, i, (void *)ot, ot->b.width, ot->b.height, ot->b.format, ot->b.levels, ot->b.flags, nvn_front_tex_alive(ot), (int)ot->dead, (int)ot->zombie, col[i].view.set, col[i].view.format, col[i].view.lvl0,
+                           lt == ot ? "itself" : "STAND-IN", (void *)lt, lt->b.width, lt->b.height, lt->b.levels, lt->b.flags, (int)lt->gpu_written, (int)lt->uploaded); }
+            }
             if (lt) { RN.col[i] = col[i]; RN.col[i].tex = lt; RN.ncol = i + 1; RN.have_targets = 1; if (lt != col[i].tex) g_tgt_alias++; else if (lt->dead) g_tgt_kept++; } else g_tgt_lost++;
         }
         if (g_ov_phase == 1) { g_ovt = arena_grow(g_ovt, &g_ovt_cap, g_ovt_n + 1, sizeof *g_ovt); }      /* (filled below) */
@@ -5219,7 +5246,7 @@ static void exec_(const Cmd *m, int depth) {
          * so its image is made without the read; undone below if the clear cannot be done. SPLAT_CLEAR_NOREAD=0: off. */
         static int noread = -1; if (noread < 0) { const char *e = getenv("SPLAT_CLEAR_NOREAD"); noread = !(e && *e == '0'); }
         int skip_read = noread && whole && !t->gpu_written && nvn_front_tex_levels(t) == 1 && nvn_front_tex_layers(t) == 1;
-        if (skip_read) t->gpu_written = 1;
+        if (skip_read) { gw_note(t, "clear (skip_read)"); t->gpu_written = 1; }
         VTex *vt = vt_get(t);
         int comps = t->b.format >= 1 && t->b.format <= 0x30 ? (t->b.format - 1) / 12 + 1 : 4;
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !nvn_front_fmt(t->b.format, &f) || f.kind == 4 || vt->decode || vt->expand) { if (skip_read) { t->gpu_written = 0; t->dirty = 1; } nvn_vk_missing("nvnCommandBufferClearTexture of a depth, compressed or 3-component texture"); break; }
@@ -5231,7 +5258,7 @@ static void exec_(const Cmd *m, int depth) {
         memcpy(&cv, blob + 48, 16);
         CKPT_OP("clear of a texture (image, level, layer)", vt->img, sr.baseMipLevel, sr.baseArrayLayer, 0);
         vkCmdClearColorImage(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &sr);
-        t->gpu_written = 1; t->uploaded = 1;
+        gw_note(t, "ClearTexture"); t->gpu_written = 1; t->uploaded = 1;
         break;
     }
     case OP_CALL: for (int i = 0; i < (int)a[0]; i++) { uint64_t h; memcpy(&h, blob + i * 8, 8); if (depth < 8) replay(h, depth + 1); } break;
@@ -5347,7 +5374,7 @@ static void exec_ov_(const Cmd *m, int depth) {
             int level = (v.set & 0x81) == 0x81 ? v.lvl0 : 0;
             int whole = a[6] || (r[0] == 0 && r[1] == 0 && r[2] == 0 && r[3] >= lvl_(t->b.width, level) && r[4] >= lvl_(t->b.height, level));
             static int noread = -1; if (noread < 0) { const char *e = getenv("SPLAT_CLEAR_NOREAD"); noread = !(e && *e == '0'); }
-            if (noread && whole && !t->gpu_written && nvn_front_tex_levels(t) == 1 && nvn_front_tex_layers(t) == 1) t->gpu_written = 1;
+            if (noread && whole && !t->gpu_written && nvn_front_tex_levels(t) == 1 && nvn_front_tex_layers(t) == 1) { gw_note(t, "noread whole"); t->gpu_written = 1; }
             vt_get(t);
         }
         return;

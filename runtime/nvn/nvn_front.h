@@ -53,6 +53,7 @@ typedef struct Tex {
     void *vk;                              /* the Vulkan back end's record of this texture (nvn_vk_draw.c: VTex), NULL until first used */
     uint8_t *packaged_copy;                /* PR #41: owned until the initial upload consumes packaged texels */
     uint8_t skip_said;                     /* E081: splat_texskip logged this texture */
+    uint8_t gw_said;                       /* E081: splat_gw logged this texture */
     long long ahead_seen;                  /* session 8 (nvn_vk_draw.c tex_ahead): 1 + the frame the render thread first saw this record; -1 = looked at, not taken */
     long long ta_born;                     /* 2026-11-29 (SPLAT_SPIKELOG): 1 + the frame tex_ahead first found this record (0 = not yet) */
 } Tex;
