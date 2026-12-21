@@ -6337,8 +6337,18 @@ int nvn_front_tex_changed(Tex *t) {
         }
     }
     if (t->gpu_written || !src || t->b.samples > 1 || !fmt_get(t->b.format, &f) || (f.kind >= 1 && f.kind <= 3)) return 0;
-    if (!t->b.packaged && t->limit && src + t->data_size > t->limit) return 0;
+    if (!t->b.packaged && t->limit && src + t->data_size > t->limit) {
+        if (!t->uploaded && !t->skip_said) { static volatile LONG ns; t->skip_said = 1; if (InterlockedIncrement(&ns) <= 40) printf("splat_texskip: E081: %dx%dx%d format 0x%x levels %d mem %p + %zx runs %zd bytes past its pool's end: never uploaded (shows whatever the GPU image held)%c",
+            t->b.width, t->b.height, t->b.depth, t->b.format, t->b.levels, (void *)t->mem, (size_t)t->data_size, (ptrdiff_t)(src + t->data_size - t->limit), 10); }
+        return 0;
+    }
     if (t->b.packaged && t->uploaded) return 0;
+    if (t->b.packaged && t->packaged_copy && !t->skip_said) {      /* E081: did the packaged source change between the texture's creation (copy) and its first use? */
+        t->skip_said = 1;
+        const uint8_t *live = (const uint8_t *)P(t->b.packaged);
+        if (memcmp(live, t->packaged_copy, t->data_size)) { static volatile LONG np; if (InterlockedIncrement(&np) <= 40) printf("splat_texskip: E081: packaged %dx%dx%d format 0x%x levels %d: its source %p + %zx CHANGED after the texture was made (the copy from creation is uploaded)%c",
+            t->b.width, t->b.height, t->b.depth, t->b.format, t->b.levels, (void *)live, (size_t)t->data_size, 10); }
+    }
     LONG64 pf0 = pf_now();
     uint64_t newest = ww_newest(src, t->data_size);
     if (cputex_match(t) && getenv("SPLAT_CPUTEX_REUP") && t->uploaded) {    /* E035: does the guest memory really change, and did the write watch see it? */
