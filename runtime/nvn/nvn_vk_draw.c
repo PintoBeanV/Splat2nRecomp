@@ -5727,6 +5727,23 @@ static void save_off_bmp(const char *path, Tex *t) {
                 for (int y = h - 1; y >= 0; y--) { for (int x = 0; x < w; x++) { const uint8_t *s = px + ((size_t)y * w + x) * 4; rowb[x * 3] = s[2]; rowb[x * 3 + 1] = s[1]; rowb[x * 3 + 2] = s[0]; } fwrite(rowb, 1, row, f); }
                 free(rowb); fclose(f);
             }
+            if (r >= 0 && !vt->decode && !vt->rs) {      /* E081: the same texture as the GPU holds it (level 0 blocks, packed) -> <path>_gpu.bmp */
+                uint8_t *gb = malloc((size_t)w * h * 16); int rr[6] = {0, 0, 0, w, h, 1};
+                if (gb && read_region(t, NULL, rr, gb, 0, 0) && tex_decode_rgba8((int)t->b.format, gb, w, h, px) >= 0) {
+                    char gp[400]; snprintf(gp, sizeof gp, "%.*s_gpu.bmp", (int)(strlen(path) > 4 ? strlen(path) - 4 : strlen(path)), path);
+                    size_t diff = 0; for (size_t i = 0; i < TL.lvl_linear_size[0] && i < (size_t)w * h * 16; i++) diff += gb[i] != lin[i];
+                    FILE *g = fopen(gp, "wb");
+                    if (g) {
+                        uint8_t head[54] = {'B', 'M'}; uint32_t row = ((uint32_t)w * 3 + 3) & ~3u, size = 54 + row * (uint32_t)h, v;
+                        memcpy(head + 2, &size, 4); v = 54; memcpy(head + 10, &v, 4); v = 40; memcpy(head + 14, &v, 4); memcpy(head + 18, &w, 4); memcpy(head + 22, &h, 4); head[26] = 1; head[28] = 24;
+                        fwrite(head, 1, 54, g); uint8_t *rowb = calloc(1, row);
+                        for (int y = h - 1; y >= 0; y--) { for (int x = 0; x < w; x++) { const uint8_t *q = px + ((size_t)y * w + x) * 4; rowb[x * 3] = q[2]; rowb[x * 3 + 1] = q[1]; rowb[x * 3 + 2] = q[0]; } fwrite(rowb, 1, row, g); }
+                        free(rowb); fclose(g);
+                    }
+                    printf("splat_gpucmp: %s: GPU level 0 vs guest memory: %zu of %zu bytes differ%s\n", gp, diff, TL.lvl_linear_size[0], diff ? "  <-- E081" : "");
+                }
+                free(gb);
+            }
             printf("splat_shot_off: %s %dx%d nvn format 0x%x (compressed: guest memory %p decoded, levels %d, block height log2 %d%s)\n", path, w, h, (unsigned)t->b.format, (void *)src, (int)t->b.levels, TL.lvl_bh_log2[0], t->b.has_layout ? ", packaged layout" : "");
         } else printf("splat_shot_off: %s: compressed texture, guest memory not readable\n", path);
         free(lin); free(px);
