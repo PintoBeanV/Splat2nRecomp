@@ -22,6 +22,8 @@ uint8_t *nx_archive_file(const char *host_path, const char *inner, size_t *out_n
  * Formats: RGBA8, BC1-5, BC7, ASTC (runtime/nvn/tex_decode.c). NULL if missing or unsupported. */
 uint8_t *nx_bntx_rgba(const uint8_t *bntx, size_t n, const char *name, int *w, int *h);
 /* The names of a BNTX's textures (calls fn for each; for tools and listings) */
+/* A texture's level-0 blocks, de-swizzled to linear (malloc'd, *out_n bytes) and its NVN format: for decoder checks */
+uint8_t *nx_bntx_blocks(const uint8_t *bntx, size_t n, const char *name, int *w, int *h, int *nvn, size_t *out_n);
 void nx_bntx_list(const uint8_t *bntx, size_t n, void (*fn)(const char *name, int w, int h, uint32_t fmt, void *u), void *u);
 /* Nintendo's obfuscated font files (.bfttf / .bfotf, Switch) -> the plain TTF / OTF bytes (malloc'd). NULL if not one. */
 uint8_t *nx_font_decode(const uint8_t *src, size_t n, size_t *out_n);

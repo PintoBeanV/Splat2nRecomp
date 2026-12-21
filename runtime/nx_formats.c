@@ -166,6 +166,27 @@ void nx_bntx_list(const uint8_t *d, size_t n, void (*fn)(const char *, int, int,
         fn(name, t.w, t.h, t.fmt, u);
     }
 }
+uint8_t *nx_bntx_blocks(const uint8_t *d, size_t n, const char *name, int *w, int *h, int *nvn, size_t *out_n) {
+    if (n < 0x20 || memcmp(d, "BNTX", 4)) return NULL;
+    size_t want = strlen(name);
+    for (size_t p = 0; p + 4 <= n; p += 8) {
+        Brti t;
+        if (d[p] != 'B' || !brti_at(d, n, p, &t) || t.nlen != want || memcmp(t.name, name, want)) continue;
+        const TexFormat *f = t.nvn ? tex_format(t.nvn) : NULL;
+        if (!f) return NULL;
+        int ew = (t.w + f->bw - 1) / f->bw, eh = (t.h + f->bh - 1) / f->bh;
+        size_t lin_n = (size_t)ew * eh * f->bpb;
+        uint8_t *lin = malloc(lin_n);
+        if (!lin) return NULL;
+        if (t.tile == 0) {
+            if (tex_bl_size(ew * f->bpb, eh, 1, t.bhl, 0) > t.size) { free(lin); return NULL; }
+            tex_bl_to_linear(lin, d + t.data, ew * f->bpb, eh, 1, t.bhl, 0);
+        } else memcpy(lin, d + t.data, lin_n < t.size ? lin_n : (size_t)t.size);
+        *w = t.w; *h = t.h; *nvn = t.nvn; *out_n = lin_n;
+        return lin;
+    }
+    return NULL;
+}
 uint8_t *nx_bntx_rgba(const uint8_t *d, size_t n, const char *name, int *w, int *h) {
     if (n < 0x20 || memcmp(d, "BNTX", 4)) return NULL;
     size_t want = strlen(name);
