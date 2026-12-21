@@ -21,6 +21,7 @@
 #include <string.h>
 #include <math.h>
 #include <ctype.h>
+#include <time.h>                                        // Details > TIME PLAYED: local dates (2026-12-20)
 extern "C" {
 #include "nx_formats.h"
 #include "input_glyph.h"
@@ -1750,11 +1751,13 @@ float om_y(float ly) { return OM_CY - (ly + 30) * OM_S; }
 bool v_valid(int i) {
     if (i >= V_BTN0) return i < V_N;
     if (S.vtab == 0) return i < 5;
+    if (S.vtab == 2) return i < 2;                       // TIME PLAYED: previous / next week
     load_octmap(); return i < 85 && g_ost[i].ok;
 }
 void v_rect(int i, float *x0, float *y0, float *x1, float *y1) {
     if (i >= V_BTN0) { int c = i - V_BTN0; *x0 = BT_X0 + c * (BT_W + 28); *y0 = BT_Y; *x1 = *x0 + BT_W; *y1 = *y0 + BT_H; return; }
     if (S.vtab == 0) { *x0 = 64; *y0 = 92 + i * 56; *x1 = 290; *y1 = *y0 + 46; return; }
+    if (S.vtab == 2) { void pt_rect(int, float *, float *, float *, float *); pt_rect(i, x0, y0, x1, y1); return; }
     float r = i == 84 ? 20 : 14, x = om_x(g_ost[i].x), y = om_y(g_ost[i].y);
     *x0 = x - r; *y0 = y - r; *x1 = x + r; *y1 = y + r;
 }
@@ -1778,8 +1781,10 @@ int sec_reached(const Slot &s, int sc) {                 // any level or the bos
 void v_tab(int t) {                                      // switch tab; the selection goes to that tab's natural item
     const Slot &s = g_slot[S.sel];
     S.vtab = t;
+    if (t == 2) { void load_playtime(const Slot &); extern int g_ptwk; load_playtime(s); g_ptwk = 0; }
     if (S.menu_sel >= V_BTN0) return;
     if (t == 0) S.menu_sel = S.hsec;
+    else if (t == 2) S.menu_sel = 0;
     else {
         load_octmap(); S.menu_sel = 84;
         for (int r = 0; r < 84; r++) if (g_ost[r].ok && oc_open(s, r) && !s.oc_clear[r]) { S.menu_sel = r; break; }
@@ -1802,7 +1807,8 @@ void menu_choose(int i) {                                // a start button: 0 Oc
     S.menu = 0; S.start = i + 1; S.kettle = i == 2; activate();
     float a, b, c, d; v_rect(V_BTN0 + i, &a, &b, &c, &d); S.wipe_x = (a + c) / 2; S.wipe_y = (b + d) / 2;
 }
-void v_activate() { if (S.menu_sel >= V_BTN0) menu_choose(S.menu_sel - V_BTN0); }
+void pt_week_step(int i);
+void v_activate() { if (S.menu_sel >= V_BTN0) menu_choose(S.menu_sel - V_BTN0); else if (S.vtab == 2 && S.menu_sel < 2) pt_week_step(S.menu_sel); }
 void fmt_best(int fr, char *o, size_t n) {               // best time: frames at 60 per second (?)
     if (fr < 0) { snprintf(o, n, "-"); return; }
     int sec = fr / 60; snprintf(o, n, "%02d:%02d", sec / 60, sec % 60);
@@ -1846,8 +1852,8 @@ void draw_comp(const Comp &c, const char *name, Col rc, float x, float y, float 
         text(nv, bx1 + 8, ry - 10, 70, AL_L, true, 14, D2D1::ColorF(1, 1, 1, c.known[i] ? 1.0f : 0.5f));
     }
 }
-const float TAB_Y = 26, TAB_H = 40, TAB0_X = 600, TAB_W = 280;
-int tab_at(float x, float y) { if (y < TAB_Y || y > TAB_Y + TAB_H) return -1; for (int t = 0; t < 2; t++) if (x >= TAB0_X + t * (TAB_W + 14) && x < TAB0_X + t * (TAB_W + 14) + TAB_W) return t; return -1; }
+const float TAB_Y = 26, TAB_H = 40, TAB0_X = 506, TAB_W = 220;      // three tabs since 2026-12-20 (TIME PLAYED)
+int tab_at(float x, float y) { if (y < TAB_Y || y > TAB_Y + TAB_H) return -1; for (int t = 0; t < 3; t++) if (x >= TAB0_X + t * (TAB_W + 14) && x < TAB0_X + t * (TAB_W + 14) + TAB_W) return t; return -1; }
 /* HERO MODE tab: the records screen */
 void draw_hero_tab(const Slot &s) {
     for (int sc = 0; sc < 5; sc++) {                     // sectors
@@ -1999,28 +2005,138 @@ void draw_octo_tab(const Slot &s) {
     } else if (g_noln > 0) wtext("Point at a station for its name, goal and weapons.", RX, 96, RW, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
     draw_comp(comp_octo(s), "OCTO EXPANSION", PURPLE, RX - 6, 452, RW + 6);
 }
+/* 2026-12-20 (user): Details > TIME PLAYED. Time played per day and mode from saves\<name>\playtime.txt, which the game
+ * writes while it runs on that save (games/splat2/playtime.c; days before it existed rebuilt by tools/73 from the logs).
+ * Left: today, the shown week, all time. Right: the week (Monday first) as stacked bars; items 0 / 1 = previous / next week. */
+const Col TEAL = {0.17f, 0.85f, 0.83f}, GREYC = {0.55f, 0.58f, 0.64f};
+const Col PT_COL[3] = {ORANGE, PURPLE, GREYC};
+const char *const PT_NAME[3] = {"Hero Mode", "Octo Expansion", "Other"};
+struct PtDay { char date[11]; float s[3]; };
+PtDay g_ptd[1200]; int g_nptd, g_ptwk;                     // g_ptwk: weeks back from this one (0 = this week)
+void load_playtime(const Slot &s) {
+    g_nptd = 0;
+    char p[MAX_PATH]; snprintf(p, sizeof p, "saves\\%s\\playtime.txt", s.name);
+    FILE *f = fopen(p, "r"); if (!f) return;
+    char line[128], d[16], k[16]; double v;
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || sscanf(line, "%15s %15s %lf", d, k, &v) != 3 || strlen(d) != 10) continue;
+        int m = !strcmp(k, "hero") ? 0 : !strcmp(k, "octo") ? 1 : !strcmp(k, "other") ? 2 : -1; if (m < 0) continue;
+        int i = 0; while (i < g_nptd && strcmp(g_ptd[i].date, d)) i++;
+        if (i == g_nptd) { if (g_nptd >= 1200) continue; memset(&g_ptd[i], 0, sizeof g_ptd[i]); memcpy(g_ptd[i].date, d, 10); g_nptd++; }
+        g_ptd[i].s[m] += (float)v;
+    }
+    fclose(f);
+}
+float pt_secs(const char *date, int m) { for (int i = 0; i < g_nptd; i++) if (!strcmp(g_ptd[i].date, date)) return g_ptd[i].s[m]; return 0; }
+struct tm pt_day(int off) {                                // today + off days (local), normalised by mktime
+    time_t now = time(NULL); struct tm t; localtime_s(&t, &now); t.tm_mday += off; t.tm_hour = 12; t.tm_min = t.tm_sec = 0; mktime(&t); return t;
+}
+void pt_date(const struct tm &t, char *o, size_t n) { snprintf(o, n, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday); }
+void pt_fmt(float s, char *o, size_t n) {
+    int m = (int)(s / 60 + 0.5f);
+    if (s < 1) snprintf(o, n, "-"); else if (m < 1) snprintf(o, n, "under 1 min"); else if (m < 60) snprintf(o, n, "%d min", m);
+    else snprintf(o, n, "%d h %02d min", m / 60, m % 60);
+}
+int pt_monday_off() { struct tm t = pt_day(0); return -((t.tm_wday + 6) % 7) + 7 * g_ptwk; }
+void pt_rect(int i, float *x0, float *y0, float *x1, float *y1) { *x0 = i ? 1150 : 400; *y0 = 88; *x1 = *x0 + 56; *y1 = 128; }
+void pt_week_step(int i) { if (i == 0) g_ptwk--; else if (g_ptwk < 0) g_ptwk++; }
+void draw_time_tab(const Slot &s) {
+    (void)s;
+    const char *MON[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const char *WD[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    char buf[64], today[12]; pt_date(pt_day(0), today, sizeof today);
+    int mon = pt_monday_off();
+    float wk[7][3] = {}, wsum[3] = {}, all[3] = {}, tsum[3] = {};
+    char dates[7][12];
+    for (int k = 0; k < 7; k++) { pt_date(pt_day(mon + k), dates[k], sizeof dates[k]); for (int m = 0; m < 3; m++) { wk[k][m] = pt_secs(dates[k], m); wsum[m] += wk[k][m]; } }
+    for (int i = 0; i < g_nptd; i++) for (int m = 0; m < 3; m++) all[m] += g_ptd[i].s[m];
+    for (int m = 0; m < 3; m++) tsum[m] = pt_secs(today, m);
+    /* left column: today, this week, all time */
+    auto block = [&](const char *head, const float *v, float y) {
+        otext(head, 64, y, 280, AL_L, true, 22, c4(TEAL)); y += 38;
+        float tot = 0;
+        for (int m = 0; m < 3; m++) {
+            S.br->SetColor(c4(PT_COL[m])); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(74, y + 21), 7, 7), S.br);
+            text(PT_NAME[m], 90, y, 150, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.85f));
+            pt_fmt(v[m], buf, sizeof buf); text(buf, 210, y, 130, AL_R, true, 16, D2D1::ColorF(1, 1, 1, v[m] >= 1 ? 1.0f : 0.4f));
+            tot += v[m]; y += 26;
+        }
+        S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->DrawLine(D2D1::Point2F(70, y + 8), D2D1::Point2F(340, y + 8), S.br, 1);
+        text("Total", 90, y + 10, 150, AL_L, true, 16, D2D1::ColorF(1, 1, 1, 0.85f));
+        pt_fmt(tot, buf, sizeof buf); text(buf, 210, y + 10, 130, AL_R, true, 16, c4(YELLOW));
+    };
+    block("TODAY", tsum, 84);
+    block(g_ptwk == 0 ? "THIS WEEK" : g_ptwk == -1 ? "LAST WEEK" : "THAT WEEK", wsum, 252);
+    block("ALL TIME", all, 420);
+    if (!g_nptd) wtext("No time recorded for this save yet: it is counted while you play it.", 400, 300, 780, false, 18, D2D1::ColorF(1, 1, 1, 0.6f));
+    /* right: the week header with previous / next */
+    struct tm t0 = pt_day(mon), t6 = pt_day(mon + 6);
+    snprintf(buf, sizeof buf, "%s %d - %s %d, %d", MON[t0.tm_mon], t0.tm_mday, MON[t6.tm_mon], t6.tm_mday, t6.tm_year + 1900);
+    ctext(buf, 805, 108, true, 22, D2D1::ColorF(1, 1, 1, 1), true);
+    for (int i = 0; i < 2; i++) {
+        float x0, y0, x1, y1; pt_rect(i, &x0, &y0, &x1, &y1);
+        bool ok = i == 0 || g_ptwk < 0, focus = S.menu_sel == i;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), 20, 20);
+        S.br->SetColor(ok ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(1, 1, 1, 0.04f)); S.rt->FillRoundedRectangle(rr, S.br);
+        if (focus) { S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(rr, S.br, 3); }
+        ctext(i ? ">" : "<", (x0 + x1) / 2, (y0 + y1) / 2, true, 24, D2D1::ColorF(1, 1, 1, ok ? 1.0f : 0.3f));
+    }
+    /* the bars: stacked Hero (bottom), Octo, Other; scale in whole hours (15-minute steps under an hour) */
+    const float CX0 = 470, CX1 = 1200, CY0 = 160, CY1 = 520;
+    float mx = 0; for (int k = 0; k < 7; k++) { float d = wk[k][0] + wk[k][1] + wk[k][2]; if (d > mx) mx = d; }
+    float step = mx <= 3600 ? 900 : 3600, top = step * (float)((int)(mx / step) + 1); if (top < 3600) top = 3600;
+    if (top / step > 8) { step *= 2; top = step * (float)((int)(mx / step) + 1); }
+    for (float g = 0; g <= top + 1; g += step) {
+        float y = CY1 - (CY1 - CY0) * g / top;
+        S.br->SetColor(D2D1::ColorF(1, 1, 1, g == 0 ? 0.35f : 0.1f)); S.rt->DrawLine(D2D1::Point2F(CX0, y), D2D1::Point2F(CX1, y), S.br, 1);
+        if (g > 0) { int mm = (int)(g / 60); if (mm % 60) snprintf(buf, sizeof buf, "%d min", mm); else snprintf(buf, sizeof buf, "%d h", mm / 60); text(buf, CX0 - 70, y - 10, 62, AL_R, false, 13, D2D1::ColorF(1, 1, 1, 0.55f)); }
+    }
+    float slot = (CX1 - CX0) / 7, bw = slot * 0.5f;
+    for (int k = 0; k < 7; k++) {
+        float cx = CX0 + slot * (k + 0.5f), y = CY1, tot = 0;
+        bool is_today = !strcmp(dates[k], today);
+        for (int m = 0; m < 3; m++) {
+            if (wk[k][m] < 1) continue;
+            float h = (CY1 - CY0) * wk[k][m] / top; if (h < 2) h = 2;
+            S.br->SetColor(c4(PT_COL[m])); S.rt->FillRectangle(D2D1::RectF(cx - bw / 2, y - h, cx + bw / 2, y), S.br);
+            y -= h; tot += wk[k][m];
+        }
+        if (tot >= 1) { pt_fmt(tot, buf, sizeof buf); ctext(buf, cx, y - 14, true, 14, D2D1::ColorF(1, 1, 1, 0.9f)); }
+        struct tm td = pt_day(mon + k);
+        D2D1_COLOR_F lc = is_today ? c4(YELLOW) : D2D1::ColorF(1, 1, 1, 0.75f);
+        ctext(WD[k], cx, CY1 + 18, true, 16, lc);
+        snprintf(buf, sizeof buf, "%s %d", MON[td.tm_mon], td.tm_mday); ctext(buf, cx, CY1 + 38, false, 13, lc);
+        if (is_today) ctext("today", cx, CY1 + 56, false, 12, c4(YELLOW));
+    }
+    float lx = CX0; const float ly = 590;
+    for (int m = 0; m < 3; m++) {
+        S.br->SetColor(c4(PT_COL[m])); S.rt->FillRectangle(D2D1::RectF(lx, ly - 7, lx + 14, ly + 7), S.br);
+        text(PT_NAME[m], lx + 20, ly - 19, 160, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.75f)); lx += 40 + tw(PT_NAME[m], false, 14);
+    }
+    text("Other = Plaza, battles, Salmon Run, lobby, tutorial", lx + 10, ly - 17, CX1 - lx - 10, AL_L, false, 12, D2D1::ColorF(1, 1, 1, 0.45f));
+}
 void draw_menu() {
     const Slot &s = g_slot[S.sel];
     S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.7f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(VX, VY, VX + VW, VY + VH), 20, 20);
     S.br->SetColor(c4(BG, 0.98f)); S.rt->FillRoundedRectangle(rr, S.br);
-    S.br->SetColor(c4(S.vtab ? PURPLE : ORANGE)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    S.br->SetColor(c4(S.vtab == 2 ? TEAL : S.vtab ? PURPLE : ORANGE)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
     /* header: the save book, name, last played; the two tabs */
     bitmap(S.cover, VX + 50, VY + 42, 60, 60, -8);
     otext(s.title, VX + 92, VY - 2, 440, AL_L, true, 28, D2D1::ColorF(1, 1, 1, 1));
     text(s.when, VX + 94, VY + 38, 440, AL_L, false, 13, D2D1::ColorF(1, 1, 1, 0.7f));
-    const char *tn[2] = {"HERO MODE", "OCTO EXPANSION"}; const Col tc[2] = {ORANGE, PURPLE};
-    for (int t = 0; t < 2; t++) {
+    const char *tn[3] = {"HERO MODE", "OCTO EXPANSION", "TIME PLAYED"}; const Col tc[3] = {ORANGE, PURPLE, TEAL};
+    for (int t = 0; t < 3; t++) {
         float x0 = TAB0_X + t * (TAB_W + 14);
         D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, TAB_Y, x0 + TAB_W, TAB_Y + TAB_H), 20, 20);
         S.br->SetColor(S.vtab == t ? c4(tc[t]) : c4(tc[t], 0.2f)); S.rt->FillRoundedRectangle(tr, S.br);
-        Comp c = t ? comp_octo(s) : comp_hero(s);
-        if (c.beaten) ribbon(x0 + 24, TAB_Y + 18, 12, tc[t], comp_full(c), false);
-        ctext(tn[t], x0 + TAB_W / 2, TAB_Y + TAB_H / 2, true, 22, D2D1::ColorF(1, 1, 1, S.vtab == t ? 1.0f : 0.6f), true);
+        if (t < 2) { Comp c = t ? comp_octo(s) : comp_hero(s); if (c.beaten) ribbon(x0 + 18, TAB_Y + 18, 10, tc[t], comp_full(c), false); }
+        ctext(tn[t], x0 + TAB_W / 2, TAB_Y + TAB_H / 2, true, 19, D2D1::ColorF(1, 1, 1, S.vtab == t ? 1.0f : 0.6f), true);
     }
     prompt("keyboard_q", "xbox_lb", NULL, TAB0_X - 46, TAB_Y + TAB_H / 2, 38, 14, D2D1::ColorF(1, 1, 1, 0.9f));
-    prompt("keyboard_e", "xbox_rb", NULL, TAB0_X + 2 * TAB_W + 14 + 8, TAB_Y + TAB_H / 2, 38, 14, D2D1::ColorF(1, 1, 1, 0.9f));
-    if (!s.prog) otext("No game data in this save yet (progress.bin): play it once.", 80, 300, 800, AL_L, true, 22, c4(YELLOW));
+    prompt("keyboard_e", "xbox_rb", NULL, TAB0_X + 3 * TAB_W + 2 * 14 + 8, TAB_Y + TAB_H / 2, 38, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    if (S.vtab == 2) draw_time_tab(s);
+    else if (!s.prog) otext("No game data in this save yet (progress.bin): play it once.", 80, 300, 800, AL_L, true, 22, c4(YELLOW));
     else if (S.vtab == 0) draw_hero_tab(s); else draw_octo_tab(s);
     /* the start buttons */
     S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->DrawLine(D2D1::Point2F(VX + 30, BT_Y - 12), D2D1::Point2F(VX + VW - 30, BT_Y - 12), S.br, 2);
@@ -2113,7 +2229,7 @@ void poll_pad(double now) {
         if (dir && dir != pdir) v_move(dir == 3 ? -1 : dir == 4 ? 1 : 0, dir == 1 ? -1 : dir == 2 ? 1 : 0);
         pdir = dir;
         if (down & 0x1000) v_activate();
-        if (down & 0x0100) v_tab(0); else if (down & 0x0200) v_tab(1);       // LB / RB: the tabs
+        if (down & 0x0100) v_tab((S.vtab + 2) % 3); else if (down & 0x0200) v_tab((S.vtab + 1) % 3);       // LB / RB: the tabs
         if (down & (0x2000 | 0x4000)) S.menu = 0;
         prev = b; return;
     }
@@ -2185,9 +2301,8 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (w == VK_LEFT || w == 'A') v_move(-1, 0);
             else if (w == VK_RIGHT || w == 'D') v_move(1, 0);
             else if (w == VK_RETURN || w == VK_SPACE) v_activate();
-            else if (w == 'Q') v_tab(0);
-            else if (w == 'E') v_tab(1);
-            else if (w == VK_TAB) v_tab(!S.vtab);
+            else if (w == 'Q') v_tab((S.vtab + 2) % 3);
+            else if (w == 'E' || w == VK_TAB) v_tab((S.vtab + 1) % 3);
             else if (w >= '1' && w <= '3') menu_choose((int)(w - '1'));
             else if (w == VK_ESCAPE || w == 'K') S.menu = 0;
             return 0;
@@ -2216,7 +2331,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (S.panel) { S.panel = 0; return 0; }
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) mm_choose(r); return 0; }
         { float a, b2, c, d; if (S.screen == 1 && !S.menu && S.chosen_at < 0 && details_rect(S.sel, &a, &b2, &c, &d) && x >= a && x < c && y >= b2 && y < d) { kettle_start(); return 0; } }      // the card's Details button
-        if (S.menu) { int r = v_at(x, y), tb = tab_at(x, y); if (tb >= 0) v_tab(tb); else if (r >= V_BTN0) menu_choose(r - V_BTN0); else if (r >= 0) { S.menu_sel = r; if (!S.vtab) S.hsec = r; } else if (x < VX || x > VX + VW || y < VY || y > VY + VH) S.menu = 0; return 0; }
+        if (S.menu) { int r = v_at(x, y), tb = tab_at(x, y); if (tb >= 0) v_tab(tb); else if (r >= V_BTN0) menu_choose(r - V_BTN0); else if (r >= 0) { S.menu_sel = r; if (!S.vtab) S.hsec = r; if (S.vtab == 2) v_activate(); } else if (x < VX || x > VX + VW || y < VY || y > VY + VH) S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
     case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.open) { G.open = 0; return 0; }
@@ -2257,7 +2372,7 @@ int shot(const char *path) {                             // test aid: render off
         e = getenv("SPLAT_PICKER_OPT_TAB"); if (e && S.panel == 1) { opt_tab(atoi(e)); e = getenv("SPLAT_PICKER_OPT_ROW"); if (e) O.sel = atoi(e); }      // Options tab 0..2, row
         e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? atoi(e) % (g_nslot ? g_nslot : 1) : 0;
         e = getenv("SPLAT_PICKER_NAME"); if (e && g_slot[S.sel].is_new) { S.naming = 1; snprintf(S.newname, sizeof S.newname, "%s", e); }
-        e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.screen = 1; kettle_start(); int n = atoi(e); if (n >= 200) { v_tab(1); n -= 200; } if (n > 0) { S.menu_sel = n - 1; if (!S.vtab && n - 1 < 5) S.hsec = n - 1; } }      /* the visualizer open: n = item+1 (101..103 the start buttons), +200 = the Octo tab; 0 = as opened */
+        e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.screen = 1; kettle_start(); int n = atoi(e); if (n >= 300) { v_tab(2); n -= 300; } else if (n >= 200) { v_tab(1); n -= 200; } if (n > 0) { S.menu_sel = n - 1; if (!S.vtab && n - 1 < 5) S.hsec = n - 1; } }      /* the visualizer open: n = item+1 (101..103 the start buttons), +200 = the Octo tab; 0 = as opened */
         e = getenv("SPLAT_PICKER_TIME"); double tt = e ? atof(e) : 1.2;
         for (S.t = 0; S.t < tt; S.t += 1 / 60.0) update(1 / 60.0);
         draw();

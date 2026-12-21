@@ -190,6 +190,7 @@ static void reserve_probe(Ctx *c, uint64_t target) {
     uint32_t id = (uint32_t)c->x[21];
     if (g_n < 0) build_names(c);
     { void nvn_dip_area(const char *name); nvn_dip_area(scene_name(id)); }      /* the dip report names the scene each dip was in */
+    { void playtime_scene(const char *scene); playtime_scene(scene_name(id)); }      /* 2026-12-20: time played per mode (playtime.c) */
     const char *want = testing_start_scene();      /* SPLAT_SCENE, else the start scene saved in the Testing tab */
     /* the first change the boot sequence asks for (away from Boot) goes to the wanted scene instead */
     if (want && *want && !g_done && _stricmp(scene_name(id), "Boot")) {
