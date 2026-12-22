@@ -871,6 +871,8 @@ static uint64_t ww_newest(const uint8_t *p, size_t n) {
 /* Round 16 (nvn_vk_draw.c, SSBU_VK_CBKEEP): the same question for any guest range: has the CPU written a page of it since
  * the stamp the caller remembers? 0 = the memory is not write-watched. Render thread only. */
 uint64_t nvn_front_mem_newest(const void *p, size_t n) { return ww_newest(p, n); }
+/* texture safety net (nvn_vk_draw.c tex_cmp_all): does the game memory still hash to what was uploaded? 1 yes, 0 no, -1 unknown (big: sampled hash) */
+int nvn_front_tex_hash_same(const Tex *t) { const uint8_t *src = tex_source(t); if (!src || !t->uploaded || t->data_size > 65536) return -1; return mem_hash(src, t->data_size, 1) == t->hash; }
 /* 2026-11-29 (stream ring, SPLAT_RING_WW): once per batch, every heap page the CPU wrote since the last ask gets a new stamp
  * (one GetWriteWatch over the heap, looped while the list is full). Returns 0 when the heap is not watched or the list
  * overflowed 64 times (then the write state is reset and every stamp counts as new: the floor). Render thread only. */
