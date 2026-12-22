@@ -2182,6 +2182,21 @@ static BlkPend g_blk_pend[8]; static int g_nblkp;
 static LONG64 g_blk_copies;
 static uint32_t blk_dim(int texels, int lvl) { int v = texels >> lvl; if (v < 1) v = 1; return (uint32_t)(v + 3) / 4; }      /* blocks of a level */
 static uint32_t blk_chain(int texels, int lvl) { int v = (int)blk_dim(texels, 0) >> lvl; return (uint32_t)(v < 1 ? 1 : v); }      /* level size of the block image */
+/* Texture health (2026-12-21, after E081): the known ways a texture can end up showing garbage, counted all run long and
+ * reported at exit (splat_texhealth lines; tools/75_texture_audit.ps1 collects them over every recording). */
+enum { TH_CTARGET, TH_BLKLEVEL, TH_N };      /* never-uploaded textures: nvn_gl.c splat_texskip lines */
+static const char *const k_th_name[TH_N] = {"compressed texture drawn into without a block image", "block-image level outside its chain (not drawn)"};
+static volatile LONG g_th[TH_N];
+static void th_bad(int k, const Tex *t, const char *what) {
+    LONG n = InterlockedIncrement(&g_th[k]);
+    if (n <= 8) printf("splat_texhealth: BAD frame %lld: %s: %dx%d format 0x%x levels %d mem %p\n", (long long)g_rframe, what, t ? t->b.width : 0, t ? t->b.height : 0, t ? t->b.format : 0, t ? t->b.levels : 0, t ? (void *)t->mem : NULL);
+}
+void nvn_vk_texhealth_report(void) {
+    LONG tot = 0; for (int k = 0; k < TH_N; k++) tot += g_th[k];
+    printf("splat_texhealth: SUMMARY %s:", tot ? "PROBLEMS" : "clean");
+    for (int k = 0; k < TH_N; k++) printf(" %s %ld;", k_th_name[k], (long)g_th[k]);
+    printf("\n"); fflush(stdout);
+}
 static VkImageView blk_target(const TargetRef *r, VTex *vt) {
     static int on = -1; if (on < 0) on = !(getenv("SPLAT_BLKTARGET") && !atoi(getenv("SPLAT_BLKTARGET")));
     if (!on || vt->decode || vt->bw != 4 || vt->bh != 4 || (vt->bpb != 16 && vt->bpb != 8) || vt->is3d || vt->samples != 1) return VK_NULL_HANDLE;      /* E081 2026-12-21: 8-byte blocks (BC1 / BC4) too */
@@ -2199,6 +2214,7 @@ static VkImageView blk_target(const TargetRef *r, VTex *vt) {
     while (nlvl > 1 && (blk_dim(vt->w, nlvl - 1) != blk_chain(vt->w, nlvl - 1) || blk_dim(vt->h, nlvl - 1) != blk_chain(vt->h, nlvl - 1))) nlvl--;
     if (lvl < 0 || lvl >= nlvl || lay < 0 || lay >= nlay) {
         static int nl; if (nl++ < 6) printf("nvn_vk: block target layer %d level %d outside the block image (%d layers, %d levels): not drawn (E024)\n", lay, lvl, nlay, nlvl);
+        th_bad(TH_BLKLEVEL, vt->t, "a block-image level outside its chain: not drawn");
         return VK_NULL_HANDLE;
     }
     if (vt->blk && (vt->blk_fmt != f || vt->blk_nlay != nlay || vt->blk_nlvl != nlvl)) blk_free(vt);
@@ -2284,6 +2300,7 @@ static int pass_begin(void) {
         else if (!(t->b.flags & 0x50) && wb_bl_on() && g_wb_ntgt < 8 && t->b.target == 1 && t->b.levels == 1 && t->b.depth <= 1 && t->storage && t->storage <= (64u << 10)) g_wb_tgt[g_wb_ntgt++] = t;   /* E059: small block-linear target (the game may read it on the CPU) */
         {   VkImageView bv = blk_target(&RN.col[i], vt);      /* E022: a compressed texture written through an uncompressed view */
             if (bv) { ca[i].imageView = bv; ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; if (!w) { w = (int)blk_dim(vt->w, target_level(&RN.col[i])); h = (int)blk_dim(vt->h, target_level(&RN.col[i])); } continue; }
+            if (vt->bw > 1 && !vt->decode) th_bad(TH_CTARGET, t, "a compressed texture drawn into without a block image (E081 class): the draw goes to an invalid attachment");      /* texture health */
         }
         vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         ca[i].imageView = target_view(&RN.col[i], vt); ca[i].imageLayout = vt->layout;

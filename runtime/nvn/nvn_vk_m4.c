@@ -2327,6 +2327,7 @@ static void m4_report(void) {
                (long long)g_fb_fhit[0], (double)g_fb_fhit_tk[0] * q2, (long long)g_fb_fmiss[0], (double)g_fb_fmiss_tk[0] * q2, (long long)g_fb_fhit[1], (double)g_fb_fhit_tk[1] * q2, (long long)g_fb_fmiss[1], (double)g_fb_fmiss_tk[1] * q2);
     }
     if (D.has_gpl) printf("nvn_vk_gpl: mode %s; pipelines linked again with optimisation by the workers: %lld of %lld queued, %.0f ms of worker time\n", gpl_sep() ? "2 (a library per stage)" : "1 (a library per stage pair)", (long long)g_gpl_opt_n, (long long)g_gpl_opt_q, (double)g_gpl_opt_tk * 1000.0 / (double)fq.QuadPart);
+    { void nvn_vk_texhealth_report(void); nvn_vk_texhealth_report(); }      /* texture health (E081 class), nvn_vk_draw.c */
     printf("nvn_vk_skip: shader_wait = %s; draws left out because a stage or pipeline was not ready: %lld in %lld frames (stage not ready %lld, pipeline not ready %lld)\n", skip_on() ? "skip (near a fight)" : "hold (the default)", (long long)g_skip_n, (long long)g_skip_frames, (long long)g_skip_stage, (long long)g_skip_pipe);
     if (area_on()) printf("nvn_vk_prep: AREA MODE at exit: %lld game files opened, %lld containers queued by them; %lld containers prepared at their loading in this run, %lld were prepared already; stages left out (over SPLAT_PREP_BIG, first-run pass only) %lld; area jobs still pending %lld\n",
                           (long long)g_area_opens, (long long)g_area_hits, (long long)g_area_ann, (long long)g_area_skip, (long long)g_pdbg_bigskip, (long long)g_area_pending);
