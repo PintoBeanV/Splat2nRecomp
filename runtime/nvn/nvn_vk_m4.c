@@ -733,6 +733,7 @@ static void gpl_universal(void) {
 static int gpl_opt_on(void);
 static int stage_fits_universal(const VStage *v) { for (int i = 0; i < v->nsmp; i++) { unsigned b = v->smp[i].binding; if (b >= 240) b -= 240; if (b >= 80 || b % 40u >= 32) return 0; } return 1; }      /* texture units 0..31 only */
 static void area_draw_wait(void);                 /* Splat2nRecomp 2026-12-07 (below, with the area mode) */
+static int pbin_load_on(void); static VkResult pb_make(VStage *v, int isfs, VkGraphicsPipelineCreateInfo *gi, VkPipeline *lib);      /* SPLAT_PBIN_LOAD test (below) */
 /* Any thread, no lock held: the library of one stage (alone: a vertex stage that is drawn without a fragment stage). */
 static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     VkPipeline *lib = alone ? &v->lib2 : &v->lib;
@@ -776,7 +777,7 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     ri.pNext = &fbi;
     static int slog = -1; if (slog < 0) slog = getenv("SPLAT_STAGELOG") != NULL;      /* Splat2nRecomp: a start without a "done" = the stage the driver hangs on */
     if (slog) { printf("splat_stagelib: start %s spv %016llx%s\n", isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone ? " alone" : ""); fflush(stdout); }
-    VkResult r = pw_graphics(g_pcache, &gi, lib);
+    VkResult r = (!alone && pbin_load_on() && pb_make(v, isfs, &gi, lib) == VK_SUCCESS) ? VK_SUCCESS : pw_graphics(g_pcache, &gi, lib);      /* SPLAT_PBIN_LOAD test */
     if (slog) { printf("splat_stagelib: done spv %016llx (%.0f ms)\n", (unsigned long long)v->spvh, (double)(tk() - t0) * 1000.0 / (double)({ LARGE_INTEGER f_; QueryPerformanceFrequency(&f_); f_.QuadPart; })); }
     /* (2026-10-21, tester: AMD RX 6750 XT, VK_ERROR_INITIALIZATION_FAILED during the first-run preparation) tried again, then
      * without the pipeline cache; if the driver still refuses, the next start uses whole pipelines (no stage libraries):
@@ -812,7 +813,105 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
  * make the start faster? n stage libraries already made this run are made again, timed, three ways: (a) from the pipeline
  * cache (today's path: every start makes ~13.6k of them, all cache hits), (b) with no cache (only the driver's own disk
  * cache), (c) from a pipeline binary captured from them just before. One line of averages; nothing is kept or changed. */
+/* Two-run version (fair: a second creation in the same process costs the driver nothing): SPLAT_PBIN_SAVE=1 writes, at the
+ * bench frame, the binary of every stage library made so far to cache/vk/pbin_test.bin; a later start with SPLAT_PBIN_LOAD=1
+ * makes each stage library it finds there from its binary (no pipeline cache) instead of from the cache; the prewarm
+ * profile (SSBU_VK_PREWARM_PROFILE=1) then shows the stage libraries' API time of both starts. TEST ONLY. */
+typedef struct PbEnt { uint64_t spvh; int isfs; VkPipelineBinaryKeyKHR key; uint8_t *data; size_t size; struct PbEnt *next; } PbEnt;
+static PbEnt *g_pb[8192]; static volatile LONG g_pb_state; static LONG64 g_pb_used, g_pb_fail;
+static int pbin_load_on(void) { static int on = -1; if (on < 0) on = getenv("SPLAT_PBIN_LOAD") && atoi(getenv("SPLAT_PBIN_LOAD")) && D.has_pbin; return on; }
+static void pb_load(void) {
+    if (InterlockedCompareExchange(&g_pb_state, 1, 0) != 0) { while (g_pb_state != 2) Sleep(1); return; }
+    FILE *f = fopen("cache/vk/pbin_test.bin", "rb"); int n = 0; size_t bytes = 0;
+    while (f) {
+        PbEnt e; uint32_t ks; memset(&e, 0, sizeof e);
+        if (fread(&e.spvh, 8, 1, f) != 1 || fread(&e.isfs, 4, 1, f) != 1 || fread(&ks, 4, 1, f) != 1 || ks > VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR || fread(e.key.key, 1, ks, f) != ks || fread(&e.size, 8, 1, f) != 1 || !e.size || e.size > (64u << 20)) break;
+        e.key.sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR; e.key.keySize = ks;
+        PbEnt *p = malloc(sizeof *p); *p = e; p->data = malloc(e.size);
+        if (!p->data || fread(p->data, 1, e.size, f) != e.size) { free(p->data); free(p); break; }
+        unsigned h = (unsigned)(e.spvh ^ (e.spvh >> 29) ^ (uint64_t)e.isfs) & 8191; p->next = g_pb[h]; g_pb[h] = p; n++; bytes += e.size;
+    }
+    if (f) fclose(f);
+    printf("splat_pbin: %d stage binaries read from cache/vk/pbin_test.bin (%.1f MB)\n", n, bytes / 1048576.0); fflush(stdout);
+    g_pb_state = 2;
+}
+static PbEnt *pb_find(uint64_t spvh, int isfs) {
+    if (g_pb_state != 2) pb_load();
+    for (PbEnt *p = g_pb[(unsigned)(spvh ^ (spvh >> 29) ^ (uint64_t)isfs) & 8191]; p; p = p->next) if (p->spvh == spvh && p->isfs == isfs) return p;
+    return NULL;
+}
+/* stagelib_ensure, SPLAT_PBIN_LOAD: the library from its binary; VK_SUCCESS or the caller makes it the usual way */
+static VkResult pb_make(VStage *v, int isfs, VkGraphicsPipelineCreateInfo *gi, VkPipeline *lib) {
+    PbEnt *e = pb_find(v->spvh, isfs);
+    if (!e) return VK_ERROR_UNKNOWN;
+    static PFN_vkCreatePipelineBinariesKHR cpb; static PFN_vkDestroyPipelineBinaryKHR dpb;
+    if (!cpb) { dpb = (PFN_vkDestroyPipelineBinaryKHR)vkGetDeviceProcAddr(V.device, "vkDestroyPipelineBinaryKHR"); cpb = (PFN_vkCreatePipelineBinariesKHR)vkGetDeviceProcAddr(V.device, "vkCreatePipelineBinariesKHR"); }
+    VkPipelineBinaryDataKHR bd = {e->size, e->data}; VkPipelineBinaryKeysAndDataKHR kd = {1, &e->key, &bd};
+    VkPipelineBinaryCreateInfoKHR ci = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR}; ci.pKeysAndDataInfo = &kd;
+    VkPipelineBinaryKHR hb = NULL; VkPipelineBinaryHandlesInfoKHR hi = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR}; hi.pipelineBinaryCount = 1; hi.pPipelineBinaries = &hb;
+    if (cpb(V.device, &ci, NULL, &hi) != VK_SUCCESS) { InterlockedIncrement64(&g_pb_fail); return VK_ERROR_UNKNOWN; }
+    VkPipelineBinaryInfoKHR bi = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR}; bi.binaryCount = 1; bi.pPipelineBinaries = &hb; bi.pNext = gi->pNext;
+    const void *was = gi->pNext; gi->pNext = &bi;
+    VkResult r = pw_graphics(VK_NULL_HANDLE, gi, lib);
+    gi->pNext = was; dpb(V.device, hb, NULL);
+    if (r == VK_SUCCESS) InterlockedIncrement64(&g_pb_used); else { InterlockedIncrement64(&g_pb_fail); *lib = NULL; }
+    return r;
+}
+static void pbin_save_all(void) {
+    PFN_vkCreatePipelineBinariesKHR cpb = (PFN_vkCreatePipelineBinariesKHR)vkGetDeviceProcAddr(V.device, "vkCreatePipelineBinariesKHR");
+    PFN_vkGetPipelineBinaryDataKHR gpd = (PFN_vkGetPipelineBinaryDataKHR)vkGetDeviceProcAddr(V.device, "vkGetPipelineBinaryDataKHR");
+    PFN_vkDestroyPipelineBinaryKHR dpb = (PFN_vkDestroyPipelineBinaryKHR)vkGetDeviceProcAddr(V.device, "vkDestroyPipelineBinaryKHR");
+    PFN_vkReleaseCapturedPipelineDataKHR rcd = (PFN_vkReleaseCapturedPipelineDataKHR)vkGetDeviceProcAddr(V.device, "vkReleaseCapturedPipelineDataKHR");
+    FILE *f = fopen("cache/vk/pbin_test.bin", "wb"); if (!f) return;
+    int n = 0, fail = 0; size_t bytes = 0; LONG64 t0 = tk(); LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    for (int i = 0; i < 4096; i++) for (VStage *v = g_vstage[i]; v; v = v->next) {
+        if (!v->lib || v->lib_state != 2 || !v->mod || (v->stage != 0 && v->stage != 1)) continue;
+        int isfs = v->stage == 1;
+        /* the same create info as stagelib_ensure (alone = 0) */
+        VkPipelineShaderStageCreateInfo st = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = isfs ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT; st.module = v->mod; st.pName = "main";
+        VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vp.viewportCount = 1; vp.scissorCount = 1;
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT}; pv.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+        VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.polygonMode = VK_POLYGON_MODE_FILL; rs.lineWidth = 1.0f; if (D.has_pv) rs.pNext = &pv;
+        VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; ds.maxDepthBounds = 1.0f;
+        VkDynamicState dyn[32]; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = pipe_dyn_list(dyn); dy.pDynamicStates = dyn;
+        VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        VkGraphicsPipelineLibraryCreateInfoEXT gl = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+        gl.pNext = &ri; gl.flags = isfs ? VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT : VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+        VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gi.pNext = &gl; gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | (gpl_opt_on() ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT : 0); gi.stageCount = 1; gi.pStages = &st; gi.pDynamicState = &dy; gi.layout = g_ulayout;
+        if (!isfs) { gi.pViewportState = &vp; gi.pRasterizationState = &rs; }
+        if (isfs) gi.pDepthStencilState = &ds;
+        VkPipelineCreateFlags2CreateInfoKHR f2 = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
+        f2.flags = (VkPipelineCreateFlags2KHR)gi.flags | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR; f2.pNext = gi.pNext; gi.pNext = &f2;
+        VkPipeline p = NULL;
+        if (vkCreateGraphicsPipelines(V.device, NULL, 1, &gi, NULL, &p) != VK_SUCCESS) { fail++; continue; }
+        VkPipelineBinaryCreateInfoKHR ci = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR}; ci.pipeline = p;
+        VkPipelineBinaryKHR hb = NULL; VkPipelineBinaryHandlesInfoKHR hi = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+        int ok = 0;
+        if (cpb(V.device, &ci, NULL, &hi) == VK_SUCCESS && hi.pipelineBinaryCount == 1) {
+            hi.pPipelineBinaries = &hb;
+            if (cpb(V.device, &ci, NULL, &hi) == VK_SUCCESS) {
+                VkPipelineBinaryDataInfoKHR di = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR}; di.pipelineBinary = hb;
+                VkPipelineBinaryKeyKHR key = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR}; size_t sz = 0; uint8_t *data = NULL;
+                if (gpd(V.device, &di, &key, &sz, NULL) == VK_SUCCESS && sz && (data = malloc(sz)) && gpd(V.device, &di, &key, &sz, data) == VK_SUCCESS) {
+                    uint32_t ks = key.keySize; uint64_t s64 = sz;
+                    fwrite(&v->spvh, 8, 1, f); fwrite(&isfs, 4, 1, f); fwrite(&ks, 4, 1, f); fwrite(key.key, 1, ks, f); fwrite(&s64, 8, 1, f); fwrite(data, 1, sz, f);
+                    ok = 1; bytes += sz;
+                }
+                free(data); dpb(V.device, hb, NULL);
+            }
+        }
+        VkReleaseCapturedPipelineDataInfoKHR rl = {VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR}; rl.pipeline = p; rcd(V.device, &rl, NULL);
+        vkDestroyPipeline(V.device, p, NULL);
+        if (ok) n++; else fail++;
+    }
+    fclose(f);
+    printf("splat_pbin: SAVED %d stage binaries to cache/vk/pbin_test.bin (%.1f MB, failed %d) in %.1f s\n", n, bytes / 1048576.0, fail, (double)(tk() - t0) / (double)fq.QuadPart); fflush(stdout);
+}
 static void pbin_bench(int n) {
+    if (D.has_pbin && getenv("SPLAT_PBIN_SAVE") && atoi(getenv("SPLAT_PBIN_SAVE"))) { pbin_save_all(); return; }
+    if (pbin_load_on()) { printf("splat_pbin: LOAD run: %lld stage libraries made from their binary, %lld failed (made from the cache instead)\n", (long long)g_pb_used, (long long)g_pb_fail); fflush(stdout); return; }
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); double ms = 1000.0 / (double)fq.QuadPart;
     if (!D.has_pbin) { printf("splat_pbin: the device has no usable VK_KHR_pipeline_binary (+ maintenance5): nothing measured\n"); fflush(stdout); return; }
     PFN_vkCreatePipelineBinariesKHR cpb = (PFN_vkCreatePipelineBinariesKHR)vkGetDeviceProcAddr(V.device, "vkCreatePipelineBinariesKHR");

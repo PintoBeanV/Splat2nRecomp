@@ -356,10 +356,16 @@ int display_window_mode(void) { return g_full ? (g_topmost ? 2 : 1) : 0; }
 #include "loading_anim.c"                            /* U3: the loading animation until the game's first present */
 /* closing the window: a game that does not end within 4 s (an exit handler or a thread that never returns: testers saw the
  * window freeze after the X while closing the console window worked) is ended here, its log flushed first */
+static DWORD WINAPI close_exit_thread(LPVOID arg) { (void)arg; report_and_exit(0); return 0; }      /* the close button's exit, off the window thread */
 static DWORD WINAPI close_watchdog(LPVOID arg) {
+    extern volatile LONG g_shutdown_busy;      /* nvn_gl.c: the renderer's shutdown (pipeline cache write) is running */
     (void)arg;
     Sleep(4000);
-    printf("\nwindow closed but the game did not end within 4 s: ended now\n");
+    if (g_shutdown_busy) {      /* 2026-12-22: never cut the pipeline cache write (it lost a whole session's new stages) */
+        printf("\nwindow closed: the game is still saving its shader cache; waiting for it (at most 70 s)\n"); fflush(stdout);
+        for (int i = 0; i < 700 && g_shutdown_busy; i++) Sleep(100);
+    }
+    printf("\nwindow closed but the game did not end within 4 s%s: ended now\n", g_shutdown_busy ? " (the shader cache save did not finish in 70 s)" : "");
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
@@ -411,7 +417,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         { static LONG once; if (!InterlockedExchange(&once, 1)) CloseHandle(CreateThread(NULL, 0, close_watchdog, NULL, 0, NULL)); }
         printf("\nwindow closed by the user after %lld frames\n", (long long)g_frames);
         { extern volatile LONG g_display_close; InterlockedExchange(&g_display_close, 1); }      /* session 14: a hold of ours (the first-run shader preparation) ends at once */
-        if (!oe_exit_request()) report_and_exit(0);
+        /* 2026-12-22: the exit runs on a thread of its own: run here, it held the window thread, the render thread's present
+         * waited for that thread, the renderer's shutdown job was never taken and the pipeline cache was never saved
+         * (a session's newly compiled stages lost; test: close at frame 1379, "shutdown NOT finished after 63 s") */
+        if (!oe_exit_request()) CloseHandle(CreateThread(NULL, 0, close_exit_thread, NULL, 0, NULL));
         return 0;
     }
     if (m == WM_ERASEBKGND) {

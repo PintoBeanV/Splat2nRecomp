@@ -134,7 +134,7 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     /* PR #32: a lost device says what it knows (vkd_lost_report): the fault (costs nothing until a loss) and, with
      * SSBU_VK_CHECKPOINTS=1, the last commands the GPU started and finished (a marker before most commands) */
     EXT(has_fault, "VK_EXT_device_fault", fault, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
-    if (getenv("SPLAT_PBIN_BENCH")) {      /* 2026-12-22 TEST: pipeline binaries vs the pipeline cache (pbin_bench, nvn_vk_m4.c) */
+    if (getenv("SPLAT_PBIN_BENCH") || getenv("SPLAT_PBIN_LOAD")) {      /* 2026-12-22 TEST: pipeline binaries vs the pipeline cache (pbin_bench, nvn_vk_m4.c) */
         EXT(has_m5, "VK_KHR_maintenance5", m5, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR)
         EXT(has_pbin, "VK_KHR_pipeline_binary", pbin, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR) }
 #ifdef VK_KHR_portability_subset

@@ -6638,9 +6638,14 @@ void *nvn_front_hwnd(void) { return g_hwnd; }
 static void job_vk_shutdown(void *arg) { (void)arg; nvn_vk_shutdown(); }
 /* At exit (nvn_gl_report): the render thread destroys the Vulkan objects. It is given 3 s: a render thread that is held
  * in a job at that moment is left alone (the process is ending) and that is said. */
+/* 2026-12-22: set while the shutdown (and its pipeline cache write) runs: the window-close watchdog (display.c) waits for
+ * it instead of ending the process at 4 s. It cut the 1.5 GB write and every stage compiled in that session was lost
+ * (world 2 boss: 205 new stages, 35 compiled in fights, would compile again at the next start). */
+volatile LONG g_shutdown_busy;
 static void vk_shutdown_at_exit(void) {
     static Job j;
-    if (GetCurrentThreadId() == g_render_tid) { nvn_vk_shutdown(); return; }
+    g_shutdown_busy = 1;
+    if (GetCurrentThreadId() == g_render_tid) { nvn_vk_shutdown(); g_shutdown_busy = 0; return; }
     j.fn = job_vk_shutdown; j.arg = NULL; j.next = NULL; j.done = CreateEventA(NULL, FALSE, FALSE, NULL);
     EnterCriticalSection(&g_job_lock);
     if (g_job_tail) g_job_tail->next = &j; else g_job_head = &j;
@@ -6657,6 +6662,7 @@ static void vk_shutdown_at_exit(void) {
         else printf("nvn_vk: shutdown finished %.1f s after the first 3 s\n", (double)(GetTickCount64() - t0) / 1000.0);
         fflush(stdout);
     }
+    g_shutdown_busy = 0;
 }
 
 /* nvnBufferFlushMappedRange / nvnMemoryPoolFlushMappedRange (nvn_stub.c): the CPU wrote this memory. Textures stored there are read again. */
