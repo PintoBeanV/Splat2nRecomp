@@ -5828,14 +5828,40 @@ static void tt_watch_frame(void) {      /* E082 trace: level 0 of each watched t
             g_tt_last[i] = d; }
         free(g); free(c); }
 }
+/* SPLAT_TEXCMP_OTHER (2026-12-22): 1 = the normal pass also compares ASTC-decoded and 3-component textures (read back raw:
+ * read_region refuses them); 2 = ONLY those kinds, one pass (tools/76 -OnlyOther: a fast extra check). Scaled, multisample,
+ * depth and buffer textures are still counted, not compared (scaled ones are resampled: no exact copy to compare with). */
+static int g_tc_other = -1;
+static int tc_read_raw(VTex *vt, int level, int layer, int w, int h, int d, void *out) {
+    uint64_t size = (uint64_t)w * h * d * vt->bpb; if (!size) return 0;
+    VMem mem; VkBuffer buf = vbuf_new(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &mem);
+    pass_end(); cmd_begin();
+    VkImageLayout was = vt->layout; vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy c; memset(&c, 0, sizeof c);
+    c.imageSubresource.aspectMask = vt->aspect; c.imageSubresource.mipLevel = (uint32_t)level; c.imageSubresource.baseArrayLayer = vt->is3d ? 0 : (uint32_t)layer; c.imageSubresource.layerCount = 1;
+    c.imageExtent.width = (uint32_t)w; c.imageExtent.height = (uint32_t)h; c.imageExtent.depth = (uint32_t)(vt->is3d ? d : 1);
+    vkCmdCopyImageToBuffer(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
+    if (was != VK_IMAGE_LAYOUT_UNDEFINED) vt_layout(vt, was);
+    cmd_wait_all();
+    memcpy(out, mem.map, (size_t)size);
+    vkDestroyBuffer(V.device, buf, NULL); vmem_free(mem);
+    return 1;
+}
 static void tex_cmp_all(void) {
+    if (g_tc_other < 0) g_tc_other = getenv("SPLAT_TEXCMP_OTHER") ? atoi(getenv("SPLAT_TEXCMP_OTHER")) : 0;
+    long long n_kind[6] = {0}, n_kind_done[6] = {0}, n_kind_fail = 0;
     long long n_tex = 0, n_lvl = 0, n_diff = 0, n_skip_gpu = 0, n_skip_kind = 0, n_skip_mem = 0, n_pkg_moved = 0, n_dyn = 0, n_stale = 0, n_pers = 0, n_new = 0, n_reup = 0; int nl = 0; g_tc_ncur = 0;
     LONG64 t0 = tk(); LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     for (Tex *t = nvn_front_tex_first(); t; t = t->all_next) {
         VTex *vt = (VTex *)t->vk;
         if (!vt || t->dead || t->zombie || !t->uploaded || !t->mem) continue;
         if (t->gpu_written || t->dirty || vt->blk) { n_skip_gpu++; continue; }      /* GPU-made: the health checks + validation cover those */
-        if (vt->decode || vt->expand || vt->rs || vt->samples > 1 || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || t->b.target == TEX_TARGET_BUFFER) { n_skip_kind++; continue; }
+        {   int ok_other = g_tc_other && !vt->rs && vt->samples == 1 && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && t->b.target != TEX_TARGET_BUFFER && (vt->decode ? !vt->is3d : 1);
+            int other = vt->decode || vt->expand || vt->rs || vt->samples > 1 || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || t->b.target == TEX_TARGET_BUFFER;
+            if (g_tc_other == 2 && !other) continue;      /* SPLAT_TEXCMP_OTHER=2: only the kinds the normal pass leaves out */
+            if (other) { int k = vt->decode ? 0 : vt->expand ? 1 : vt->rs ? 2 : vt->samples > 1 ? 3 : vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? 4 : 5;
+                if (!ok_other || k >= 2) { n_skip_kind++; n_kind[k]++; continue; }
+                n_kind_done[k]++; } }
         TexLayout TL;
         int pitch = (t->b.flags & 0x10) || ((t->b.flags & 0x40) && t->b.stride > 0);      /* the upload's rule (nvn_gl.c tex_pitch / tex_lay) */
         if (tex_layout(&TL, t->b.target, t->b.format, (int)t->b.width, (int)t->b.height, (int)t->b.depth, (int)t->b.levels, pitch ? t->b.flags : t->b.flags & ~0x50, pitch ? (size_t)(t->b.stride > 0 ? t->b.stride : 0) : 0, t->b.has_layout && t->b.layout[0] <= 4 ? t->b.layout[0] : -1) != 0) { n_skip_kind++; continue; }
@@ -5845,28 +5871,37 @@ static void tex_cmp_all(void) {
         n_tex++; int bad = 0;
         for (int lay = 0; lay < nlay && !bad; lay++) for (int l = 0; l < nlev && !bad; l++) {
             size_t ls = TL.lvl_linear_size[l];
-            uint8_t *g = malloc(ls), *c = malloc(ls + 64);
+            int odd = vt->decode || vt->expand;      /* ASTC decoded on the CPU / 3 components made 4: compared as the upload made them */
+            size_t gs = vt->decode ? (size_t)TL.lvl_w[l] * TL.lvl_h[l] * 4 : ls;
+            uint8_t *g = malloc(odd ? ls + gs : ls), *c = malloc((vt->decode ? gs : ls / 3 * 4 + 64) + 64);
             if (!g || !c) { free(g); free(c); continue; }
             /* packaged textures are uploaded once from the data handed over at creation (b.packaged), not from the pool memory */
             const uint8_t *base = t->b.packaged ? (const uint8_t *)P(t->b.packaged) : t->mem;
             tex_deswizzle_level(&TL, l, tex_level_ptr(&TL, base, l, lay), g);
             View v; memset(&v, 0, sizeof v); v.set = 0x83; v.lvl0 = (int16_t)l; v.lay0 = (int16_t)lay;
             int rr[6] = {0, 0, 0, TL.lvl_w[l], TL.lvl_h[l], TL.is3d ? TL.lvl_d[l] : 1};
-            if (read_region(t, &v, rr, c, 0, 0)) {
+            int got = 0;
+            if (odd) {
+                got = tc_read_raw(vt, l, lay, TL.lvl_w[l], TL.lvl_h[l], TL.is3d ? TL.lvl_d[l] : 1, c);
+                if (got && vt->decode) { if (tex_decode_rgba8((int)t->b.format, g, TL.lvl_w[l], TL.lvl_h[l], g + ls) < 0) got = 0; else { memmove(g, g + ls, gs); ls = gs; } }
+                else if (got) { int cs = vt->bpb / 4; size_t n = ls / (3 * (size_t)cs); for (size_t i = 0; i < n; i++) memmove(c + i * 3 * cs, c + i * 4 * cs, 3 * (size_t)cs); }      /* the fourth component is the upload's constant */
+                if (!got) n_kind_fail++;
+            } else got = read_region(t, &v, rr, c, 0, 0) != 0;
+            if (got) {
                 n_lvl++;
                 size_t d = 0, first = 0; for (size_t i = 0; i < ls; i++) if (g[i] != c[i]) { if (!d) first = i; d++; }
                 if (d) {
                     bad = 1; n_diff++;
                     int pool_same = 0;      /* packaged: does the pool memory hold what the GPU has (the source buffer was freed / reused)? */
-                    if (t->b.packaged && (const uint8_t *)P(t->b.packaged) != t->mem) { tex_deswizzle_level(&TL, l, tex_level_ptr(&TL, t->mem, l, lay), g); pool_same = !memcmp(g, c, ls); }
+                    if (t->b.packaged && !odd && (const uint8_t *)P(t->b.packaged) != t->mem) { tex_deswizzle_level(&TL, l, tex_level_ptr(&TL, t->mem, l, lay), g); pool_same = !memcmp(g, c, ls); }
                     if (pool_same) { bad = 0; n_diff--; n_pkg_moved++; goto next_lvl; }
                     if (getenv("SPLAT_TEXCMP_REUP") && g_tc_nprev < 0) { t->dirty = 1; t->checked = 0; vt_get(t); n_reup++; }      /* test aid: upload it again now (the second pass shows whether that fixed it) */
-                    if (t->b.packaged) tex_deswizzle_level(&TL, l, tex_level_ptr(&TL, base, l, lay), g);
-                    uint64_t gh = tc_hash(g, ls), ch = tc_hash(c, ls); const char *kind = ""; int nvn_front_tex_hash_same(const Tex *); int hs_same = nvn_front_tex_hash_same(t);
+                    if (t->b.packaged && !odd) tex_deswizzle_level(&TL, l, tex_level_ptr(&TL, base, l, lay), g);
+                    uint64_t gh = tc_hash(g, ls), ch = tc_hash(c, ls); const char *kind = g_tc_other == 2 ? " [one pass: not sorted]" : ""; int nvn_front_tex_hash_same(const Tex *); int hs_same = nvn_front_tex_hash_same(t);
                     { static int ns; const TexFormat *ff = tex_format((int)t->b.format); const char *sd = getenv("SSBU_SHOT_DIR");      /* pictures of both, for a look */
-                      if (g_tc_nprev >= 0 && ns < 16 && ff && !ff->compressed && (TL.bpb == 1 || TL.bpb == 2 || TL.bpb == 4) && TL.lvl_d[l] == 1) { char pa[400]; ns++;
-                        snprintf(pa, sizeof pa, "%s/texcmp_%02d_%dx%d_f%x_game.bmp", sd ? sd : "logs", ns, TL.lvl_w[l], TL.lvl_h[l], (unsigned)t->b.format); tc_bmp(pa, g, TL.lvl_w[l], TL.lvl_h[l], TL.bpb);
-                        snprintf(pa, sizeof pa, "%s/texcmp_%02d_%dx%d_f%x_gpu.bmp", sd ? sd : "logs", ns, TL.lvl_w[l], TL.lvl_h[l], (unsigned)t->b.format); tc_bmp(pa, c, TL.lvl_w[l], TL.lvl_h[l], TL.bpb); } }
+                      int bb = vt->decode ? 4 : TL.bpb; if ((g_tc_nprev >= 0 || g_tc_other == 2) && ns < 16 && ff && (vt->decode || !ff->compressed) && !vt->expand && (bb == 1 || bb == 2 || bb == 4) && TL.lvl_d[l] == 1) { char pa[400]; ns++;
+                        snprintf(pa, sizeof pa, "%s/texcmp_%02d_%dx%d_f%x_game.bmp", sd ? sd : "logs", ns, TL.lvl_w[l], TL.lvl_h[l], (unsigned)t->b.format); tc_bmp(pa, g, TL.lvl_w[l], TL.lvl_h[l], bb);
+                        snprintf(pa, sizeof pa, "%s/texcmp_%02d_%dx%d_f%x_gpu.bmp", sd ? sd : "logs", ns, TL.lvl_w[l], TL.lvl_h[l], (unsigned)t->b.format); tc_bmp(pa, c, TL.lvl_w[l], TL.lvl_h[l], bb); } }
                     if (g_tc_ncur < 256) { g_tc_cur[g_tc_ncur].t = t; g_tc_cur[g_tc_ncur].gh = gh; g_tc_cur[g_tc_ncur].ch = ch; g_tc_ncur++; }
                     if (g_tc_nprev >= 0) {      /* second pass: what changed since the first? */
                         int k = 0; while (k < g_tc_nprev && g_tc_prev[k].t != t) k++;
@@ -5890,6 +5925,8 @@ static void tex_cmp_all(void) {
     memcpy(g_tc_prev, g_tc_cur, sizeof g_tc_prev); g_tc_nprev = g_tc_ncur;
     printf("splat_texcmp: SUMMARY frame %lld: %lld textures compared (%lld levels), %lld DIFFER; skipped: %lld drawn into by the GPU, %lld other kinds (ASTC / scaled / depth / multisample), %lld memory out of range; %lld packaged whose source buffer was reused (pool copy matches); %.0f ms\n",
            (long long)g_rframe, n_tex, n_lvl, n_diff, n_skip_gpu, n_skip_kind, n_skip_mem, n_pkg_moved, (double)(tk() - t0) * 1000.0 / (double)fq.QuadPart);
+    printf("splat_texcmp: KINDS%s: compared: ASTC decoded on the CPU %lld, 3 components made 4 %lld (read back failed %lld) | not compared: ASTC %lld, 3-component %lld, scaled (resampled) %lld, multisample %lld, depth/stencil %lld, buffer %lld\n",
+           g_tc_other == 2 ? " (only these kinds)" : g_tc_other ? "" : " (SPLAT_TEXCMP_OTHER off)", n_kind_done[0], n_kind_done[1], n_kind_fail, n_kind[0], n_kind[1], n_kind[2], n_kind[3], n_kind[4], n_kind[5]);
     fflush(stdout);
 }
 static int g_save_layer;                           /* save_off_bmp: the array layer read (E035: each layer of the ink map) */
