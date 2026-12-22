@@ -1225,8 +1225,13 @@ static void rs_upload(VTex *vt, int level, int layer, uint64_t off, uint32_t row
 /* 2026-12-16 OVERLAP step 2a: the Vulkan half of texture work. vt_put (capture) reads the texels into the ring and queues
  * the copy; the clear of a new image is queued too. up_flush (record) records them in order: at the end of vt_get2_
  * unless a caller holds g_up_defer, and always before a ring wrap (the queued copies read ring space a wrap reuses). */
+/* E082 trace (SPLAT_TEXTRACE=<w>x<h>): the textures of that size are followed from their upload (ring bytes, record, readback every frame) */
+static int g_tt_w = -1, g_tt_h; static Tex *g_tt[16]; static int g_tt_n, g_tt_last[16]; static uint64_t g_tt_off[16], g_tt_len[16], g_tt_mh[16];
+static int tt_match(const Tex *t) { if (g_tt_w < 0) { g_tt_w = 0; const char *e = getenv("SPLAT_TEXTRACE"); if (e) sscanf(e, "%dx%d", &g_tt_w, &g_tt_h); } return g_tt_w && t && (int)t->b.width == g_tt_w && (int)t->b.height == g_tt_h; }
+static uint64_t tt_hash(const uint8_t *p, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
+static void tt_watch_add(Tex *t) { for (int i = 0; i < g_tt_n; i++) if (g_tt[i] == t) return; if (g_tt_n < 16) { g_tt_last[g_tt_n] = -1; g_tt_len[g_tt_n] = 0; g_tt[g_tt_n++] = t; } }
 enum { UPQ_CLEAR, UPQ_COPY, UPQ_RS };
-typedef struct { VTex *vt; int kind, level, layer, w, h, d, ox, oy, oz; uint32_t rowlen; uint64_t off; LONG64 seq; } UpQ;      /* ox, oy, oz: write_region's offset */
+typedef struct { VTex *vt; int kind, level, layer, w, h, d, ox, oy, oz; uint32_t rowlen; uint64_t off; LONG64 seq; uint64_t tck, tn; } UpQ;      /* tck, tn: E082 trace (ring bytes checked at record) */      /* ox, oy, oz: write_region's offset */
 static UpQ *g_upq; static volatile int g_upq_n; static int g_upq_cap, g_upq_head; static __declspec(thread) int g_up_defer;
 static __declspec(thread) int g_ov_phase, g_ov_op; static __declspec(thread) LONG64 g_ov_cur;
 static void *arena_grow(void *a, int *cap, int need, size_t el);
@@ -1234,7 +1239,7 @@ static int g_seg_live;      /* MTREC: the record thread is walking a segment (th
 static LONG64 g_upq_max;
 static void up_push(int kind, VTex *vt, int level, int layer, int w, int h, int d, uint64_t off, uint32_t rowlen) {
     g_upq = arena_grow(g_upq, &g_upq_cap, g_upq_n + 1, sizeof *g_upq);
-    UpQ *u = &g_upq[g_upq_n]; u->vt = vt; InterlockedIncrement((volatile LONG *)&vt->upq); u->kind = kind; u->level = level; u->layer = layer; u->w = w; u->h = h; u->d = d; u->off = off; u->rowlen = rowlen; u->ox = u->oy = u->oz = 0; u->seq = g_ov_phase ? g_ov_cur : 0;
+    UpQ *u = &g_upq[g_upq_n]; u->vt = vt; InterlockedIncrement((volatile LONG *)&vt->upq); u->kind = kind; u->level = level; u->layer = layer; u->w = w; u->h = h; u->d = d; u->off = off; u->rowlen = rowlen; u->tck = u->tn = 0; u->ox = u->oy = u->oz = 0; u->seq = g_ov_phase ? g_ov_cur : 0;
     _ReadWriteBarrier(); g_upq_n = g_upq_n + 1;      /* (published after the entry is written: the record thread reads it) */
     if (g_upq_n > g_upq_max) g_upq_max = g_upq_n;
 }
@@ -1248,6 +1253,14 @@ static void up_flush_upto(LONG64 lim) {      /* OVERLAP 4: the queued work of th
             CKPT_OP("clear of a new image (image, w, h, levels)", vt->img, vt->w, vt->h, vt->levels);
             if (vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT) { VkClearColorValue z; memset(&z, 0, sizeof z); vkCmdClearColorImage(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &sr); }
             else { VkClearDepthStencilValue z = {0.0f, 0}; vkCmdClearDepthStencilImage(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &z, 1, &sr); }
+            /* E082 (2026-12-22): the clear must finish before the upload copy that follows it (same layout, so vt_layout adds no
+             * barrier): without this the GPU ran them overlapped and part of the clear landed after the copy (UI pictures made
+             * during loading partly black: Zapfish notice icon, comic panels, a button sheet; every level). SPLAT_CLEARBAR=0: off. */
+            {   static int cb = -1; if (cb < 0) cb = !(getenv("SPLAT_CLEARBAR") && !atoi(getenv("SPLAT_CLEARBAR")));
+                if (cb) { VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = vt->img; b.subresourceRange = sr;
+                    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+                    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b); } }
             continue;
         }
         pass_end(); cmd_begin();
@@ -1260,6 +1273,7 @@ static void up_flush_upto(LONG64 lim) {      /* OVERLAP 4: the queued work of th
         c.imageOffset.x = u->ox; c.imageOffset.y = u->oy; c.imageOffset.z = vt->is3d ? u->oz : 0;
         c.imageExtent.width = (uint32_t)u->w; c.imageExtent.height = (uint32_t)u->h; c.imageExtent.depth = (uint32_t)(vt->is3d ? u->d : 1);
         CKPT_OP("upload or copy into a texture (image, level, layer, w)", vt->img, u->level, u->layer, u->w);
+        if (u->tn) { uint64_t h2 = tt_hash((const uint8_t *)R.ring_mem.map + u->off, (size_t)u->tn); printf("splat_textrace: frame %lld: copy of %dx%d level %d RECORDED from ring +0x%llx: ring bytes %s since they were put%c", (long long)g_rframe, vt->w, vt->h, u->level, (unsigned long long)u->off, h2 == u->tck ? "unchanged" : "CHANGED", 10); }
         vkCmdCopyBufferToImage(R.cmd, R.ring, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     }
     if (g_upq_head == g_upq_n && !g_seg_live) g_upq_head = g_upq_n = 0;
@@ -1307,6 +1321,9 @@ static void vt_put(Tex *t, int level, int layer, int w, int h, int d, const void
     if (!vt->is3d && (uint32_t)layer >= (uint32_t)vt->layers) return;
     if (vt->rs && vt->is3d) return;
     up_push(vt->rs ? UPQ_RS : UPQ_COPY, vt, level, layer, w, h, d, off, row_stride && vt->bpb ? (uint32_t)(row_stride / vt->bpb) : 0);
+    if (tt_match(t)) { UpQ *u = &g_upq[g_upq_n - 1]; u->tn = size; u->tck = tt_hash((const uint8_t *)R.ring_mem.map + off, (size_t)size); size_t z = 0; for (size_t i = 0; i < size && i < 4096; i++) z += ((const uint8_t *)R.ring_mem.map)[off + i] == 0;
+        printf("splat_textrace: frame %lld: level %d put at ring +0x%llx (%zu bytes, zero bytes in the first 4 KB %zu); image block %d +0x%llx size 0x%llx; queue %d deferred %d phase %d%c", (long long)g_rframe, level, (unsigned long long)off, size, z, vt->mem.block, (unsigned long long)vt->mem.off, (unsigned long long)vt->mem.size, g_upq_n, g_up_defer, g_ov_phase, 10); tt_watch_add(t);
+        for (int i = 0; i < g_tt_n; i++) if (g_tt[i] == t && level == 0 && layer == 0) { g_tt_off[i] = off; g_tt_len[i] = size; g_tt_mh[i] = tt_hash(t->mem, t->data_size); } }
 }
 /* The image of a texture: made at first use, and holding what the guest memory holds (unless the GPU wrote it). */
 /* Session 8: textures made and read AHEAD of their first draw (tex_ahead, below), and what is still made at a draw. */
@@ -2202,7 +2219,10 @@ void nvn_vk_texhealth_report(void) {
     LONG tot = 0; for (int k = 0; k < TH_N; k++) tot += g_th[k];
     printf("splat_texhealth: SUMMARY %s:", tot ? "PROBLEMS" : "clean");
     for (int k = 0; k < TH_N; k++) printf(" %s %ld;", k_th_name[k], (long)g_th[k]);
-    printf("\n"); fflush(stdout);
+    printf("\n");
+    {   extern int nvn_vk_pa_info(long long *mixed, int *old); long long mx; int old; nvn_vk_pa_info(&mx, &old);
+        printf("splat_texhealth: render passes whose attachments differ in size: %lld (render area = the smallest%s; E082)\n", mx, old ? " - OFF by SPLAT_PASSAREA_OLD" : ""); }
+    fflush(stdout);
 }
 static VkImageView blk_target(const TargetRef *r, VTex *vt) {
     static int on = -1; if (on < 0) on = !(getenv("SPLAT_BLKTARGET") && !atoi(getenv("SPLAT_BLKTARGET")));
@@ -2279,7 +2299,14 @@ static void blk_flush(void) {
     }
     g_nblkp = 0;
 }
+/* E082 (2026-12-22): the render area is the SMALLEST attachment's size. It was the first attachment's: a smaller second
+ * colour or depth target was drawn and cleared past its edge (VUID 06079/06080), and on AMD that wrote zeros over the
+ * start of the image placed after it in memory (UI pictures uploaded during loading turned partly black). */
+#define PA_MIN(aw, ah) do { int aw_ = (aw), ah_ = (ah); if (w && (aw_ != w || ah_ != h)) g_pa_mixed++; if (!w || (aw_ < w && !g_pa_old)) w = aw_; if (!h || (ah_ < h && !g_pa_old)) h = ah_; } while (0)
+static LONG64 g_pa_mixed; static int g_pa_old = -1;      /* SPLAT_PASSAREA_OLD=1: the old rule (test aid) */
+int nvn_vk_pa_info(long long *mixed, int *old) { *mixed = (long long)g_pa_mixed; *old = g_pa_old > 0; return 0; }
 static int pass_begin(void) {
+    if (g_pa_old < 0) g_pa_old = getenv("SPLAT_PASSAREA_OLD") && atoi(getenv("SPLAT_PASSAREA_OLD"));
     VkRenderingAttachmentInfo ca[8], da;
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
     int w = 0, h = 0;
@@ -2306,12 +2333,13 @@ static int pass_begin(void) {
         if ((t->b.flags & 0x50) && wb_on() && g_wb_ntgt < 8) { if (target_level(&RN.col[i]) == 0 && t->b.depth <= 1) g_wb_tgt[g_wb_ntgt++] = t; else g_wb_skip++; }      /* E026 */
         else if (!(t->b.flags & 0x50) && wb_bl_on() && g_wb_ntgt < 8 && t->b.target == 1 && t->b.levels == 1 && t->b.depth <= 1 && t->storage && t->storage <= (64u << 10)) g_wb_tgt[g_wb_ntgt++] = t;   /* E059: small block-linear target (the game may read it on the CPU) */
         {   VkImageView bv = blk_target(&RN.col[i], vt);      /* E022: a compressed texture written through an uncompressed view */
-            if (bv) { ca[i].imageView = bv; ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; if (!w) { w = (int)blk_dim(vt->w, target_level(&RN.col[i])); h = (int)blk_dim(vt->h, target_level(&RN.col[i])); } continue; }
+            if (bv) { ca[i].imageView = bv; ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; PA_MIN((int)blk_dim(vt->w, target_level(&RN.col[i])), (int)blk_dim(vt->h, target_level(&RN.col[i]))); continue; }
             if (vt->bw > 1 && !vt->decode) th_bad(TH_CTARGET, t, "a compressed texture drawn into without a block image (E081 class): the draw goes to an invalid attachment");      /* texture health */
         }
         vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         ca[i].imageView = target_view(&RN.col[i], vt); ca[i].imageLayout = vt->layout;
-        if (!w) { w = lvl_(vt->w, target_level(&RN.col[i])); h = lvl_(vt->h, target_level(&RN.col[i])); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
+        if (!w && vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; }
+        PA_MIN(lvl_(vt->w, target_level(&RN.col[i])), lvl_(vt->h, target_level(&RN.col[i])));
     }
     if (nvn_front_tex_alive(RN.depth.tex)) {
         VTex *vt = vt_get(RN.depth.tex);
@@ -2324,7 +2352,8 @@ static int pass_begin(void) {
             da.imageView = target_view(&RN.depth, vt); da.imageLayout = vt->layout;
             if (vt->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
             if (vt->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &da;
-            if (!w) { w = lvl_(vt->w, target_level(&RN.depth)); h = lvl_(vt->h, target_level(&RN.depth)); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
+            if (!w && vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; }
+            PA_MIN(lvl_(vt->w, target_level(&RN.depth)), lvl_(vt->h, target_level(&RN.depth)));
         }
     }
     if (!w) return 0;
@@ -5787,6 +5816,18 @@ static void tc_bmp(const char *path, const uint8_t *px, int w, int h, int bpb) {
     for (int y = h - 1; y >= 0; y--) { for (int x = 0; x < w; x++) { const uint8_t *q = px + ((size_t)y * w + x) * bpb; uint8_t r = q[0], g = bpb >= 2 ? q[1] : q[0], b = bpb >= 3 ? q[2] : bpb == 2 ? 0 : q[0]; rb[x * 3] = b; rb[x * 3 + 1] = g; rb[x * 3 + 2] = r; } fwrite(rb, 1, row, f); }
     free(rb); fclose(f);
 }
+static void tt_watch_frame(void) {      /* E082 trace: level 0 of each watched texture against its guest memory, a line when the count changes */
+    for (int i = 0; i < g_tt_n; i++) { Tex *t = g_tt[i]; VTex *vt = (VTex *)t->vk; TexLayout TL;
+        if (!vt || t->dead || !t->mem || t->gpu_written || tex_layout(&TL, t->b.target, t->b.format, (int)t->b.width, (int)t->b.height, 1, 1, t->b.flags & ~0x50, 0, t->b.has_layout && t->b.layout[0] <= 4 ? t->b.layout[0] : -1)) continue;
+        size_t ls = TL.lvl_linear_size[0]; uint8_t *g = malloc(ls), *c = malloc(ls + 64); if (!g || !c) { free(g); free(c); continue; }
+        tex_deswizzle_level(&TL, 0, t->mem, g); View v; memset(&v, 0, sizeof v); v.set = 0x83; int rr[6] = {0, 0, 0, TL.lvl_w[0], TL.lvl_h[0], 1};
+        if (read_region(t, &v, rr, c, 0, 0)) { int d = 0; size_t first = 0, z = 0; for (size_t k = 0; k < ls; k++) { if (g[k] != c[k]) { if (!d) first = k; d++; } z += c[k] == 0; }
+            if (d != g_tt_last[i]) printf("splat_textrace: frame %lld: watched %dx%d mem %p (image block %d +0x%llx): %d of %zu bytes differ from memory (first at %zu), zero bytes on the GPU %zu%c", (long long)g_rframe, t->b.width, t->b.height, (void *)t->mem, vt->mem.block, (unsigned long long)vt->mem.off, d, ls, first, z, 10);
+            if (d != g_tt_last[i] && g_tt_len[i] == ls) { const uint8_t *rg = (const uint8_t *)R.ring_mem.map + g_tt_off[i]; int dr = 0, dm = 0; for (size_t k = 0; k < ls; k++) { dr += rg[k] != c[k]; dm += rg[k] != g[k]; }
+                printf("splat_textrace:   GPU vs the bytes put in the ring: %d differ; ring vs memory now: %d differ; guest memory %s since the upload%c", dr, dm, tt_hash(t->mem, t->data_size) == g_tt_mh[i] ? "UNCHANGED" : "CHANGED", 10); }
+            g_tt_last[i] = d; }
+        free(g); free(c); }
+}
 static void tex_cmp_all(void) {
     long long n_tex = 0, n_lvl = 0, n_diff = 0, n_skip_gpu = 0, n_skip_kind = 0, n_skip_mem = 0, n_pkg_moved = 0, n_dyn = 0, n_stale = 0, n_pers = 0, n_new = 0, n_reup = 0; int nl = 0; g_tc_ncur = 0;
     LONG64 t0 = tk(); LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
@@ -6889,6 +6930,7 @@ swap: ;
         static long long tc_at = -2;      /* texture safety net: SPLAT_TEXCMP_AT=<frame> (tex_cmp_all) */
         if (tc_at == -2) tc_at = getenv("SPLAT_TEXCMP_AT") ? atoll(getenv("SPLAT_TEXCMP_AT")) : -1;
         if (tc_at > 0 && (g_rframe == tc_at || g_rframe == tc_at + 300)) tex_cmp_all();      /* twice, 5 s apart: sorts timing from real */
+        if (g_tt_n && g_rframe < 600) tt_watch_frame();
     }
     vk_drop_due();
     {   /* Round 17: a present job that took long, in parts (default: 4 ms and more, at most 400 lines a run;
