@@ -56,10 +56,11 @@ static struct {
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3;
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl;
     VkPhysicalDeviceFaultFeaturesEXT fault;
+    VkPhysicalDeviceMaintenance5FeaturesKHR m5; VkPhysicalDevicePipelineBinaryFeaturesKHR pbin; int has_m5, has_pbin;      /* test only (SPLAT_PBIN_BENCH) */
 #ifdef VK_KHR_portability_subset
     VkPhysicalDevicePortabilitySubsetFeaturesKHR port; int has_port;
 #endif
-    const char *exts[16]; uint32_t next;
+    const char *exts[24]; uint32_t next;
     int has_vids, has_cbc, has_pv, has_iu8, has_plr, has_vad, has_push, has_eds3, debug;
     int has_gpl, ext_gpl, ext_so, has_fault, has_ckpt;
     VkPhysicalDeviceMemoryProperties mp;
@@ -133,6 +134,9 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     /* PR #32: a lost device says what it knows (vkd_lost_report): the fault (costs nothing until a loss) and, with
      * SSBU_VK_CHECKPOINTS=1, the last commands the GPU started and finished (a marker before most commands) */
     EXT(has_fault, "VK_EXT_device_fault", fault, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
+    if (getenv("SPLAT_PBIN_BENCH")) {      /* 2026-12-22 TEST: pipeline binaries vs the pipeline cache (pbin_bench, nvn_vk_m4.c) */
+        EXT(has_m5, "VK_KHR_maintenance5", m5, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR)
+        EXT(has_pbin, "VK_KHR_pipeline_binary", pbin, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR) }
 #ifdef VK_KHR_portability_subset
     /* macOS (MoltenVK): a device that lists VK_KHR_portability_subset must have it enabled; its features (all the
      * supported ones enabled, as for the others) say what Metal cannot do. MAC4: the drawing code respects them. */
@@ -143,6 +147,7 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     if (has_name(dext, ndext, "VK_KHR_push_descriptor") && !(getenv("SSBU_VK_PUSH") && !atoi(getenv("SSBU_VK_PUSH")))) { D.has_push = 1; D.exts[D.next++] = "VK_KHR_push_descriptor"; }
     vkGetPhysicalDeviceFeatures2(V.gpu, &D.f2);                    /* every supported feature of these structures is enabled */
     D.has_fault = D.has_fault && D.fault.deviceFault; D.fault.deviceFaultVendorBinary = VK_FALSE;
+    D.has_pbin = D.has_pbin && D.has_m5 && D.pbin.pipelineBinaries && D.m5.maintenance5;
     /* Splat2nRecomp (2026-11-27, perf): robust buffer / image access add a bounds check to every shader read (costly on AMD);
      * emulators leave them off. SSBU_VK_ROBUST=0 turns both off (the game's host sets the default). */
     if (getenv("SSBU_VK_ROBUST") && !atoi(getenv("SSBU_VK_ROBUST"))) {
@@ -6968,6 +6973,8 @@ swap: ;
         if (tc_at == -2) tc_at = getenv("SPLAT_TEXCMP_AT") ? atoll(getenv("SPLAT_TEXCMP_AT")) : -1;
         if (tc_at > 0 && (g_rframe == tc_at || g_rframe == tc_at + 300)) tex_cmp_all();      /* twice, 5 s apart: sorts timing from real */
         if (g_tt_n && g_rframe < 600) tt_watch_frame();
+        { static long long pb_at = -2; if (pb_at == -2) pb_at = getenv("SPLAT_PBIN_BENCH") ? (getenv("SPLAT_PBIN_BENCH_AT") ? atoll(getenv("SPLAT_PBIN_BENCH_AT")) : 900) : -1;
+          if (pb_at > 0 && g_rframe == pb_at) pbin_bench(atoi(getenv("SPLAT_PBIN_BENCH"))); }
     }
     vk_drop_due();
     {   /* Round 17: a present job that took long, in parts (default: 4 ms and more, at most 400 lines a run;

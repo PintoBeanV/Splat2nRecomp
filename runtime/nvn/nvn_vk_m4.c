@@ -808,6 +808,90 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     } else { InterlockedIncrement64(&g_gpl_made); InterlockedAdd64(&g_gpl_made_tk, dt); }
     return *lib;
 }
+/* 2026-12-22 TEST (SPLAT_PBIN_BENCH=<n>, at render frame SPLAT_PBIN_BENCH_AT, default 900): would VK_KHR_pipeline_binary
+ * make the start faster? n stage libraries already made this run are made again, timed, three ways: (a) from the pipeline
+ * cache (today's path: every start makes ~13.6k of them, all cache hits), (b) with no cache (only the driver's own disk
+ * cache), (c) from a pipeline binary captured from them just before. One line of averages; nothing is kept or changed. */
+static void pbin_bench(int n) {
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); double ms = 1000.0 / (double)fq.QuadPart;
+    if (!D.has_pbin) { printf("splat_pbin: the device has no usable VK_KHR_pipeline_binary (+ maintenance5): nothing measured\n"); fflush(stdout); return; }
+    PFN_vkCreatePipelineBinariesKHR cpb = (PFN_vkCreatePipelineBinariesKHR)vkGetDeviceProcAddr(V.device, "vkCreatePipelineBinariesKHR");
+    PFN_vkGetPipelineBinaryDataKHR gpd = (PFN_vkGetPipelineBinaryDataKHR)vkGetDeviceProcAddr(V.device, "vkGetPipelineBinaryDataKHR");
+    PFN_vkDestroyPipelineBinaryKHR dpb = (PFN_vkDestroyPipelineBinaryKHR)vkGetDeviceProcAddr(V.device, "vkDestroyPipelineBinaryKHR");
+    PFN_vkReleaseCapturedPipelineDataKHR rcd = (PFN_vkReleaseCapturedPipelineDataKHR)vkGetDeviceProcAddr(V.device, "vkReleaseCapturedPipelineDataKHR");
+    if (!cpb || !gpd || !dpb || !rcd) { printf("splat_pbin: entry points missing\n"); return; }
+    if (n <= 0) n = 500;
+    VStage **list = calloc((size_t)n, sizeof *list); int m = 0;
+    EnterCriticalSection(&g_sh_lock);
+    for (int i = 0; i < 4096 && m < n; i++) for (VStage *v = g_vstage[i]; v && m < n; v = v->next) if (v->lib && v->lib_state == 2 && v->mod && (v->stage == 0 || v->stage == 1)) list[m++] = v;
+    LeaveCriticalSection(&g_sh_lock);
+    typedef struct { uint8_t *data; size_t size; VkPipelineBinaryKeyKHR key; int ok; } Bin;
+    Bin *bins = calloc((size_t)m, sizeof *bins);
+    LONG64 ta = 0, tb = 0, tc = 0, tcap = 0; int fail_a = 0, fail_b = 0, fail_cap = 0, fail_c = 0; size_t bytes = 0;
+    for (int pass = 0; pass < 4; pass++) for (int k = 0; k < m; k++) {      /* 0 cache, 1 no cache, 2 capture, 3 from binary */
+        VStage *v = list[k]; int isfs = v->stage == 1;
+        VkPipelineShaderStageCreateInfo st = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = isfs ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT; st.module = v->mod; st.pName = "main";
+        VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vp.viewportCount = 1; vp.scissorCount = 1;
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT}; pv.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+        VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.polygonMode = VK_POLYGON_MODE_FILL; rs.lineWidth = 1.0f; if (D.has_pv) rs.pNext = &pv;
+        VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; ds.maxDepthBounds = 1.0f;
+        VkDynamicState dyn[32]; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = pipe_dyn_list(dyn); dy.pDynamicStates = dyn;
+        VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        VkGraphicsPipelineLibraryCreateInfoEXT gl = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+        gl.pNext = &ri; gl.flags = isfs ? VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT : VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+        VkPipelineCreateFlags2CreateInfoKHR f2 = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
+        VkPipelineBinaryInfoKHR bi = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR};
+        VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gi.pNext = &gl; gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | (gpl_opt_on() ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT : 0); gi.stageCount = 1; gi.pStages = &st; gi.pDynamicState = &dy; gi.layout = g_ulayout;
+        if (!isfs) { gi.pViewportState = &vp; gi.pRasterizationState = &rs; }
+        if (isfs) gi.pDepthStencilState = &ds;
+        VkPipelineBinaryKHR hb[4]; uint32_t nb = 0;
+        if (pass == 2) { f2.flags = (VkPipelineCreateFlags2KHR)gi.flags | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR; f2.pNext = gi.pNext; gi.pNext = &f2; }
+        if (pass == 3) {
+            if (!bins[k].ok) continue;
+            VkPipelineBinaryDataKHR bd = {bins[k].size, bins[k].data};
+            VkPipelineBinaryKeysAndDataKHR kd = {1, &bins[k].key, &bd};
+            VkPipelineBinaryCreateInfoKHR ci = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR}; ci.pKeysAndDataInfo = &kd;
+            VkPipelineBinaryHandlesInfoKHR hi = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR}; hi.pipelineBinaryCount = 1; hi.pPipelineBinaries = hb;
+            LONG64 t0 = tk();
+            if (cpb(V.device, &ci, NULL, &hi) != VK_SUCCESS) { fail_c++; continue; }
+            nb = 1; bi.binaryCount = 1; bi.pPipelineBinaries = hb; bi.pNext = gi.pNext; gi.pNext = &bi;
+            VkPipeline p = NULL; VkResult r = vkCreateGraphicsPipelines(V.device, NULL, 1, &gi, NULL, &p);
+            tc += tk() - t0;
+            if (r != VK_SUCCESS) fail_c++;
+            if (p) vkDestroyPipeline(V.device, p, NULL);
+            for (uint32_t q = 0; q < nb; q++) dpb(V.device, hb[q], NULL);
+            continue;
+        }
+        VkPipeline p = NULL; LONG64 t0 = tk();
+        VkResult r = vkCreateGraphicsPipelines(V.device, pass == 0 ? g_pcache : NULL, 1, &gi, NULL, &p);
+        LONG64 dt = tk() - t0;
+        if (pass == 0) { ta += dt; if (r) fail_a++; } else if (pass == 1) { tb += dt; if (r) fail_b++; } else tcap += dt;
+        if (pass == 2 && r == VK_SUCCESS) {      /* the binary of this library, kept in memory for pass 3 */
+            VkPipelineBinaryCreateInfoKHR ci = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR}; ci.pipeline = p;
+            VkPipelineBinaryHandlesInfoKHR hi = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+            if (cpb(V.device, &ci, NULL, &hi) == VK_SUCCESS && hi.pipelineBinaryCount == 1) {
+                hi.pPipelineBinaries = hb; cpb(V.device, &ci, NULL, &hi);
+                VkPipelineBinaryDataInfoKHR di = {VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR}; di.pipelineBinary = hb[0];
+                bins[k].key.sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR; size_t sz = 0;
+                if (gpd(V.device, &di, &bins[k].key, &sz, NULL) == VK_SUCCESS && sz && (bins[k].data = malloc(sz)) && gpd(V.device, &di, &bins[k].key, &sz, bins[k].data) == VK_SUCCESS) { bins[k].size = sz; bins[k].ok = 1; bytes += sz; }
+                dpb(V.device, hb[0], NULL);
+            }
+            if (!bins[k].ok) fail_cap++;
+            VkReleaseCapturedPipelineDataInfoKHR rl = {VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR}; rl.pipeline = p; rcd(V.device, &rl, NULL);
+        } else if (pass == 2) fail_cap++;
+        if (p) vkDestroyPipeline(V.device, p, NULL);
+    }
+    int nc = 0; for (int k = 0; k < m; k++) nc += bins[k].ok;
+    printf("splat_pbin: %d stage libraries made again: (a) from the pipeline cache %.3f ms each (failed %d) | (b) no cache, the driver's own disk cache only %.3f ms each (failed %d) | "
+           "(c) from a pipeline binary %.3f ms each (%d binaries, failed %d; %.1f KB each) | capture %.3f ms each (failed %d) | 13.6k at start: (a) %.1f s, (c) %.1f s of worker time\n",
+           m, m ? ta * ms / m : 0, fail_a, m ? tb * ms / m : 0, fail_b, nc ? tc * ms / nc : 0, nc, fail_c, nc ? bytes / 1024.0 / nc : 0, m ? tcap * ms / m : 0, fail_cap,
+           m ? ta * ms / m * 13.6 : 0, nc ? tc * ms / nc * 13.6 : 0);
+    fflush(stdout);
+    for (int k = 0; k < m; k++) free(bins[k].data);
+    free(bins); free(list);
+}
 static void gpl_destroy(void) {
     for (int i = 0; i < 4096; i++) for (VStage *v = g_vstage[i]; v; v = v->next) { if (v->lib) { vkDestroyPipeline(V.device, v->lib, NULL); v->lib = NULL; } if (v->lib2) { vkDestroyPipeline(V.device, v->lib2, NULL); v->lib2 = NULL; } }
     if (g_ulayout) { vkDestroyPipelineLayout(V.device, g_ulayout, NULL); vkDestroyDescriptorSetLayout(V.device, g_udl[0], NULL); vkDestroyDescriptorSetLayout(V.device, g_udl[1], NULL); g_ulayout = NULL; }
