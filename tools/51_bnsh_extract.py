@@ -61,6 +61,13 @@ for src in SRC:
             nfiles += 1
             cur_top = os.path.relpath(p, src).replace('\\', '/')      # as the game opens it, after its mount ("content:/Model/X.szs")
             with open(p, 'rb') as fp: walk(fp.read(), os.path.relpath(p, ROOT).replace('\\', '/'))
+# 2026-12-23: the containers built into the game's executable (ui2d_BuildinShader_Nvn_Binary, font_BuildinShader_Nvn_Binary):
+# drawn from the first frame on; not in any romfs file, so a first-time build never made them (tools/79). They count as
+# common (first-start list); their sources.txt line names main.elf, which the game never opens (harmless).
+elf = os.path.join(ROOT, 'dump', 'elf', 'main.elf')
+if os.path.exists(elf):
+    cur_top = 'main.elf'
+    with open(elf, 'rb') as fp: scan(fp.read(), 'dump/elf/main.elf')
 
 def count(blob):
     """Variations and stage codes of one container, read as nvn_vk_m4.c cont_walk reads it (offsets not relocated)."""

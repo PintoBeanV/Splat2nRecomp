@@ -2966,6 +2966,7 @@ static void used_add(uint64_t hb) {
 }
 static int g_walk_filter, g_walk_bfile;            /* the builder thread only (no game runs in that process): 1 drawn variations only, 2 the others; the jobs' bfile */
 static volatile LONG g_bld_left[PREP_MAX_FILES], g_bld_q[2], g_bld_d[2];      /* jobs of a file not done; jobs queued / done (small, giant) */
+static FILE *g_hbdump;                             /* SPLAT_HB_INDEX: the index walk writes "file stage hb variation" lines */
 static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t obase) {
     uint64_t end = base + size, blk = base + (g32(base + 0x14) >> 16), voff[3] = {0, 8, 0x10}, soff[6] = {8, 0x10, 0x18, 0x20, 0x28, 0x30};
     *njobs = 0;
@@ -3026,6 +3027,7 @@ static int cont_walk(uint64_t base, uint64_t size, int tag, int *njobs, uint64_t
         if (tag == -3) {                           /* session 10: the index only (which code belongs to which container file) */
             uint64_t hk[3] = {0, 0, 0};
             for (int i = 0; i < 3; i++) if (has[i]) { hk[i] = ssrc_hb(&s[i]); if (i < 2 && (!g_pix_lo || (uint64_t)(uintptr_t)s[i].code < g_pix_lo)) g_pix_lo = (uint64_t)(uintptr_t)s[i].code; }
+            if (g_hbdump) for (int i = 0; i < 3; i++) if (has[i]) fprintf(g_hbdump, "%s %d %016llx %d\n", g_prep_file[g_pix_cur].name, s[i].stage, (unsigned long long)hk[i], v);      /* SPLAT_HB_INDEX (2026-12-23): every stage code of the store, to compare with what play compiled */
             pix_add(fnv(0xcbf29ce484222325ULL, hk, sizeof hk), g_pix_cur);      /* the key is the VARIATION (all its stages): single stage codes are shared by many containers (first attempt, run s10n3: one program announced a container, whose variations announced others: 40 files in four frames) */
             (*njobs)++;
             continue;
@@ -3841,6 +3843,7 @@ static DWORD WINAPI prep_main(void *arg) {
     snprintf(g_prep_dir, sizeof g_prep_dir, "%s", dir);
     if (!area_on()) {   /* the index: every stage code of every file -> its file (hashing only); area mode goes by file opens instead (sources.txt) and needs no index */
         LONG64 ti = tk();
+        if (getenv("SPLAT_HB_INDEX")) g_hbdump = fopen(getenv("SPLAT_HB_INDEX"), "wb");
         long long bytes = 0;
         for (int i = 0; i < g_prep_nfiles && !g_m4_quit; i++) {
             snprintf(path, sizeof path, "%s/%s", dir, g_prep_file[i].name);
@@ -3867,6 +3870,7 @@ static DWORD WINAPI prep_main(void *arg) {
         }
         for (int i = 0; i < g_prep_keep && i < PREP_MAX_FILES; i++) g_pix_announced[i] = 1;      /* made into memory by this thread anyway */
         g_pix_ready = 1;
+        if (g_hbdump) { fclose(g_hbdump); g_hbdump = NULL; printf("splat_hbindex: written to %s\n", getenv("SPLAT_HB_INDEX")); }
         printf("nvn_vk_prep: index of the game's containers ready %.1f s after the start of the preparation (frame %lld): %d files, %lld MB, %lld (variation, file) entries, %lld of them a variation that another file holds too\n", (double)(tk() - ti) / (double)fq.QuadPart, (long long)nvn_front_frame_next(), g_prep_nfiles, bytes >> 20, (long long)g_pix_n, (long long)g_pix_shared);
         fflush(stdout);
     }
