@@ -195,6 +195,28 @@ uint64_t hostfn_address(const char *name, ImportFn fn) {
 
 /* ---------------------------------------------------------------- imports */
 static ImportFn *g_handlers;
+/* E087 (2026-12-23, crash after Hero level 14): host_import called through g_handlers[strcmp] and jumped to a non-canonical
+ * address: something overwrote that heap array (a stray write into the host heap; writer unknown). The handlers are now
+ * dispatched from g_hmaster, a VirtualAlloc'd table that is read-only except inside register_imports. g_handlers stays
+ * where it was, with the same contents, as a TRIPWIRE: host_import compares its entry with the master's and, the first
+ * times one differs, logs what was written (stdout "splat_impguard: E087") and repairs it, so play goes on. */
+static ImportFn *g_hmaster;
+static size_t g_hsize;
+long long nvn_front_frame_next(void);
+static volatile LONG g_hguard_n;
+static void import_guard_report(int sym, ImportFn bad) {
+    LONG n = InterlockedIncrement(&g_hguard_n);
+    if (n <= 8) {
+        int lo = sym, hi = sym, total = 0;
+        for (int i = 0; i < dyn_sym_count; i++) if (g_handlers[i] != g_hmaster[i]) { total++; if (i < lo) lo = i; if (i > hi) hi = i; }
+        char line[600]; int k = snprintf(line, sizeof line, "splat_impguard: E087: import table entry %d (%s) at %p was overwritten with %016llx (frame %lld); %d entries differ (%d..%d); words around it:",
+                                         sym, dyn_syms[sym].name, (void *)&g_handlers[sym], (unsigned long long)(uintptr_t)bad, (long long)nvn_front_frame_next(), total, lo, hi);
+        for (int i = sym - 4; i <= sym + 4 && k < (int)sizeof line - 20; i++) if (i >= 0 && i < dyn_sym_count) k += snprintf(line + k, sizeof line - (size_t)k, " %016llx", (unsigned long long)(uintptr_t)g_handlers[i]);
+        printf("%s\n", line); fflush(stdout);
+        rt_warn("impguard", "%s", line);
+        for (int i = 0; i < dyn_sym_count; i++) g_handlers[i] = g_hmaster[i];      /* repaired: the next change is reported again */
+    }
+}
 static volatile LONG64 *g_import_calls;
 static uint64_t *g_import_first_from;
 #define RING 64
@@ -202,12 +224,18 @@ static struct { int sym; uint64_t from; } g_ring[RING];
 static volatile LONG g_ring_pos;
 
 void register_imports(const ImportDef *defs, int count) {
+    static SRWLOCK lk = SRWLOCK_INIT;
+    DWORD old;
+    AcquireSRWLockExclusive(&lk);
+    VirtualProtect(g_hmaster, g_hsize, PAGE_READWRITE, &old);
     for (int k = 0; k < count; k++) {
         int found = 0;
         for (int i = 0; i < dyn_sym_count; i++)
-            if (!dyn_syms[i].defined && !strcmp(dyn_syms[i].name, defs[k].name)) { g_handlers[i] = defs[k].fn; found = 1; }
+            if (!dyn_syms[i].defined && !strcmp(dyn_syms[i].name, defs[k].name)) { g_hmaster[i] = g_handlers[i] = defs[k].fn; found = 1; }
         if (!found) rt_log("rt", "handler for %s: main does not import it", defs[k].name);
     }
+    VirtualProtect(g_hmaster, g_hsize, PAGE_READONLY, &old);
+    ReleaseSRWLockExclusive(&lk);
 }
 /* Data imports (variables the SDK would export) resolve to a zeroed IMPORT_SLOT-byte placeholder; this returns it so a
  * handler can give the variable its value. NULL when the game does not import that name. */
@@ -231,7 +259,8 @@ void host_import(Ctx *c, int sym) {
     LONG64 n = InterlockedIncrement64(&g_import_calls[sym]);
     LONG p = InterlockedIncrement(&g_ring_pos) % RING;
     g_ring[p].sym = sym; g_ring[p].from = from;
-    ImportFn fn = g_handlers[sym];
+    ImportFn fn = g_hmaster[sym];
+    if (g_handlers[sym] != fn) import_guard_report(sym, g_handlers[sym]);      /* E087 tripwire */
     if (n == 1) {
         g_import_first_from[sym] = from;
         EnterCriticalSection(&g_log_lock);
@@ -474,6 +503,10 @@ static void write_crash(const char *what, uint64_t addr, const CONTEXT *hc) {
             fprintf(f, "\n");
         }
         if (!g) fprintf(f, "host rip %llx is outside the lifted code (CRT/OS/host: an inline memory access or an import handler)\n", (unsigned long long)hc->Rip);
+        fprintf(f, "host regs: rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx rsp=%llx\n           r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx\n",      /* E087: the bad call target was in r12 and not shown */
+                (unsigned long long)hc->Rax, (unsigned long long)hc->Rbx, (unsigned long long)hc->Rcx, (unsigned long long)hc->Rdx, (unsigned long long)hc->Rsi, (unsigned long long)hc->Rdi, (unsigned long long)hc->Rbp, (unsigned long long)hc->Rsp,
+                (unsigned long long)hc->R8, (unsigned long long)hc->R9, (unsigned long long)hc->R10, (unsigned long long)hc->R11, (unsigned long long)hc->R12, (unsigned long long)hc->R13, (unsigned long long)hc->R14, (unsigned long long)hc->R15);
+        fflush(f);
     }
     /* SPLAT_PEEK=addr,off1,off2,...:len (hex addr): p = addr; for each off: p = [p] + off; dump len bytes at p.
      * The same chain as tools/15_gdb_probe.py --chain, for comparing a structure with the Ryujinx run. */
@@ -739,7 +772,10 @@ void runtime_init(const RtConfig *cfg) {
     g_summary = open_log("summary.log");
     g_implog = open_log("imports.log");
     SetUnhandledExceptionFilter(crash_filter);
-    g_handlers = calloc((size_t)dyn_sym_count, sizeof *g_handlers);
+    g_handlers = calloc((size_t)dyn_sym_count, sizeof *g_handlers);      /* E087: now only the tripwire (see host_import) */
+    g_hsize = ((size_t)dyn_sym_count * sizeof *g_hmaster + 0xFFFF) & ~(size_t)0xFFFF;
+    g_hmaster = VirtualAlloc(NULL, g_hsize, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    if (!g_hmaster) { fprintf(stderr, "no memory for the import table\n"); ExitProcess(1); }
     g_import_calls = calloc((size_t)dyn_sym_count, sizeof *g_import_calls);
     g_import_first_from = calloc((size_t)dyn_sym_count, sizeof *g_import_first_from);
     g_by_host = malloc((size_t)fn_table_count * sizeof *g_by_host);
