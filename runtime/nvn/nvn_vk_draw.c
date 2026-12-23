@@ -2165,7 +2165,7 @@ static void piperec_append(const PKey *k, VStage *vs, VStage *fs, int compute) {
     r.magic = PIPEREC_MAGIC; r.compute = (uint32_t)compute; r.vs_h = vs->h; r.fs_h = fs ? fs->h : 0;
     if (k) { r.k = *k; r.k.vs = r.k.fs = 0; }
     CreateDirectoryA("cache", NULL); CreateDirectoryA("cache/vk", NULL);
-    FILE *fp = fopen("cache/vk/pipes.bin", "ab");
+    FILE *fp = fopen(vkc_file("pipes.bin"), "ab");
     if (fp) { fwrite(&r, 1, sizeof r, fp); fclose(fp); }
 }
 static Pipe *pipe_get(const PKey *k, VStage *vs, VStage *fs) {
@@ -7082,7 +7082,7 @@ static void prewarm_start(void) {
     {   /* the driver's pipeline cache, ours on disk: keyed by GPU and driver version (the driver checks its own header too) */
         VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         void *data = NULL;
-        snprintf(g_pcache_path, sizeof g_pcache_path, "cache/vk/pipelines_%04x_%04x_%08x.bin", (unsigned)V.props.vendorID, (unsigned)V.props.deviceID, (unsigned)V.props.driverVersion);
+        snprintf(g_pcache_path, sizeof g_pcache_path, "%s/pipelines_%04x_%04x_%08x.bin", vkc_dir(),      /* 2026-12-22: with the records (SSBU_VK_CACHE), not always cache/vk */ (unsigned)V.props.vendorID, (unsigned)V.props.deviceID, (unsigned)V.props.driverVersion);
         FILE *fp = fopen(g_pcache_path, "rb");
         if (fp) { fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET); if (n > 0 && (data = malloc((size_t)n)) && fread(data, 1, (size_t)n, fp) == (size_t)n) { ci.initialDataSize = (size_t)n; ci.pInitialData = data; } fclose(fp); }
         if (vkCreatePipelineCache(V.device, &ci, NULL, &g_pcache) != VK_SUCCESS) { ci.initialDataSize = 0; ci.pInitialData = NULL; VKC(vkCreatePipelineCache(V.device, &ci, NULL, &g_pcache)); }
@@ -7090,7 +7090,7 @@ static void prewarm_start(void) {
         free(data);
     }
     if (getenv("SSBU_VK_PREWARM") && !atoi(getenv("SSBU_VK_PREWARM"))) { printf("nvn_vk: SSBU_VK_PREWARM=0: no pipeline is made ahead\n"); return; }
-    FILE *fp = fopen("cache/vk/pipes.bin", "rb");
+    FILE *fp = fopen(vkc_file("pipes.bin"), "rb");
     if (!fp) { printf("nvn_vk: no ../cache/vk/pipes.bin: a first run on this PC, every pipeline is made at the draw that first needs it\n"); return; }
     fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
     g_pw_rec = malloc((size_t)n + 1);

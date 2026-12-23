@@ -922,11 +922,12 @@ static void pbin_save_all(void) {
  * (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT): the stages the builder translated but whose library a
  * draw would still have to compile. List: logs/play/stage_audit.txt (spv, stage, bytes, in cache 1/0); tools/77 reads it.
  * The run ends when the audit is done. Same create info as stagelib_ensure (alone = 0). */
-typedef struct { char (*name)[24]; int n; volatile LONG next, hit, miss, bad, other, slow, fill, filled; long fill_max; volatile LONG64 bytes_miss; FILE *out; SRWLOCK lk; } AuditJob;
+typedef struct { char (*name)[24]; int n; volatile LONG next, hit, miss, bad, other, slow, fill, filled; long fill_max, fill_min; volatile int32_t *stop; volatile LONG64 bytes_miss; FILE *out; SRWLOCK lk; } AuditJob;
 static DWORD WINAPI audit_worker(LPVOID p) {
     AuditJob *a = p; char path[160];
     for (;;) {
         LONG i = InterlockedIncrement(&a->next) - 1; if (i >= a->n || a->slow) return 0;      /* slow: the driver compiled despite the flag: stop */
+        if (a->stop && *a->stop == SB_STOP) return 0;      /* the builder's check pass: Stop in the launcher */
         /* a record of the current translator (stage/<s>_<vh>.st) whose stage gets a library (fits the universal layout),
          * not every file in spv/ (that folder keeps translations of older translator versions too) */
         {   int s = a->name[i][0] - '0'; uint64_t vh = strtoull(a->name[i] + 2, NULL, 16); StageRec r;
@@ -968,7 +969,7 @@ static DWORD WINAPI audit_worker(LPVOID p) {
         if (lib) { vkDestroyPipeline(V.device, lib, NULL); lib = NULL; }
         /* SPLAT_STAGE_AUDIT_FILL=<n>[,<max SPIR-V bytes>]: up to n missing ones are made now (compiled into the cache; the run
          * saves it at its end with SSBU_VK_PCSAVE=always) */
-        if (r == VK_PIPELINE_COMPILE_REQUIRED && n <= a->fill_max && InterlockedDecrement(&a->fill) >= 0) {
+        if (r == VK_PIPELINE_COMPILE_REQUIRED && n <= a->fill_max && n > a->fill_min && InterlockedDecrement(&a->fill) >= 0) {
             gi.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
             if (vkCreateGraphicsPipelines(V.device, g_pcache, 1, &gi, NULL, &lib) == VK_SUCCESS) { InterlockedIncrement(&a->filled); vkDestroyPipeline(V.device, lib, NULL); }
         }
@@ -980,6 +981,8 @@ static DWORD WINAPI audit_worker(LPVOID p) {
         ReleaseSRWLockExclusive(&a->lk);
     }
 }
+/* the shader builder's check pass sets these (bld_check_pass); a test run takes them from the SPLAT_STAGE_AUDIT_* variables */
+static struct { int set, threads; long fill, fill_min, fill_max; volatile int32_t *stop; const char *out; LONG filled, miss; } g_au;
 static void stage_audit(void) {
     if (!D.f13.pipelineCreationCacheControl) { printf("splat_audit: the device has no pipelineCreationCacheControl: cannot ask the cache without compiling; nothing done\n"); fflush(stdout); return; }
     char pat[160]; snprintf(pat, sizeof pat, "%s/stage/*.st", vkc_dir());
@@ -988,15 +991,17 @@ static void stage_audit(void) {
     int cap = 0;
     if (h != INVALID_HANDLE_VALUE) { do { if (strlen(fd.cFileName) != 21) continue; if (a.n == cap) { cap = cap ? cap * 2 : 65536; a.name = realloc(a.name, (size_t)cap * sizeof *a.name); } memcpy(a.name[a.n], fd.cFileName, 22); a.n++; } while (FindNextFileA(h, &fd)); FindClose(h); }
     {   const char *e = getenv("SPLAT_STAGE_AUDIT_FILL"); a.fill = e ? atol(e) : 0; a.fill_max = e && strchr(e, ',') ? atol(strchr(e, ',') + 1) : 1L << 30; }
-    a.out = fopen("logs/play/stage_audit.txt", "w");
+    if (g_au.set) { a.fill = g_au.fill; a.fill_min = g_au.fill_min; a.fill_max = g_au.fill_max; a.stop = g_au.stop; }
+    a.out = fopen(g_au.set && g_au.out ? g_au.out : "logs/play/stage_audit.txt", "w");
     if (!a.out || !a.n) { printf("splat_audit: no spv files or no output file\n"); fflush(stdout); free(a.name); if (a.out) fclose(a.out); return; }
     fprintf(a.out, "# spv stage bytes in_cache (1 yes, 0 no: a draw would compile it, -1 error)\n");
     printf("splat_audit: asking the pipeline cache about the %d stage records of the current translator (nothing is compiled)...\n", a.n); fflush(stdout);
     LONG64 t0 = tk(); LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-    HANDLE th[16]; int nt = getenv("SPLAT_STAGE_AUDIT_THREADS") ? atoi(getenv("SPLAT_STAGE_AUDIT_THREADS")) : 12; if (nt < 1) nt = 1; if (nt > 16) nt = 16;      /* fewer for large fills (memory) */
+    HANDLE th[16]; int nt = g_au.set ? g_au.threads : getenv("SPLAT_STAGE_AUDIT_THREADS") ? atoi(getenv("SPLAT_STAGE_AUDIT_THREADS")) : 12; if (nt < 1) nt = 1; if (nt > 16) nt = 16;      /* fewer for large fills (memory) */
     for (int i = 0; i < nt; i++) th[i] = CreateThread(NULL, 0, audit_worker, &a, 0, NULL);
     WaitForMultipleObjects(nt, th, TRUE, INFINITE);
     for (int i = 0; i < nt; i++) CloseHandle(th[i]);
+    g_au.filled = a.filled; g_au.miss = a.miss;
     fclose(a.out); free(a.name);
     {   /* SPLAT_STAGE_AUDIT_VERIFY=<n>: the n smallest "NOT" stages made the normal way (no fail flag), with the driver's
          * creation feedback: a HIT there = the fail-flag lookup is not to be trusted on this driver */
@@ -3716,6 +3721,29 @@ static void bld_main(const char *dir) {
     if (stop) { bld_status(SB_SAVING, "Stopping"); Sleep(1500); }      /* the small jobs being made end (a large one goes on in the driver: dropped) */
     bld_check_fin();
     bld_save(stop ? "stop" : "all done");
+    if (!stop && !g_bld_restart && !(getenv("SPLAT_BLD_CHECK") && !atoi(getenv("SPLAT_BLD_CHECK")))) {
+        /* 2026-12-22 (E085): the CHECK PASS. Every stage record whose library is not in the pipeline cache is compiled now.
+         * A record is written before its library is compiled, and a container counts as finished once listed; a run that
+         * ends before the next cache save (a crash, a kill, a memory restart, a game window closed while saving: E084)
+         * left records without their library, and nothing made them again: 41k of 55k on the developer's PC. Asked of the
+         * driver without compiling (FAIL_ON_PIPELINE_COMPILE_REQUIRED, ~35 s for 18k records); small ones 8 at a time,
+         * large ones 2 at a time (memory). Stop in the launcher ends it; the cache is saved after each part. */
+        static const struct { long lo, hi; int threads; const char *what; } part[2] = {{0, 128L << 10, 8, "Checking every shader is in the cache"}, {128L << 10, 1L << 30, 2, "Checking every shader is in the cache (large ones)"}};
+        LONG64 tc = tk();
+        long filled = 0, left = 0;
+        for (int k = 0; k < 2 && g_sb->cmd != SB_STOP; k++) {
+            bld_status(SB_WORKING, part[k].what);
+            memset(&g_au, 0, sizeof g_au);
+            g_au.set = 1; g_au.threads = part[k].threads; g_au.fill = 1L << 30; g_au.fill_min = part[k].lo; g_au.fill_max = part[k].hi; g_au.stop = &g_sb->cmd; g_au.out = vkc_file("stage_check.txt");
+            stage_audit();
+            filled += g_au.filled; if (k == 0) left = g_au.miss;
+            printf("nvn_vk_bld: check pass, part %d: %ld missing stage libraries compiled\n", k + 1, (long)g_au.filled); fflush(stdout);
+            if (g_au.filled) bld_save(k ? "check pass, large" : "check pass");
+        }
+        printf("nvn_vk_bld: CHECK PASS in %.0f s: %ld stage libraries were missing from the cache, %ld compiled now%s\n", bld_secs(tc), left, filled, g_sb->cmd == SB_STOP ? " (stopped: the rest next time)" : "");
+        fflush(stdout);
+        if (g_sb->cmd == SB_STOP) stop = 1;
+    }
     if (!stop) remove(vkc_file("bld_bigpar.txt"));  /* E-BLD2: a finished build goes back to the full giant count */
     bld_status(SB_DONE, g_bld_restart ? "Restarting (memory)" : stop ? "Stopped; it goes on from here next time" : "All chosen shaders are ready");
     printf("nvn_vk_bld: %s after %.0f s: %ld jobs done of %ld queued, %lld stage variants made (%lld vertex layout versions asked for, E056)\n", stop ? "STOPPED" : "FINISHED", bld_secs(g_bld_t_work), (long)(g_bld_d[0] + g_bld_d[1]), (long)(g_bld_q[0] + g_bld_q[1]), (long long)g_prep_stages, (long long)g_vl_made);
