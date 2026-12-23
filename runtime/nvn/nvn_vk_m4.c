@@ -982,7 +982,8 @@ static DWORD WINAPI audit_worker(LPVOID p) {
     }
 }
 /* the shader builder's check pass sets these (bld_check_pass); a test run takes them from the SPLAT_STAGE_AUDIT_* variables */
-static struct { int set, threads; long fill, fill_min, fill_max; volatile int32_t *stop; const char *out; LONG filled, miss; } g_au;
+static struct { int set, threads; long fill, fill_min, fill_max; volatile int32_t *stop; const char *out; LONG filled, miss;
+                void (*progress)(long done, long total, long missing, long filled, double secs); } g_au;      /* progress: every second (the launcher's panel) */
 static void stage_audit(void) {
     if (!D.f13.pipelineCreationCacheControl) { printf("splat_audit: the device has no pipelineCreationCacheControl: cannot ask the cache without compiling; nothing done\n"); fflush(stdout); return; }
     char pat[160]; snprintf(pat, sizeof pat, "%s/stage/*.st", vkc_dir());
@@ -999,7 +1000,8 @@ static void stage_audit(void) {
     LONG64 t0 = tk(); LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     HANDLE th[16]; int nt = g_au.set ? g_au.threads : getenv("SPLAT_STAGE_AUDIT_THREADS") ? atoi(getenv("SPLAT_STAGE_AUDIT_THREADS")) : 12; if (nt < 1) nt = 1; if (nt > 16) nt = 16;      /* fewer for large fills (memory) */
     for (int i = 0; i < nt; i++) th[i] = CreateThread(NULL, 0, audit_worker, &a, 0, NULL);
-    WaitForMultipleObjects(nt, th, TRUE, INFINITE);
+    while (WaitForMultipleObjects(nt, th, TRUE, 1000) == WAIT_TIMEOUT)
+        if (g_au.set && g_au.progress) g_au.progress(a.next < a.n ? a.next : a.n, a.n, a.miss, a.filled, (double)(tk() - t0) / (double)fq.QuadPart);
     for (int i = 0; i < nt; i++) CloseHandle(th[i]);
     g_au.filled = a.filled; g_au.miss = a.miss;
     fclose(a.out); free(a.name);
@@ -3612,6 +3614,14 @@ static int bld_poll(LONG64 *last_save) {
     if (tk() - *last_save > 300 * fq.QuadPart && (any || g_pc_dirty - g_pc_dirty_saved >= 32)) { bld_save("every 5 minutes"); *last_save = tk(); }
     return 0;
 }
+static int g_chk_part;
+static void bld_check_progress(long done, long total, long missing, long filled, double secs) {      /* the check pass, every second */
+    char ln[160];
+    snprintf(ln, sizeof ln, "Checking every shader is in the cache%s: %ld of %ld checked, %ld missing, %ld compiled", g_chk_part ? " (large ones)" : "", done, total, missing, filled);
+    if (done > 50 && done < total) g_sb->eta_s = (int32_t)(secs / (double)done * (double)(total - done));
+    bld_status(SB_WORKING, ln);
+    static double last; if (secs - last >= 30 || secs < last) { last = secs; printf("nvn_vk_bld: %s (%.0f s)\n", ln, secs); fflush(stdout); }
+}
 static void bld_main(const char *dir) {
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     const char *nm = getenv("SPLAT_BLD_SHM");
@@ -3734,7 +3744,7 @@ static void bld_main(const char *dir) {
         for (int k = 0; k < 2 && g_sb->cmd != SB_STOP; k++) {
             bld_status(SB_WORKING, part[k].what);
             memset(&g_au, 0, sizeof g_au);
-            g_au.set = 1; g_au.threads = part[k].threads; g_au.fill = 1L << 30; g_au.fill_min = part[k].lo; g_au.fill_max = part[k].hi; g_au.stop = &g_sb->cmd; g_au.out = vkc_file("stage_check.txt");
+            g_au.set = 1; g_au.threads = part[k].threads; g_au.fill = 1L << 30; g_au.fill_min = part[k].lo; g_au.fill_max = part[k].hi; g_au.stop = &g_sb->cmd; g_au.out = vkc_file("stage_check.txt"); g_au.progress = bld_check_progress; g_chk_part = k;
             stage_audit();
             filled += g_au.filled; if (k == 0) left = g_au.miss;
             printf("nvn_vk_bld: check pass, part %d: %ld missing stage libraries compiled\n", k + 1, (long)g_au.filled); fflush(stdout);
