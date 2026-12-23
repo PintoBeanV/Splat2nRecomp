@@ -986,6 +986,8 @@ static struct { int set, threads; long fill, fill_min, fill_max; volatile int32_
                 void (*progress)(long done, long total, long missing, long filled, double secs); } g_au;      /* progress: every second (the launcher's panel) */
 static void stage_audit(void) {
     if (!D.f13.pipelineCreationCacheControl) { printf("splat_audit: the device has no pipelineCreationCacheControl: cannot ask the cache without compiling; nothing done\n"); fflush(stdout); return; }
+    gpl_universal();      /* 2026-12-22: the shared layout; a builder with nothing left to make reached the check pass before any stage library made it (g_ulayout NULL: every lookup missed, nothing compiled) */
+    if (!g_ulayout) { printf("splat_audit: no shared pipeline layout: nothing done\n"); fflush(stdout); return; }
     char pat[160]; snprintf(pat, sizeof pat, "%s/stage/*.st", vkc_dir());
     WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
     AuditJob a; memset(&a, 0, sizeof a); InitializeSRWLock(&a.lk);
@@ -3621,6 +3623,8 @@ static void bld_check_progress(long done, long total, long missing, long filled,
     if (done > 50 && done < total) g_sb->eta_s = (int32_t)(secs / (double)done * (double)(total - done));
     bld_status(SB_WORKING, ln);
     static double last; if (secs - last >= 30 || secs < last) { last = secs; printf("nvn_vk_bld: %s (%.0f s)\n", ln, secs); fflush(stdout); }
+    static double lsave; if (secs < lsave) lsave = 0;
+    if (secs - lsave >= 300 && filled) { lsave = secs; bld_save("check pass, every 5 minutes"); }      /* a crash loses at most 5 minutes (the workers go on; the cache is thread-safe) */
 }
 static void bld_main(const char *dir) {
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
