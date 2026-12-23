@@ -186,6 +186,7 @@ int main(int argc, char **argv) {
     { void splat2_diag_models_init(void); splat2_diag_models_init(); }   /* SPLAT_MODELDUMP=1 (test only, diag_models.c) */
     { void splat2_scene_jump_init(void); splat2_scene_jump_init(); }
     { void splat2_heap_fast_init(void); splat2_heap_fast_init(); }
+    { void splat2_e087_watch_init(void); splat2_e087_watch_init(); }      /* E087 hunt (e087_watch.c, off unless SPLAT_E087_WATCH=1) */
     { void splat2_lookup_fast_init(void); splat2_lookup_fast_init(); }      /* a name lookup by list, native (lookup_fast.c, hub perf) */      /* the heap search behind every free, native (heap_fast.c, hub perf) */
     { void splat2_load_hold_init(void); splat2_load_hold_init(); }      /* the game's own loading screen kept while textures / shader jobs are pending (load_hold.c) */
     { void splat2_yaz0_fast_init(void); splat2_yaz0_fast_init(); }      /* native Yaz0 decoder: loads (yaz0_fast.c) */

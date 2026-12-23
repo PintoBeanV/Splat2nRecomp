@@ -106,9 +106,28 @@ static uint64_t g_oh_par[ONEHIT_MAX]; static int g_oh_n, g_oh_hooks; static long
 static SRWLOCK g_oh_lock = SRWLOCK_INIT;
 static long long g_oh_frames, g_oh_scan_at = -1; static uint64_t g_oh_player;
 static int oh_image(uint64_t a) { return a >= 0x7100000000ull && a < 0x7104000000ull; }
+/* E089 (2026-12-23): replay mission_19 crashed in a sead list erase: the heap search had matched a FREED mLife param whose
+ * bytes were still there, inside memory another object owned by then; its "+44 value" was the high half of that object's
+ * list-node pointer (0x2eb, read as a life of 747), set to 1 -> pointer 0x1_xxxxxxxx. Every param is checked first: the int
+ * param class (getter, vtable slot 27, = 0x710002ab6c) and still linked into its owner's list. */
+#define MLIFE_GETTER 0x710002ab6cull
+static int oh_is_int_param(uint64_t par) {
+    /* + a LIVE param: still in its owner's list (0x7101971d58 adds it: first param at owner+48, next at +24, owner at +32).
+     * The heap search also met freed params whose bytes were left in memory that another object owns now (E089:
+     * the mission_19 crash, a list node 0x20 bytes past such a leftover). Guarded: a leftover's pointers may be garbage. */
+    __try {
+        uint64_t vt = *(volatile uint64_t *)(uintptr_t)par;
+        if (!oh_image(vt) || *(volatile uint64_t *)(uintptr_t)(vt + 216) != MLIFE_GETTER) return 0;
+        uint64_t owner = *(volatile uint64_t *)(uintptr_t)(par + 32);
+        if (owner < 0x10000) return 0;
+        uint64_t p = *(volatile uint64_t *)(uintptr_t)(owner + 48);
+        for (int k = 0; p && k < 4096; k++) { if (p == par) return 1; p = *(volatile uint64_t *)(uintptr_t)(p + 24); }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return 0;
+}
 /* an mLife param: its value -> 1, and kept in the list (re-applied every player update) */
 static void oh_note(uint64_t par) {
-    if (*(volatile uint64_t *)(uintptr_t)(par + 16) != MLIFE_NAME) return;
+    if (*(volatile uint64_t *)(uintptr_t)(par + 16) != MLIFE_NAME || !oh_is_int_param(par)) return;
     volatile int32_t *v = (volatile int32_t *)(uintptr_t)(par + MLIFE_VALUE);
     if (*v > 1) { *v = 1; g_oh_set++; }
     AcquireSRWLockExclusive(&g_oh_lock);
@@ -124,7 +143,7 @@ static int oh_scan_region(uint64_t p, uint64_t end) {
         for (uint64_t q = ((p + 7) & ~7ull) + 16; q + 32 <= end; q += 8) {
             if (*(const uint64_t *)(uintptr_t)q != MLIFE_NAME) continue;
             uint64_t par = q - 16;
-            if (!oh_image(*(const uint64_t *)(uintptr_t)par) || !*(const uint64_t *)(uintptr_t)(par + 32)) continue;
+            if (!oh_image(*(const uint64_t *)(uintptr_t)par) || !*(const uint64_t *)(uintptr_t)(par + 32) || !oh_is_int_param(par)) continue;
             int32_t life = *(const int32_t *)(uintptr_t)(par + MLIFE_VALUE);
             if (life < 1 || life > 1000000) continue;
             oh_note(par); hits++;
@@ -164,7 +183,13 @@ static int onehit_hook(void) {
     return n;
 }
 static void onehit_tick(uint64_t pl) {
-    if (pl != g_oh_player) { g_oh_player = pl; g_oh_frames = 0; g_oh_scan_at = 2; }      /* new scene: search soon */
+    if (pl != g_oh_player) {      /* new scene: search soon */
+        g_oh_player = pl; g_oh_frames = 0; g_oh_scan_at = 2;
+        /* E089: the last scene's params were freed with it and their memory may hold other objects now (a stale entry still
+         * read as an int mLife param: its leftover bytes were not overwritten): the list starts again; the loader hooks and
+         * the search fill it for this scene */
+        AcquireSRWLockExclusive(&g_oh_lock); g_oh_n = 0; ReleaseSRWLockExclusive(&g_oh_lock);
+    }
     g_oh_frames++;
     if (g_oh_frames == g_oh_scan_at) {      /* once, while the scene fades in (a second search 3 s in was a 0.3-1.2 s hitch in perf runs) */
         /* 2026-12-10 perf pass: the search took 0.4 s of the game thread at every scene (hub replay dips of 440-460 ms,
@@ -176,7 +201,7 @@ static void onehit_tick(uint64_t pl) {
     AcquireSRWLockExclusive(&g_oh_lock);
     for (int i = 0; i < g_oh_n; i++) {
         uint64_t par = g_oh_par[i];
-        if (*(volatile uint64_t *)(uintptr_t)(par + 16) != MLIFE_NAME) { g_oh_par[i--] = g_oh_par[--g_oh_n]; continue; }      /* freed */
+        if (*(volatile uint64_t *)(uintptr_t)(par + 16) != MLIFE_NAME || !oh_is_int_param(par)) { g_oh_par[i--] = g_oh_par[--g_oh_n]; continue; }      /* freed (or reused by another class) */
         volatile int32_t *v = (volatile int32_t *)(uintptr_t)(par + MLIFE_VALUE);
         if (*v > 1) { *v = 1; g_oh_set++; }
     }
