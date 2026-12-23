@@ -203,6 +203,7 @@ static ImportFn *g_handlers;
 static ImportFn *g_hmaster;
 static size_t g_hsize;
 long long nvn_front_frame_next(void);
+const char *rt_log_dir(void) { return g_cfg.log_dir && g_cfg.log_dir[0] ? g_cfg.log_dir : "logs/play"; }      /* the run's log folder (nvn: stagemiss.txt) */
 static volatile LONG g_hguard_n;
 static void import_guard_report(int sym, ImportFn bad) {
     LONG n = InterlockedIncrement(&g_hguard_n);

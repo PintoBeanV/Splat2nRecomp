@@ -800,7 +800,7 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
              * thread of each, for tools/77 (which shaders the shader builder missed, and why) */
             static FILE *mf; static LONG mf_tried; static SRWLOCK mf_lock = SRWLOCK_INIT;
             AcquireSRWLockExclusive(&mf_lock);
-            if (!mf && !InterlockedExchange(&mf_tried, 1)) { mf = fopen("logs/play/stagemiss.txt", "w"); if (mf) fprintf(mf, "# frame scene fight render_thread stage spv alone ms hb key0 key1 key2 key3 fo dep in_attr from_rec\n"); }
+            if (!mf && !InterlockedExchange(&mf_tried, 1)) { { char mp[300]; extern const char *rt_log_dir(void); snprintf(mp, sizeof mp, "%s/stagemiss.txt", rt_log_dir()); mf = fopen(mp, "w"); }      /* 2026-12-23: the run's own log folder (the shader builder's compiles had overwritten the game's file) */ if (mf) fprintf(mf, "# frame scene fight render_thread stage spv alone ms hb key0 key1 key2 key3 fo dep in_attr from_rec\n"); }
             if (mf) { fprintf(mf, "%lld %s %d %d %s %016llx %d %.0f %016llx %08x %08x %08x %08x %x %x %x %d\n", (long long)g_rframe, g_dip_area ? g_dip_area : "?", g_in_fight ? 1 : 0, rt_side() ? 1 : 0, isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone, (double)fb_all.duration / 1e6, (unsigned long long)v->hb, v->key[0], v->key[1], v->key[2], v->key[3], v->fo, v->dep, v->in_attr, v->from_rec); fflush(mf); }
             ReleaseSRWLockExclusive(&mf_lock);
         }
