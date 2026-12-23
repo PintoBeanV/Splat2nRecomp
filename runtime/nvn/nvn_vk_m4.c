@@ -796,6 +796,14 @@ static VkPipeline stagelib_ensure(VStage *v, int alone, int *how) {
     LONG64 dt = tk() - t0;
     fb_note(0, &fb_all, dt);
     if ((fb_all.flags & 1) && !(fb_all.flags & 2)) {      /* 2026-11-27: every stage the driver compiles (not in its cache), to compare runs */
+        {   /* 2026-12-22: logs/play/stagemiss.txt, EVERY such stage (stdout keeps only 200): the scene, frame, fight and
+             * thread of each, for tools/77 (which shaders the shader builder missed, and why) */
+            static FILE *mf; static LONG mf_tried; static SRWLOCK mf_lock = SRWLOCK_INIT;
+            AcquireSRWLockExclusive(&mf_lock);
+            if (!mf && !InterlockedExchange(&mf_tried, 1)) { mf = fopen("logs/play/stagemiss.txt", "w"); if (mf) fprintf(mf, "# frame scene fight render_thread stage spv alone ms hb key0 key1 key2 key3 fo dep in_attr from_rec\n"); }
+            if (mf) { fprintf(mf, "%lld %s %d %d %s %016llx %d %.0f %016llx %08x %08x %08x %08x %x %x %x %d\n", (long long)g_rframe, g_dip_area ? g_dip_area : "?", g_in_fight ? 1 : 0, rt_side() ? 1 : 0, isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone, (double)fb_all.duration / 1e6, (unsigned long long)v->hb, v->key[0], v->key[1], v->key[2], v->key[3], v->fo, v->dep, v->in_attr, v->from_rec); fflush(mf); }
+            ReleaseSRWLockExclusive(&mf_lock);
+        }
         static LONG nmiss; if (InterlockedIncrement(&nmiss) <= 200) printf("splat_stagemiss: %s spv %016llx%s compiled by the driver in %.0f ms (hb %016llx key %08x %08x %08x %08x fo %x dep %x in_attr %x from_rec %d)\n", isfs ? "fragment" : "vertex", (unsigned long long)v->spvh, alone ? " alone" : "", (double)fb_all.duration / 1e6, (unsigned long long)v->hb, v->key[0], v->key[1], v->key[2], v->key[3], v->fo, v->dep, v->in_attr, v->from_rec);
     }
     EnterCriticalSection(&g_sh_lock);
@@ -908,6 +916,142 @@ static void pbin_save_all(void) {
     }
     fclose(f);
     printf("splat_pbin: SAVED %d stage binaries to cache/vk/pbin_test.bin (%.1f MB, failed %d) in %.1f s\n", n, bytes / 1048576.0, fail, (double)(tk() - t0) / (double)fq.QuadPart); fflush(stdout);
+}
+/* 2026-12-22, shader builder audit: SPLAT_STAGE_AUDIT=1 (at frame SPLAT_STAGE_AUDIT_AT, default 300) asks the pipeline
+ * cache, for EVERY translated stage in <cache>/spv, whether its stage library is there, without compiling anything
+ * (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT): the stages the builder translated but whose library a
+ * draw would still have to compile. List: logs/play/stage_audit.txt (spv, stage, bytes, in cache 1/0); tools/77 reads it.
+ * The run ends when the audit is done. Same create info as stagelib_ensure (alone = 0). */
+typedef struct { char (*name)[24]; int n; volatile LONG next, hit, miss, bad, other, slow, fill, filled; long fill_max; volatile LONG64 bytes_miss; FILE *out; SRWLOCK lk; } AuditJob;
+static DWORD WINAPI audit_worker(LPVOID p) {
+    AuditJob *a = p; char path[160];
+    for (;;) {
+        LONG i = InterlockedIncrement(&a->next) - 1; if (i >= a->n || a->slow) return 0;      /* slow: the driver compiled despite the flag: stop */
+        /* a record of the current translator (stage/<s>_<vh>.st) whose stage gets a library (fits the universal layout),
+         * not every file in spv/ (that folder keeps translations of older translator versions too) */
+        {   int s = a->name[i][0] - '0'; uint64_t vh = strtoull(a->name[i] + 2, NULL, 16); StageRec r;
+            if ((s != 0 && s != 1) || !stage_rec_read(s, vh, &r)) { InterlockedIncrement(&a->other); continue; }
+            VStage t; memset(&t, 0, sizeof t); t.nsmp = r.nsmp; memcpy(t.smp, r.smp, sizeof t.smp);
+            if (!stage_fits_universal(&t)) { InterlockedIncrement(&a->other); continue; }
+            snprintf(path, sizeof path, "%s/spv/%016llx.spv", vkc_dir(), (unsigned long long)r.spv);
+            snprintf(a->name[i], sizeof a->name[i], "%016llx", (unsigned long long)r.spv);
+        }
+        FILE *fp = fopen(path, "rb"); if (!fp) { InterlockedIncrement(&a->bad); continue; }
+        fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+        uint32_t *w = n > 20 && n % 4 == 0 ? malloc((size_t)n) : NULL;
+        int ok = w && fread(w, 1, (size_t)n, fp) == (size_t)n && w[0] == 0x07230203; fclose(fp);
+        int model = -1;
+        for (long k = 5; ok && k < n / 4; ) { uint32_t op = w[k] & 0xffff, wc = w[k] >> 16; if (!wc) break; if (op == 15 && k + 1 < n / 4) { model = (int)w[k + 1]; break; } k += wc; }
+        if (!ok || (model != 0 && model != 4)) { if (ok) InterlockedIncrement(&a->other); else InterlockedIncrement(&a->bad); free(w); continue; }
+        int isfs = model == 4;
+        VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; mi.codeSize = (size_t)n; mi.pCode = w;
+        VkShaderModule mod = NULL;
+        if (vkCreateShaderModule(V.device, &mi, NULL, &mod) != VK_SUCCESS) { InterlockedIncrement(&a->bad); free(w); continue; }
+        free(w);
+        VkPipelineShaderStageCreateInfo st = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        st.stage = isfs ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT; st.module = mod; st.pName = "main";
+        VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vp.viewportCount = 1; vp.scissorCount = 1;
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT}; pv.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+        VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.polygonMode = VK_POLYGON_MODE_FILL; rs.lineWidth = 1.0f; if (D.has_pv) rs.pNext = &pv;
+        VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; ds.maxDepthBounds = 1.0f;
+        VkDynamicState dyn[32]; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = pipe_dyn_list(dyn); dy.pDynamicStates = dyn;
+        VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        VkGraphicsPipelineLibraryCreateInfoEXT gl = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+        gl.pNext = &ri; gl.flags = isfs ? VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT : VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+        VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gi.pNext = &gl; gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | (gpl_opt_on() ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT : 0) | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        gi.stageCount = 1; gi.pStages = &st; gi.pDynamicState = &dy; gi.layout = g_ulayout;
+        if (!isfs) { gi.pViewportState = &vp; gi.pRasterizationState = &rs; } else gi.pDepthStencilState = &ds;
+        VkPipeline lib = NULL; LONG64 c0 = tk(); LARGE_INTEGER cf; QueryPerformanceFrequency(&cf);
+        VkResult r = vkCreateGraphicsPipelines(V.device, g_pcache, 1, &gi, NULL, &lib);
+        if ((double)(tk() - c0) / (double)cf.QuadPart > 1.5) InterlockedIncrement(&a->slow);
+        if (lib) { vkDestroyPipeline(V.device, lib, NULL); lib = NULL; }
+        /* SPLAT_STAGE_AUDIT_FILL=<n>[,<max SPIR-V bytes>]: up to n missing ones are made now (compiled into the cache; the run
+         * saves it at its end with SSBU_VK_PCSAVE=always) */
+        if (r == VK_PIPELINE_COMPILE_REQUIRED && n <= a->fill_max && InterlockedDecrement(&a->fill) >= 0) {
+            gi.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            if (vkCreateGraphicsPipelines(V.device, g_pcache, 1, &gi, NULL, &lib) == VK_SUCCESS) { InterlockedIncrement(&a->filled); vkDestroyPipeline(V.device, lib, NULL); }
+        }
+        vkDestroyShaderModule(V.device, mod, NULL);
+        int hit = r == VK_SUCCESS;
+        if (hit) InterlockedIncrement(&a->hit); else if (r == VK_PIPELINE_COMPILE_REQUIRED) { InterlockedIncrement(&a->miss); InterlockedAdd64(&a->bytes_miss, n); } else InterlockedIncrement(&a->bad);
+        AcquireSRWLockExclusive(&a->lk);
+        fprintf(a->out, "%.16s %s %ld %d\n", a->name[i], isfs ? "fragment" : "vertex", n, hit ? 1 : r == VK_PIPELINE_COMPILE_REQUIRED ? 0 : -1);
+        ReleaseSRWLockExclusive(&a->lk);
+    }
+}
+static void stage_audit(void) {
+    if (!D.f13.pipelineCreationCacheControl) { printf("splat_audit: the device has no pipelineCreationCacheControl: cannot ask the cache without compiling; nothing done\n"); fflush(stdout); return; }
+    char pat[160]; snprintf(pat, sizeof pat, "%s/stage/*.st", vkc_dir());
+    WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+    AuditJob a; memset(&a, 0, sizeof a); InitializeSRWLock(&a.lk);
+    int cap = 0;
+    if (h != INVALID_HANDLE_VALUE) { do { if (strlen(fd.cFileName) != 21) continue; if (a.n == cap) { cap = cap ? cap * 2 : 65536; a.name = realloc(a.name, (size_t)cap * sizeof *a.name); } memcpy(a.name[a.n], fd.cFileName, 22); a.n++; } while (FindNextFileA(h, &fd)); FindClose(h); }
+    {   const char *e = getenv("SPLAT_STAGE_AUDIT_FILL"); a.fill = e ? atol(e) : 0; a.fill_max = e && strchr(e, ',') ? atol(strchr(e, ',') + 1) : 1L << 30; }
+    a.out = fopen("logs/play/stage_audit.txt", "w");
+    if (!a.out || !a.n) { printf("splat_audit: no spv files or no output file\n"); fflush(stdout); free(a.name); if (a.out) fclose(a.out); return; }
+    fprintf(a.out, "# spv stage bytes in_cache (1 yes, 0 no: a draw would compile it, -1 error)\n");
+    printf("splat_audit: asking the pipeline cache about the %d stage records of the current translator (nothing is compiled)...\n", a.n); fflush(stdout);
+    LONG64 t0 = tk(); LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    HANDLE th[16]; int nt = getenv("SPLAT_STAGE_AUDIT_THREADS") ? atoi(getenv("SPLAT_STAGE_AUDIT_THREADS")) : 12; if (nt < 1) nt = 1; if (nt > 16) nt = 16;      /* fewer for large fills (memory) */
+    for (int i = 0; i < nt; i++) th[i] = CreateThread(NULL, 0, audit_worker, &a, 0, NULL);
+    WaitForMultipleObjects(nt, th, TRUE, INFINITE);
+    for (int i = 0; i < nt; i++) CloseHandle(th[i]);
+    fclose(a.out); free(a.name);
+    {   /* SPLAT_STAGE_AUDIT_VERIFY=<n>: the n smallest "NOT" stages made the normal way (no fail flag), with the driver's
+         * creation feedback: a HIT there = the fail-flag lookup is not to be trusted on this driver */
+        int nv = getenv("SPLAT_STAGE_AUDIT_VERIFY") ? atoi(getenv("SPLAT_STAGE_AUDIT_VERIFY")) : 0;
+        FILE *in = nv > 0 ? fopen("logs/play/stage_audit.txt", "r") : NULL;
+        char ln[200], best[64][17]; long bsz[64]; int nb = 0; if (nv > 64) nv = 64;
+        while (in && fgets(ln, sizeof ln, in)) {
+            char nm[40], stg[16]; long sz; int inc;
+            if (ln[0] == '#' || sscanf(ln, "%39s %15s %ld %d", nm, stg, &sz, &inc) != 4 || inc != 0 || strlen(nm) < 16) continue;
+            { int dup = 0; for (int i = 0; i < nb; i++) if (!memcmp(best[i], nm, 16)) dup = 1; if (dup) continue; }      /* one stage can have several records */
+            int at = nb < nv ? nb++ : -1;
+            if (at < 0) { int w = 0; for (int i = 1; i < nb; i++) if (bsz[i] > bsz[w]) w = i; if (sz >= bsz[w]) continue; at = w; }
+            memcpy(best[at], nm, 16); best[at][16] = 0; bsz[at] = sz;
+        }
+        if (in) fclose(in);
+        int vh = 0, vc = 0;
+        for (int i = 0; i < nb; i++) {
+            char path[160]; snprintf(path, sizeof path, "%s/spv/%s.spv", vkc_dir(), best[i]);
+            FILE *fp = fopen(path, "rb"); if (!fp) continue;
+            fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET); uint32_t *w = malloc((size_t)n);
+            if (fread(w, 1, (size_t)n, fp) != (size_t)n) { fclose(fp); free(w); continue; } fclose(fp);
+            int model = -1; for (long k = 5; k < n / 4; ) { uint32_t op = w[k] & 0xffff, wc = w[k] >> 16; if (!wc) break; if (op == 15) { model = (int)w[k + 1]; break; } k += wc; }
+            VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; mi.codeSize = (size_t)n; mi.pCode = w;
+            VkShaderModule mod = NULL; VkResult mr = vkCreateShaderModule(V.device, &mi, NULL, &mod); free(w); if (mr != VK_SUCCESS) continue;
+            int isfs = model == 4;
+            VkPipelineShaderStageCreateInfo st = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}; st.stage = isfs ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT; st.module = mod; st.pName = "main";
+            VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vp.viewportCount = 1; vp.scissorCount = 1;
+            VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT}; pv.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+            VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.polygonMode = VK_POLYGON_MODE_FILL; rs.lineWidth = 1.0f; if (D.has_pv) rs.pNext = &pv;
+            VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; ds.maxDepthBounds = 1.0f;
+            VkDynamicState dyn[32]; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = pipe_dyn_list(dyn); dy.pDynamicStates = dyn;
+            FbRec fb_all = {0, 0}, fb_st = {0, 0}; FbInfo fbi = {(VkStructureType)1000192000, NULL, &fb_all, 1, &fb_st};
+            VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO}; ri.pNext = &fbi;
+            VkGraphicsPipelineLibraryCreateInfoEXT gl = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+            gl.pNext = &ri; gl.flags = isfs ? VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT : VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+            VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+            gi.pNext = &gl; gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | (gpl_opt_on() ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT : 0);
+            gi.stageCount = 1; gi.pStages = &st; gi.pDynamicState = &dy; gi.layout = g_ulayout;
+            if (!isfs) { gi.pViewportState = &vp; gi.pRasterizationState = &rs; } else gi.pDepthStencilState = &ds;
+            VkPipeline lib = NULL; LONG64 c0 = tk(); LARGE_INTEGER cf; QueryPerformanceFrequency(&cf);
+            VkResult r = vkCreateGraphicsPipelines(V.device, g_pcache, 1, &gi, NULL, &lib);
+            double ms = (double)(tk() - c0) * 1000.0 / (double)cf.QuadPart;
+            int hit = (fb_all.flags & 1) && (fb_all.flags & 2);
+            if (hit) vh++; else vc++;
+            printf("splat_audit: verify %s %s %ld bytes: %s, %.1f ms (%s)\n", best[i], isfs ? "fragment" : "vertex", bsz[i], hit ? "pipeline-cache HIT" : "COMPILED", ms, vk_result_name(r));
+            if (lib) vkDestroyPipeline(V.device, lib, NULL);
+            vkDestroyShaderModule(V.device, mod, NULL);
+        }
+        if (nb) printf("splat_audit: verify: %d of the \"NOT\" stages were cache HITS when made normally, %d compiled%s\n", vh, vc, vh ? ": the fail-flag lookup misses entries that ARE in the cache (the audit's NOT count is not to be trusted)" : ": the audit is right");
+    }
+    if (getenv("SPLAT_STAGE_AUDIT_FILL")) printf("splat_audit: FILL: %ld missing stage libraries compiled into the pipeline cache now\n", (long)a.filled);
+    if (a.slow) printf("splat_audit: STOPPED: a request took over 1.5 s (the driver compiles despite FAIL_ON_PIPELINE_COMPILE_REQUIRED); the counts below are partial\n");
+    printf("splat_audit: %d records: %ld IN the pipeline cache, %ld NOT (%.1f MB of SPIR-V: a draw would compile them), %ld records left out (no library: outside the shared layout, or not a vertex / fragment stage), %ld errors; %.1f s\n",
+           a.n, (long)a.hit, (long)a.miss, (double)a.bytes_miss / 1048576.0, (long)a.other, (long)a.bad, (double)(tk() - t0) / (double)fq.QuadPart);
+    fflush(stdout);
 }
 static void pbin_bench(int n) {
     if (D.has_pbin && getenv("SPLAT_PBIN_SAVE") && atoi(getenv("SPLAT_PBIN_SAVE"))) { pbin_save_all(); return; }

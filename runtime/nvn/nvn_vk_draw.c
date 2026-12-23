@@ -1363,6 +1363,7 @@ static void uc_note(Tex *t, int created, long long as0, LONG64 d, LONG64 bytes) 
     g_uc[c].n++; g_uc[c].tk += d; g_uc[c].bytes += bytes;
 }
 static volatile LONG g_in_fight;                   /* nvn_vk_m4.c (included further down) */
+static const char *volatile g_dip_area;            /* the scene for the dip report (defined below); also in stagemiss.txt */
 static int g_psplit = -1;      /* SPLAT_PREPSPLIT=1: the texture-part timers below (off: ~18k clock reads per frame saved) */
 #define STK() (g_psplit > 0 ? tk() : 0)
 static LONG64 g_zero_skip_n, g_zero_skip_bytes;      /* uploads left out: all-zero memory over a freshly cleared image */
@@ -6975,6 +6976,8 @@ swap: ;
         if (g_tt_n && g_rframe < 600) tt_watch_frame();
         { static long long pb_at = -2; if (pb_at == -2) pb_at = getenv("SPLAT_PBIN_BENCH") ? (getenv("SPLAT_PBIN_BENCH_AT") ? atoll(getenv("SPLAT_PBIN_BENCH_AT")) : 900) : -1;
           if (pb_at > 0 && g_rframe == pb_at) pbin_bench(atoi(getenv("SPLAT_PBIN_BENCH"))); }
+        { static long long au_at = -2; if (au_at == -2) au_at = getenv("SPLAT_STAGE_AUDIT") ? (getenv("SPLAT_STAGE_AUDIT_AT") ? atoll(getenv("SPLAT_STAGE_AUDIT_AT")) : 300) : -1;
+          if (au_at > 0 && g_rframe == au_at) { stage_audit(); CloseHandle(CreateThread(NULL, 0, passlog_quit, NULL, 0, NULL)); } }      /* the shader builder audit (nvn_vk_m4.c), then the run ends */
     }
     vk_drop_due();
     {   /* Round 17: a present job that took long, in parts (default: 4 ms and more, at most 400 lines a run;
