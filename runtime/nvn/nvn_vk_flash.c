@@ -18,7 +18,7 @@
 typedef struct {
     LONG64 frame; int valid, draws, clears, npass, uploads, dlinks, holds, pipes, mods, images, fight, extra, layout, srgb, nowin, skipped;
     struct { unsigned short w, h, fmt, draws; unsigned char win, ncol, depth; } pass[FL_PASSES];
-    unsigned char lum[FL_W * FL_H]; int mean, white;
+    unsigned char lum[FL_W * FL_H]; int mean, white, black;
 } FlFrame;
 static struct {
     int on, made, n, reports, hn;
@@ -27,7 +27,7 @@ static struct {
     FlFrame hist[FL_HIST];                      /* the last frames analysed, oldest first */
     FlFrame cur;                                /* the frame being drawn */
     LONG64 up0, dl0, hold0, pipe0, mod0, img0, extra0;
-    LONG64 jumps, flashes;
+    LONG64 jumps, flashes, blacks;
 } g_fl = {.on = -1};
 
 static int fl_on(void) { if (g_fl.on < 0) { const char *e = getenv("SSBU_VK_FLASHLOG"); g_fl.on = e ? atoi(e) : 1; } return g_fl.on; }
@@ -40,15 +40,15 @@ static void fl_pass(int w, int h, int fmt, int win, int ncol, int depth) {
     g_fl.cur.pass[i].ncol = (unsigned char)ncol; g_fl.cur.pass[i].depth = (unsigned char)depth; g_fl.cur.pass[i].draws = (unsigned short)R.frame_draws;
 }
 static void fl_print(FILE *o, const FlFrame *f, const char *what) {
-    fprintf(o, "  %s frame %lld: brightness %d of 255, %d of 144 cells near white | %d draws, %d passes, %d clears, %d draws left out | %d textures uploaded, %d pipelines linked at a draw, %d holds, %d pipelines and %d modules made, %d images made | %s, %d extra presents of a held loading screen before it | window texture: %s, layout before the blit %d (0 = never written)%s\n",
-            what, (long long)f->frame, f->mean, f->white, f->draws, f->npass, f->clears, f->skipped, f->uploads, f->dlinks, f->holds, f->pipes, f->mods, f->images, f->fight ? "FIGHT frame" : "not a fight frame", f->extra,
+    fprintf(o, "  %s frame %lld: brightness %d of 255, %d of 144 cells near white, %d near black | %d draws, %d passes, %d clears, %d draws left out | %d textures uploaded, %d pipelines linked at a draw, %d holds, %d pipelines and %d modules made, %d images made | %s, %d extra presents of a held loading screen before it | window texture: %s, layout before the blit %d (0 = never written)%s\n",
+            what, (long long)f->frame, f->mean, f->white, f->black, f->draws, f->npass, f->clears, f->skipped, f->uploads, f->dlinks, f->holds, f->pipes, f->mods, f->images, f->fight ? "FIGHT frame" : "not a fight frame", f->extra,
             f->nowin ? "NONE (black is presented)" : "present", f->layout, f->srgb ? ", sRGB" : "");
     fprintf(o, "    passes (size, format, W = window texture, colour targets, D = depth, first draw number):");
     for (int i = 0; i < f->npass && i < FL_PASSES; i++) fprintf(o, " %dx%d/0x%x%s/%d%s@%d", f->pass[i].w, f->pass[i].h, f->pass[i].fmt, f->pass[i].win ? "/W" : "", f->pass[i].ncol, f->pass[i].depth ? "D" : "", f->pass[i].draws);
     fprintf(o, "\n");
     for (int y = 0; y < FL_H; y++) { fprintf(o, "    "); for (int x = 0; x < FL_W; x++) fprintf(o, "%02x ", f->lum[y * FL_W + x]); fprintf(o, "\n"); }
 }
-static void fl_report(int first, int count, int came_back) {
+static void fl_report(int first, int count, int came_back, int dark) {
     char path[MAX_PATH + 16];
     DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
     FILE *fp = NULL;
@@ -59,25 +59,29 @@ static void fl_report(int first, int count, int came_back) {
     for (int pass = 0; pass < 2; pass++) {
         FILE *o = pass ? fp : stdout;
         if (!o) continue;
-        fprintf(o, "nvn_vk_flash: %s at frame %lld: %d frame(s) near white, brightness %d -> %d%s (%04d-%02d-%02d %02d:%02d:%02d)\n", came_back ? "WHITE FLASH" : "jump to near white (did not come back within 3 frames)",
-                (long long)g_fl.hist[first].frame, count, g_fl.hist[first - 1].mean, g_fl.hist[first].mean, came_back ? " and back" : "", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        for (int i = first - 1; i < g_fl.hn; i++) fl_print(o, &g_fl.hist[i], i < first ? "before" : i < first + count ? "WHITE " : "after ");
+        fprintf(o, "nvn_vk_flash: %s at frame %lld: %d frame(s) near %s, brightness %d -> %d%s (%04d-%02d-%02d %02d:%02d:%02d)\n", dark ? "BLACK FLASH" : came_back ? "WHITE FLASH" : "jump to near white (did not come back within 3 frames)",
+                (long long)g_fl.hist[first].frame, count, dark ? "black" : "white", g_fl.hist[first - 1].mean, g_fl.hist[first].mean, came_back ? " and back" : "", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        for (int i = first - 1; i < g_fl.hn; i++) fl_print(o, &g_fl.hist[i], i < first ? "before" : i < first + count ? (dark ? "BLACK " : "WHITE ") : "after ");
         fflush(o);
     }
     if (fp) fclose(fp);
 }
 static int fl_bright(const FlFrame *a, const FlFrame *base) { return a->mean >= base->mean + 70 && (a->mean >= 170 || a->white >= 72); }
+/* 2026-12-23 (Splat2 user: quick black flickers of the whole screen at level starts/ends and on pausing): the same test for
+ * BLACK: far below the frame before (a quarter of it at most) and near black (mean <= 8 or 130 of 144 cells near black) */
+static int fl_darkf(const FlFrame *a, const FlFrame *base) { return base->mean >= 35 && a->mean <= base->mean / 4 && (a->mean <= 8 || a->black >= 130); }
 static void fl_analyse(FlFrame *f, const uint8_t *px) {
-    int sum = 0, white = 0;
+    int sum = 0, white = 0, black = 0;
     static unsigned char gam[256]; static int gam_made;
     if (!gam_made) { for (int i = 0; i < 256; i++) { double v = pow((double)i / 255.0, 1.0 / 2.2) * 255.0 + 0.5; gam[i] = (unsigned char)(v > 255 ? 255 : v); } gam_made = 1; }
     for (int i = 0; i < FL_W * FL_H; i++) {
         int r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
         if (f->srgb) { r = gam[r]; g = gam[g]; b = gam[b]; }          /* the 16x9 image is UNORM: a blit from an sRGB texture stored linear values */
         int l = (r * 2 + g * 5 + b) >> 3, mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-        f->lum[i] = (unsigned char)l; sum += l; if (mn >= 225) white++;
+        int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        f->lum[i] = (unsigned char)l; sum += l; if (mn >= 225) white++; if (mx <= 12) black++;
     }
-    f->mean = sum / (FL_W * FL_H); f->white = white;
+    f->mean = sum / (FL_W * FL_H); f->white = white; f->black = black;
     if (g_fl.hn == FL_HIST) { memmove(&g_fl.hist[0], &g_fl.hist[1], sizeof(FlFrame) * (FL_HIST - 1)); g_fl.hn--; }
     g_fl.hist[g_fl.hn++] = *f;
     int last = g_fl.hn - 1;
@@ -87,10 +91,17 @@ static void fl_analyse(FlFrame *f, const uint8_t *px) {
         if (base < 0) break;
         if (base > 0 && fl_bright(&g_fl.hist[base], &g_fl.hist[base - 1])) continue;      /* the run began earlier: counted with its true length */
         for (int i = base + 1; i < last; i++) all &= fl_bright(&g_fl.hist[i], &g_fl.hist[base]);
-        if (all && g_fl.hist[last].mean <= g_fl.hist[base].mean + 30) { g_fl.flashes++; fl_report(base + 1, k, 1); break; }
+        if (all && g_fl.hist[last].mean <= g_fl.hist[base].mean + 30) { g_fl.flashes++; fl_report(base + 1, k, 1, 0); break; }
+    }
+    for (int k = 1; k <= 3; k++) {      /* black: hist[last-k .. last-1] near black against hist[last-k-1], hist[last] back near the old level */
+        int base = last - k - 1, all = 1;
+        if (base < 0) break;
+        if (base > 0 && fl_darkf(&g_fl.hist[base], &g_fl.hist[base - 1])) continue;
+        for (int i = base + 1; i < last; i++) all &= fl_darkf(&g_fl.hist[i], &g_fl.hist[base]);
+        if (all && g_fl.hist[last].mean >= g_fl.hist[base].mean - 30 && g_fl.hist[last].mean >= 35) { g_fl.blacks++; fl_report(base + 1, k, 1, 1); break; }
     }
     if (g_fl.on >= 2 && g_fl.hn >= 5 && fl_bright(&g_fl.hist[last - 3], &g_fl.hist[last - 4]) && fl_bright(&g_fl.hist[last - 2], &g_fl.hist[last - 4]) && fl_bright(&g_fl.hist[last - 1], &g_fl.hist[last - 4]) && fl_bright(&g_fl.hist[last], &g_fl.hist[last - 4])
-        && !(last >= 5 && fl_bright(&g_fl.hist[last - 4], &g_fl.hist[last - 5]))) { g_fl.jumps++; fl_report(last - 3, 4, 0); }
+        && !(last >= 5 && fl_bright(&g_fl.hist[last - 4], &g_fl.hist[last - 5]))) { g_fl.jumps++; fl_report(last - 3, 4, 0, 0); }
 }
 /* vk_present2, inside the command buffer of the present, right after the blit to the swapchain image. vt is in TRANSFER_SRC. */
 static void fl_capture(VTex *vt, const int *s4, LONG64 frame, int layout_before) {
@@ -107,7 +118,7 @@ static void fl_capture(VTex *vt, const int *s4, LONG64 frame, int layout_before)
         VKC(vkBindImageMemory(V.device, g_fl.img, g_fl.imem.mem, g_fl.imem.off));
         for (int i = 0; i < FL_RING; i++) { g_fl.buf[i] = vbuf_new(FL_W * FL_H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_fl.bmem[i]); if (g_fl.bmem[i].map) memset(g_fl.bmem[i].map, 0, FL_W * FL_H * 4); }
         g_fl.made = 1;
-        printf("nvn_vk_flash: detector on: a 16x9 copy of every presented frame is read 8 frames later; a white flash of 1-3 frames is reported here and in <exe>_flash.txt (SSBU_VK_FLASHLOG=0 off, 2 = also jumps that stay)\n");
+        printf("nvn_vk_flash: detector on: a 16x9 copy of every presented frame is read 8 frames later; a white or black flash of 1-3 frames is reported here and in <exe>_flash.txt (SSBU_VK_FLASHLOG=0 off, 2 = also jumps that stay)\n");
     }
     int k = g_fl.n % FL_RING;
     if (g_fl.ring[k].valid && g_fl.bmem[k].map) fl_analyse(&g_fl.ring[k], (const uint8_t *)g_fl.bmem[k].map);
@@ -147,7 +158,7 @@ static void fl_capture(VTex *vt, const int *s4, LONG64 frame, int layout_before)
 }
 static void fl_shutdown(void) {
     if (!g_fl.made) return;
-    printf("nvn_vk_flash: %lld presented frames looked at, %lld WHITE FLASHES (1-3 frames near white and back), %lld jumps that stayed (counted only with SSBU_VK_FLASHLOG=2)\n", (long long)g_fl.n, (long long)g_fl.flashes, (long long)g_fl.jumps);
+    printf("nvn_vk_flash: %lld presented frames looked at, %lld WHITE FLASHES, %lld BLACK FLASHES (1-3 frames near white / black and back), %lld jumps that stayed (counted only with SSBU_VK_FLASHLOG=2)\n", (long long)g_fl.n, (long long)g_fl.flashes, (long long)g_fl.blacks, (long long)g_fl.jumps);
     for (int i = 0; i < FL_RING; i++) { vkDestroyBuffer(V.device, g_fl.buf[i], NULL); vmem_free(g_fl.bmem[i]); }
     vkDestroyImage(V.device, g_fl.img, NULL); vmem_free(g_fl.imem);
     g_fl.made = 0;
