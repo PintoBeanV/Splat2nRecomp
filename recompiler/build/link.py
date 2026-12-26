@@ -35,6 +35,7 @@ def main():
     ap.add_argument('--exe', default='', help='host exe file name (default <game>pc.exe)')
     ap.add_argument('--host-only', action='store_true')
     ap.add_argument('--compile-only', action='store_true', help='compile shim + host files, link nothing (quick check)')
+    ap.add_argument('--dll-only', action='store_true', help='the game DLL only (a release ships the host exe built; prepare/splat2nrecomp_prepare.py)')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     hobj = os.path.join(a.out, 'obj_host')
@@ -53,6 +54,21 @@ def main():
         code, out = run([a.clang, '-c', '-O1', '-w', '-fno-strict-aliasing', '-I', RUNTIME, '-I', a.gen, shim_src, '-o', shim_obj])
         if code:
             print('FAILED game_shim.c\n' + out[-3000:]); return 1
+
+    if a.dll_only:      # only the shim (step 1) + the game DLL (step 3)
+        gobjs = sorted(os.path.join(a.obj, n) for n in os.listdir(a.obj) if n.endswith('.obj')) + [shim_obj]
+        if not newer(dll, gobjs):
+            print('%s is up to date' % os.path.basename(dll)); return 0
+        rsp = os.path.join(hobj, 'dll.rsp')
+        with open(rsp, 'w') as f:
+            f.write('\n'.join('"%s"' % o.replace('\\', '/') for o in gobjs))
+        print('linking %s from %d objects (%.0f MB)...' % (os.path.basename(dll), len(gobjs), sum(os.path.getsize(o) for o in gobjs) / 1048576.0), flush=True)
+        t0 = time.time()
+        code, out = run([a.clang, '-shared', '@' + rsp, '-o', dll, '-Wl,/INCREMENTAL:NO', '-Wl,/OPT:REF'])
+        if code:
+            print('FAILED to link the game DLL\n' + out[-4000:]); return 1
+        print('linked %s: %.0f MB in %.0f s' % (os.path.basename(dll), os.path.getsize(dll) / 1048576.0, time.time() - t0))
+        return 0
 
     # 2. host objects
     game_dir = os.path.join(ROOT, 'games', a.game)

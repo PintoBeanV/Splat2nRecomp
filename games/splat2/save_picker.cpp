@@ -22,6 +22,7 @@
 #include <math.h>
 #include <ctype.h>
 #include <time.h>                                        // Details > TIME PLAYED: local dates (2026-12-20)
+#include <shobjidl.h>                                    // first-run wizard: the file / folder picker (IFileOpenDialog)
 extern "C" {
 #include "nx_formats.h"
 #include "input_glyph.h"
@@ -81,8 +82,9 @@ Pix load_tex(const uint8_t *bntx, size_t n, const char *name, bool mask) {
     if (!p.p) printf("save picker: texture %s missing\n", name);
     return p;
 }
+bool g_art_done;                                         // the first-run wizard loads the art again once the game is extracted
 void load_art() {
-    static bool done; if (done) return; done = true;
+    if (g_art_done) return; g_art_done = true;
     size_t n;
     uint8_t *b = nx_archive_file("dump\\romfs\\Layout\\Cmn_BG_00.Nin_NX_NVN.szs", "Cmn_BG_00.arc/timg/__Combined.bntx", &n);
     if (b) { g_art.band = load_tex(b, n, "BG_00^r", true); g_art.squid = load_tex(b, n, "SquidAnim_00^s", true); free(b); }
@@ -316,6 +318,7 @@ struct Screen {
     int screen = 0, main_sel = 0, panel = 0; float mm_anim[8] = {};
     float wipe_x = 0, wipe_y = 0;                        // where the ink wipe of a start begins
     int vtab = 0, hsec = 0;                              // visualizer: 0 Hero Mode tab, 1 Octo Expansion tab; the Hero sector shown
+    /* screen 2 = the first-run wizard (2026-12-26): shown while the game is not built on this PC */
 };
 Screen S;
 
@@ -1052,6 +1055,465 @@ void mm_choose(int i) {
     case MM_EXIT: PostMessageA(S.hwnd, WM_CLOSE, 0, 0); break;
     }
 }
+
+/* ------------------------------------------------------------------ the FIRST-RUN WIZARD (user 2026-12-26)
+ * Screen 2, shown while the game is not built on this PC (or SPLAT_WIZARD=1). Pages:
+ *   WELCOME  what happens, in four steps
+ *   FILES    the player's own files: the game (NSP / XCI, or an extracted folder), the 5.5.2 update, Octo Expansion
+ *            (optional), prod.keys + title.keys (only for NSP / XCI). Kept in config\setup.ini.
+ *   BUILD    runs prepare\splat2nrecomp_prepare.py (extract, check, lift, compile, link, shader data) as a child process
+ *            with its "progress" / "step" / "error" lines; resumable: closing stops it, the next start goes on from there
+ *   SHADERS  every shader group, through the shader panel's builder (G); "Play now" leaves it building
+ *   DONE     -> the main menu (screen 0)
+ * Before extraction there is no game art and no game font: plain Windows fonts; once the game data is there the art is
+ * loaded again (wz_art_reload) so the later pages and the main menu look like the game. */
+enum { WZ_WELCOME, WZ_FILES, WZ_BUILD, WZ_SHADERS, WZ_DONE, WZ_NPAGE };
+enum { WF_GAME, WF_UPDATE, WF_DLC, WF_PROD, WF_TITLE, WF_N };
+const char *const WF_KEY[WF_N] = {"game", "update", "dlc", "prod_keys", "title_keys"};
+const char *const WF_LAB[WF_N] = {"Splatoon 2", "Update 5.5.2", "Octo Expansion", "prod.keys", "title.keys"};
+const char *const WP_NAME[8] = {"extract", "check", "elf", "lift", "compile", "link", "shaders", "packs"};
+const char *const WP_LAB[8] = {"Unpack your game files", "Check the game version (5.5.2)", "Read the game code", "Translate the game code to C",
+                               "Compile the game (the long part)", "Link the game", "Find the game's shaders", "Sort the shaders by game mode"};
+struct Wz {
+    int page = WZ_WELCOME, sel = 0;
+    char file[WF_N][MAX_PATH] = {};
+    int game_folder = 0;                                 // the game is an extracted folder (exefs + romfs)
+    /* the build (child process) */
+    HANDLE proc = NULL, job = NULL, rd = NULL, thr = NULL; CRITICAL_SECTION cs; bool cs_made = false;
+    volatile float frac = 0; char line[200] = "", err[400] = "";
+    int st[8] = {};                                       // 0 todo, 1 running, 2 done, 3 failed
+    int status_only = 0, finished = 0, failed = 0, ready = 0;
+    double t_start = -1e9, t_end = -1e9;                // S.t of the build's start / end (-1e9 = none)
+    int fake = 0;                                        // screenshots: made-up states
+};
+Wz Z;
+bool g_wz_fake;                                          // screenshots: the made-up paths count as there
+bool file_ok(const char *p) { if (g_wz_fake) return true; DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
+bool dir_ok(const char *p) { DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
+bool dir_has_files(const char *p) { char q[MAX_PATH + 4]; snprintf(q, sizeof q, "%s\\*", p); WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(q, &fd); bool any = false; if (h != INVALID_HANDLE_VALUE) { do { if (fd.cFileName[0] != '.') any = true; } while (!any && FindNextFileA(h, &fd)); FindClose(h); } return any; }
+/* the game is built and its data is there: the same checks as the prepare script's steps */
+bool wz_game_ready() {
+    return file_ok("build\\splat2\\bin\\splat2_game.dll") && file_ok("dump\\elf\\main.elf") && dir_has_files("dump\\romfs") && file_ok("cache\\vk_containers2\\common.txt");
+}
+const char *ext_of(const char *p) { const char *d = strrchr(p, '.'), *s = strrchr(p, '\\'); return d && (!s || d > s) ? d : ""; }
+const char *base_of(const char *p) { const char *s = strrchr(p, '\\'), *t = strrchr(p, '/'); if (t > s) s = t; return s ? s + 1 : p; }
+/* a row's state: 0 missing (needed), 1 fine, 2 not needed / optional and empty, 3 wrong */
+int wf_state(int i, const char **why) {
+    const char *p = Z.file[i]; *why = "";
+    bool nsp = !Z.game_folder;
+    switch (i) {
+    case WF_GAME:
+        if (!p[0]) { *why = "needed: your NSP / XCI dump, or a folder with exefs + romfs"; return 0; }
+        if (Z.game_folder) { char q[MAX_PATH + 16]; snprintf(q, sizeof q, "%s\\exefs\\main", p); if (!file_ok(q)) { *why = "this folder has no exefs\\main"; return 3; } *why = "extracted folder (with the 5.5.2 update applied)"; return 1; }
+        if (!file_ok(p)) { *why = "the file is not there any more"; return 3; }
+        if (_stricmp(ext_of(p), ".nsp") && _stricmp(ext_of(p), ".xci")) { *why = "not an .nsp or .xci file"; return 3; }
+        *why = "game dump"; return 1;
+    case WF_UPDATE:
+        if (!nsp) { *why = "not needed for an extracted folder"; return 2; }
+        if (!p[0]) { *why = "needed: the 5.5.2 update (.nsp)"; return 0; }
+        if (!file_ok(p) || _stricmp(ext_of(p), ".nsp")) { *why = "not an .nsp file"; return 3; }
+        *why = "update"; return 1;
+    case WF_DLC:
+        if (!p[0]) { *why = "optional, recommended: without it there is no Octo Expansion"; return 2; }
+        if (Z.game_folder ? !dir_ok(p) && !file_ok(p) : !file_ok(p) || _stricmp(ext_of(p), ".nsp")) { *why = "not an .nsp file"; return 3; }
+        *why = "Octo Expansion DLC"; return 1;
+    case WF_PROD:
+        if (!nsp) { *why = "not needed for an extracted folder"; return 2; }
+        if (!p[0]) { *why = "needed: your Switch's keys (Lockpick_RCM)"; return 0; }
+        if (!file_ok(p)) { *why = "the file is not there any more"; return 3; }
+        *why = "keys"; return 1;
+    case WF_TITLE:
+        if (!nsp || !p[0]) { *why = nsp ? "optional: only if your dump's tickets lack the keys" : "not needed for an extracted folder"; return 2; }
+        if (!file_ok(p)) { *why = "the file is not there any more"; return 3; }
+        *why = "title keys"; return 1;
+    }
+    return 2;
+}
+bool wf_all_ok() { const char *w; for (int i = 0; i < WF_N; i++) { int s = wf_state(i, &w); if (s == 0 || s == 3) return false; } return true; }
+void wz_save() {
+    CreateDirectoryA("config", NULL);
+    FILE *f = fopen("config\\setup.ini", "wb"); if (!f) return;
+    fprintf(f, "# Splat2nRecomp first-run setup: your own files (they never leave this PC)\n");
+    for (int i = 0; i < WF_N; i++) fprintf(f, "%s=%s\n", WF_KEY[i], Z.file[i]);
+    fprintf(f, "game_folder=%d\n", Z.game_folder);
+    fclose(f);
+}
+void wz_load() {
+    FILE *f = fopen("config\\setup.ini", "rb");
+    char ln[MAX_PATH + 40];
+    while (f && fgets(ln, sizeof ln, f)) {
+        size_t L = strlen(ln); while (L && (ln[L - 1] == '\n' || ln[L - 1] == '\r')) ln[--L] = 0;
+        char *eq = strchr(ln, '='); if (!eq || ln[0] == '#') continue; *eq = 0;
+        for (int i = 0; i < WF_N; i++) if (!strcmp(ln, WF_KEY[i])) snprintf(Z.file[i], MAX_PATH, "%s", eq + 1);
+        if (!strcmp(ln, "game_folder")) Z.game_folder = atoi(eq + 1);
+    }
+    if (f) fclose(f);
+    const char *up = getenv("USERPROFILE");              // where Lockpick_RCM's keys usually end up
+    if (up) {
+        char p[MAX_PATH];
+        snprintf(p, sizeof p, "%s\\.switch\\prod.keys", up); if (!Z.file[WF_PROD][0] && file_ok(p)) snprintf(Z.file[WF_PROD], MAX_PATH, "%s", p);
+        snprintf(p, sizeof p, "%s\\.switch\\title.keys", up); if (!Z.file[WF_TITLE][0] && file_ok(p)) snprintf(Z.file[WF_TITLE], MAX_PATH, "%s", p);
+    }
+}
+/* the Windows file / folder picker */
+bool pick_path(bool folder, const wchar_t *title, const wchar_t *filter_name, const wchar_t *filter, char *out) {
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *d = NULL; bool ok = false;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) {
+        DWORD o = 0; d->GetOptions(&o); d->SetOptions(o | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | (folder ? FOS_PICKFOLDERS : 0));
+        d->SetTitle(title);
+        if (!folder && filter) { COMDLG_FILTERSPEC fs[2] = {{filter_name, filter}, {L"All files", L"*.*"}}; d->SetFileTypes(2, fs); }
+        if (SUCCEEDED(d->Show(S.hwnd))) {
+            IShellItem *it = NULL; PWSTR w = NULL;
+            if (SUCCEEDED(d->GetResult(&it)) && SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &w))) { WideCharToMultiByte(CP_UTF8, 0, w, -1, out, MAX_PATH, NULL, NULL); ok = true; CoTaskMemFree(w); }
+            rel(it);
+        }
+        rel(d);
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return ok;
+}
+/* the files page's buttons, in order: per row 1-2 buttons, then Back / Build */
+enum { WB_GAME_FILE, WB_GAME_DIR, WB_UPDATE, WB_DLC, WB_DLC_CLEAR, WB_PROD, WB_TITLE, WB_BACK, WB_NEXT, WB_N };
+const float WZ_X = 110, WZ_Y = 120, WZ_W = 1060, WR_Y0 = 196, WR_H = 70, WB_H = 44;
+void wb_rect(int b, float *x0, float *y0, float *x1, float *y1) {
+    static const int row[WB_N] = {WF_GAME, WF_GAME, WF_UPDATE, WF_DLC, WF_DLC, WF_PROD, WF_TITLE, -1, -1};
+    if (b == WB_BACK || b == WB_NEXT) { *y0 = 604; *y1 = *y0 + 48; *x0 = b == WB_BACK ? WZ_X + 20 : WZ_X + WZ_W - 300; *x1 = *x0 + 280; return; }
+    /* the right column: [Choose file...] at x1r-370..x1r-180, the second button (Folder... / Clear) at x1r-160..x1r;
+     * rows with one button put it on the right */
+    float y = WR_Y0 + row[b] * WR_H + (WR_H - WB_H) / 2, x1r = WZ_X + WZ_W - 30;
+    bool second = b == WB_GAME_DIR || b == WB_DLC_CLEAR, has2 = b == WB_GAME_FILE || b == WB_DLC;
+    if (second) { *x0 = x1r - 160; *x1 = x1r; }
+    else if (has2) { *x0 = x1r - 370; *x1 = x1r - 180; }
+    else { *x0 = x1r - 190; *x1 = x1r; }
+    *y0 = y; *y1 = y + WB_H;
+}
+bool wb_live(int b) { return b != WB_DLC_CLEAR || Z.file[WF_DLC][0] != 0; }
+/* the other pages: their buttons (centred row near the bottom) */
+int wz_nbtn() { switch (Z.page) { case WZ_WELCOME: return 2; case WZ_FILES: return WB_N; case WZ_BUILD: return Z.failed ? 2 : 1; case WZ_SHADERS: return shd_all_built() ? 1 : 2; default: return 1; } }
+const char *wz_btn_label(int b) {
+    switch (Z.page) {
+    case WZ_WELCOME: return b == 0 ? "Start setup" : "Exit";
+    case WZ_BUILD: return Z.failed ? (b == 0 ? "Try again" : "Back to your files") : Z.finished ? "Next" : "Stop";
+    case WZ_SHADERS: if (b == 1 || shd_all_built()) return shd_all_built() ? "Continue" : "Play now, build later";
+        return !shd_running() ? (shd_all_built() ? "Rebuild check" : "Build all shaders") : G.sb && G.sb->cmd == SB_PAUSE ? "Resume" : "Pause";
+    default: return "Open the main menu";
+    }
+}
+void wz_btn_rect(int b, float *x0, float *y0, float *x1, float *y1) {
+    if (Z.page == WZ_FILES) { wb_rect(b, x0, y0, x1, y1); return; }
+    int n = wz_nbtn(); float bw = 330, gap = 30, tot = n * bw + (n - 1) * gap;
+    *x0 = (W - tot) / 2 + b * (bw + gap); *x1 = *x0 + bw; *y0 = 602; *y1 = *y0 + 52;
+}
+int wz_btn_at(float x, float y) { for (int b = 0; b < wz_nbtn(); b++) { float a, c, d, e; if (Z.page == WZ_FILES && !wb_live(b)) continue; wz_btn_rect(b, &a, &c, &d, &e); if (x >= a && x < d && y >= c && y < e) return b; } return -1; }
+void wz_move(int d) { int n = wz_nbtn(); for (int k = 0; k < n; k++) { Z.sel = (Z.sel + d + n) % n; if (Z.page != WZ_FILES || wb_live(Z.sel)) break; } }
+/* the build: a child process; a thread reads its lines */
+const char *find_up(const char *rel, char *out) {      // rel next to the exe or 1..4 folders above it
+    char d[MAX_PATH]; GetModuleFileNameA(NULL, d, MAX_PATH);
+    for (int up = 0; up <= 4; up++) {
+        char *s = strrchr(d, '\\'); if (!s) break; *s = 0;
+        snprintf(out, MAX_PATH, "%s\\%s", d, rel);
+        if (file_ok(out)) return out;
+    }
+    return NULL;
+}
+void wz_line(char *l) {
+    EnterCriticalSection(&Z.cs);
+    float f; char txt[200];
+    if (sscanf(l, "progress %f %199[^\n]", &f, txt) >= 1) { Z.frac = f; if (strchr(l, ' ') && strchr(strchr(l, ' ') + 1, ' ')) snprintf(Z.line, sizeof Z.line, "%s", strchr(strchr(l, ' ') + 1, ' ') + 1); }
+    else if (!strncmp(l, "step ", 5)) {
+        char nm[32], stv[32];
+        if (sscanf(l, "step %31s %31s", nm, stv) == 2) for (int i = 0; i < 8; i++) if (!strcmp(nm, WP_NAME[i]))
+            Z.st[i] = !strcmp(stv, "running") ? 1 : !strcmp(stv, "done") || !strcmp(stv, "skipped") ? 2 : !strcmp(stv, "failed") ? 3 : 0;
+    } else if (!strncmp(l, "error ", 6)) snprintf(Z.err, sizeof Z.err, "%s", l + 6);
+    else if (!strncmp(l, "ready ", 6)) Z.ready = atoi(l + 6);
+    LeaveCriticalSection(&Z.cs);
+}
+DWORD WINAPI wz_reader(void *) {
+    char buf[4096], acc[1024]; int n = 0; DWORD got;
+    while (ReadFile(Z.rd, buf, sizeof buf, &got, NULL) && got) {
+        for (DWORD i = 0; i < got; i++) {
+            char c = buf[i];
+            if (c == '\n' || n >= (int)sizeof acc - 1) { acc[n] = 0; if (n && acc[n - 1] == '\r') acc[n - 1] = 0; wz_line(acc); n = 0; }
+            else acc[n++] = c;
+        }
+    }
+    return 0;
+}
+bool wz_running() { return Z.proc != NULL; }
+void wz_start(bool status_only) {
+    if (wz_running()) return;
+    if (!Z.cs_made) { InitializeCriticalSection(&Z.cs); Z.cs_made = true; }
+    char py[MAX_PATH], script[MAX_PATH], cwd[MAX_PATH];
+    if (!find_up("prepare\\splat2nrecomp_prepare.py", script)) { snprintf(Z.err, sizeof Z.err, "prepare\\splat2nrecomp_prepare.py is missing from this install"); Z.failed = 1; return; }
+    if (!find_up("python\\python.exe", py)) snprintf(py, sizeof py, "python");      // a release ships the official embeddable Python; a developer PC has its own
+    GetCurrentDirectoryA(MAX_PATH, cwd);
+    char cmd[8192];
+    int k = snprintf(cmd, sizeof cmd, "\"%s\" -u \"%s\" \"--out=%s\"", py, script, cwd);
+    if (status_only) k += snprintf(cmd + k, sizeof cmd - k, " --status");
+    else {
+        static const char *const opt[WF_N] = {"--game", "--update", "--dlc", "--prod-keys", "--title-keys"};
+        for (int i = 0; i < WF_N; i++) { const char *w; if (Z.file[i][0] && wf_state(i, &w) == 1) k += snprintf(cmd + k, sizeof cmd - k, " \"%s=%s\"", opt[i], Z.file[i]); }
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE wr = NULL;
+    if (!CreatePipe(&Z.rd, &wr, &sa, 0)) { snprintf(Z.err, sizeof Z.err, "could not start the build (pipe)"); Z.failed = 1; return; }
+    SetHandleInformation(Z.rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si = {}; si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = wr; si.hStdInput = NULL;
+    PROCESS_INFORMATION pi = {};
+    if (!Z.job) {      /* closing the launcher ends the whole build (python + its clang processes); it goes on from there next time */
+        Z.job = CreateJobObjectA(NULL, NULL);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {}; li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (Z.job) SetInformationJobObject(Z.job, JobObjectExtendedLimitInformation, &li, sizeof li);
+    }
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED | (status_only ? 0 : BELOW_NORMAL_PRIORITY_CLASS), NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (!ok) { CloseHandle(Z.rd); Z.rd = NULL; snprintf(Z.err, sizeof Z.err, "could not start Python (%s): the install is incomplete", py); Z.failed = 1; return; }
+    if (Z.job) AssignProcessToJobObject(Z.job, pi.hProcess);
+    ResumeThread(pi.hThread); CloseHandle(pi.hThread);
+    Z.proc = pi.hProcess; Z.status_only = status_only; Z.err[0] = 0; Z.failed = 0; Z.finished = 0;
+    if (!status_only) { Z.t_start = S.t; Z.t_end = -1e9; Z.frac = 0; snprintf(Z.line, sizeof Z.line, "Starting"); }
+    Z.thr = CreateThread(NULL, 0, wz_reader, NULL, 0, NULL);
+    printf("save picker: setup %s started: %s\n", status_only ? "status check" : "build", cmd);
+}
+void wz_stop() { if (wz_running()) TerminateJobObject(Z.job, 1); }
+void wz_art_reload();
+void wz_poll() {
+    if (!Z.proc || WaitForSingleObject(Z.proc, 0) != WAIT_OBJECT_0) return;
+    DWORD code = 1; GetExitCodeProcess(Z.proc, &code); CloseHandle(Z.proc); Z.proc = NULL;
+    if (Z.thr) { WaitForSingleObject(Z.thr, 2000); CloseHandle(Z.thr); Z.thr = NULL; }
+    if (Z.rd) { CloseHandle(Z.rd); Z.rd = NULL; }
+    if (Z.status_only) { Z.status_only = 0; return; }
+    Z.t_end = S.t;
+    if (code == 0 && wz_game_ready()) {
+        Z.finished = 1; Z.frac = 1; snprintf(Z.line, sizeof Z.line, "Splat2nRecomp is built");
+        wz_art_reload();                                 // the game data is there now: the game's own look
+        Z.sel = 0;
+    } else {
+        Z.failed = 1;
+        if (!Z.err[0]) snprintf(Z.err, sizeof Z.err, code == 1 ? "the build stopped (see logs\\prepare\\prepare.log)" : "the build was stopped");
+    }
+    printf("save picker: setup build ended (exit %lu)%s\n", code, Z.finished ? ": ready" : "");
+}
+/* everything the art and fonts came from, read again (the extraction just made them) */
+void wz_art_reload() {
+    auto fp = [](Pix &p) { free(p.p); p = Pix(); };
+    fp(g_art.band); fp(g_art.squid); fp(g_art.cover); for (int i = 0; i < g_art.nsplash; i++) fp(g_art.splash[i]);
+    for (auto &p : g_art.glyph) fp(p); for (auto &p : g_art.weapon) fp(p); fp(g_art.cake); fp(g_art.thang); fp(g_art.tram); fp(g_art.oct_logo);
+    free(g_art.font_bold); free(g_art.font_main);
+    g_art = Art(); g_art_done = false;
+    load_art();
+    for (int i = 0; i < g_nfmt; i++) rel(g_fmt[i].f);
+    g_nfmt = 0;
+    rel(S.col_bold); rel(S.col_main);
+    wcscpy(S.fam_bold, L"Segoe UI Black"); wcscpy(S.fam_main, L"Segoe UI Semibold");
+    S.col_bold = font_from_memory(g_art.font_bold, g_art.font_bold_n, S.fam_bold, 64);
+    S.col_main = font_from_memory(g_art.font_main, g_art.font_main_n, S.fam_main, 64);
+    if (S.rt) { free_resources(); make_resources(); }
+}
+void wz_go(int page) {
+    Z.page = page; Z.sel = 0;
+    if (page == WZ_FILES) Z.sel = wf_all_ok() ? WB_NEXT : 0;
+    if (page == WZ_SHADERS) { shd_read_groups(); }
+    if (page == WZ_DONE && G.open) G.open = 0;
+}
+void wz_finish() { Z.page = WZ_DONE; S.screen = 0; S.main_sel = 0; if (!mm_live(S.main_sel)) mm_move(1); }
+void wz_choose_file(int b) {
+    char p[MAX_PATH] = "";
+    switch (b) {
+    case WB_GAME_FILE: if (pick_path(false, L"Your Splatoon 2 dump", L"Switch game (*.nsp; *.xci)", L"*.nsp;*.xci", p)) { snprintf(Z.file[WF_GAME], MAX_PATH, "%s", p); Z.game_folder = 0; } break;
+    case WB_GAME_DIR: if (pick_path(true, L"A folder with your extracted game (exefs + romfs)", NULL, NULL, p)) { snprintf(Z.file[WF_GAME], MAX_PATH, "%s", p); Z.game_folder = 1; } break;
+    case WB_UPDATE: if (pick_path(false, L"The Splatoon 2 5.5.2 update", L"Switch update (*.nsp)", L"*.nsp", p)) snprintf(Z.file[WF_UPDATE], MAX_PATH, "%s", p); break;
+    case WB_DLC: if (pick_path(false, L"The Octo Expansion DLC", L"Switch DLC (*.nsp)", L"*.nsp", p)) snprintf(Z.file[WF_DLC], MAX_PATH, "%s", p); break;
+    case WB_DLC_CLEAR: Z.file[WF_DLC][0] = 0; break;
+    case WB_PROD: if (pick_path(false, L"Your prod.keys (from Lockpick_RCM)", L"Keys (*.keys)", L"*.keys", p)) snprintf(Z.file[WF_PROD], MAX_PATH, "%s", p); break;
+    case WB_TITLE: if (pick_path(false, L"Your title.keys", L"Keys (*.keys)", L"*.keys", p)) snprintf(Z.file[WF_TITLE], MAX_PATH, "%s", p); break;
+    }
+    wz_save();
+}
+void wz_activate(int b) {
+    if (b < 0 || b >= wz_nbtn()) return;
+    switch (Z.page) {
+    case WZ_WELCOME: if (b == 0) wz_go(WZ_FILES); else PostMessageA(S.hwnd, WM_CLOSE, 0, 0); break;
+    case WZ_FILES:
+        if (b == WB_BACK) { wz_go(WZ_WELCOME); break; }
+        if (b == WB_NEXT) { if (!wf_all_ok()) { say("Some files are still missing (marked in yellow)"); break; } wz_save(); wz_go(WZ_BUILD); for (int i = 0; i < 8; i++) Z.st[i] = 0; wz_start(false); break; }
+        wz_choose_file(b); break;
+    case WZ_BUILD:
+        if (Z.failed) { if (b == 0) { for (int i = 0; i < 8; i++) if (Z.st[i] == 3) Z.st[i] = 0; wz_start(false); } else wz_go(WZ_FILES); break; }
+        if (Z.finished) { wz_go(WZ_SHADERS); break; }
+        if (MessageBoxA(S.hwnd, "Stop building now?\n\nWhat is done so far is kept: the next start goes on from there.", "Splat2nRecomp", MB_YESNO | MB_ICONQUESTION) == IDYES) wz_stop();
+        break;
+    case WZ_SHADERS:
+        if (b == 0 && !shd_all_built()) { if (!shd_running()) { G.groups = 31; G.autorun = 1; shd_save_settings(); shd_start(); } else shd_toggle_pause(); }
+        else wz_finish();
+        break;
+    default: wz_finish(); break;
+    }
+}
+void wz_back() {
+    printf("save picker: wizard back (page %d)\n", Z.page);
+    if (Z.page == WZ_FILES) wz_go(WZ_WELCOME);
+    else if (Z.page == WZ_BUILD && !wz_running()) wz_go(WZ_FILES);
+    else if (Z.page == WZ_WELCOME) PostMessageA(S.hwnd, WM_CLOSE, 0, 0);
+}
+/* word-wrapped text */
+void wtext(const char *u8, float x, float y, float w, float size, D2D1_COLOR_F col, bool bold = false) {
+    WCHAR s[600]; MultiByteToWideChar(CP_UTF8, 0, u8, -1, s, 600);
+    IDWriteTextFormat *f = fmt(bold, size); IDWriteTextLayout *l = NULL;
+    if (!f || FAILED(S.dw->CreateTextLayout(s, (UINT32)wcslen(s), f, w, 400, &l))) return;
+    l->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP); l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    S.br->SetColor(col); S.rt->DrawTextLayout(D2D1::Point2F(x, y), l, S.br);
+    rel(l);
+}
+void check_mark(float cx, float cy, float r, D2D1_COLOR_F col);      // (below, the trackers')
+void wz_button(int b, const char *lab, bool primary, bool live = true) {
+    float x0, y0, x1, y1; wz_btn_rect(b, &x0, &y0, &x1, &y1);
+    bool on = b == Z.sel && live;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), (y1 - y0) / 2, (y1 - y0) / 2);
+    S.br->SetColor(on ? c4(PINK) : primary ? c4(dark(PINK, 0.55f)) : D2D1::ColorF(1, 1, 1, 0.12f)); S.rt->FillRoundedRectangle(rr, S.br);
+    if (on) { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.8f)); S.rt->DrawRoundedRectangle(rr, S.br, 2.5f); }
+    ctext(lab, (x0 + x1) / 2, (y0 + y1) / 2, true, y1 - y0 > 50 ? 24 : 19, D2D1::ColorF(1, 1, 1, live ? 1.0f : 0.4f), true);
+}
+void wz_steps_bar() {                                    // the four steps across the top
+    static const char *const nm[4] = {"1  Your files", "2  Build the game", "3  Shaders", "4  Play"};
+    int cur = Z.page <= WZ_FILES ? 0 : Z.page == WZ_BUILD ? 1 : Z.page == WZ_SHADERS ? 2 : 3;
+    if (Z.page == WZ_WELCOME) cur = -1;
+    float w = 250, gap = 14, x = (W - (4 * w + 3 * gap)) / 2, y = 64;
+    for (int i = 0; i < 4; i++) {
+        bool done = i < cur, now = i == cur;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + 38), 19, 19);
+        S.br->SetColor(now ? c4(YELLOW) : done ? c4(INKS[1], 0.85f) : D2D1::ColorF(1, 1, 1, 0.10f)); S.rt->FillRoundedRectangle(rr, S.br);
+        ctext(nm[i], x + w / 2, y + 19, true, 19, now ? D2D1::ColorF(0.08f, 0.04f, 0.12f, 1) : D2D1::ColorF(1, 1, 1, done ? 1.0f : 0.6f));
+        x += w + gap;
+    }
+}
+void wz_panel(Col ac) {
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(WZ_X, WZ_Y, WZ_X + WZ_W, 590), 18, 18);
+    S.br->SetColor(c4(BG, 0.93f)); S.rt->FillRoundedRectangle(rr, S.br);
+    S.br->SetColor(c4(ac)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+}
+void bar(float x0, float y, float x1, float h, float k, Col c) {
+    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.14f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y, x1, y + h), h / 2, h / 2), S.br);
+    if (k > 0) { S.br->SetColor(c4(c)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y, x0 + (x1 - x0) * (k > 1 ? 1 : k), y + h), h / 2, h / 2), S.br); }
+}
+void draw_wizard() {
+    draw_band(S.band_y, -110, 200, 40, 1);
+    if (Z.page != WZ_WELCOME) { otext("FIRST-TIME SETUP", 0, 4, W, AL_C, true, 34, D2D1::ColorF(1, 1, 1, 1)); wz_steps_bar(); }
+    D2D1_COLOR_F w1 = D2D1::ColorF(1, 1, 1, 1), w8 = D2D1::ColorF(1, 1, 1, 0.82f), w6 = D2D1::ColorF(1, 1, 1, 0.6f);
+    switch (Z.page) {
+    case WZ_WELCOME: {
+        D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);
+        S.rt->SetTransform(D2D1::Matrix3x2F::Translation(0, 14) * old); draw_logo(); S.rt->SetTransform(old);
+        float x = 250, y = 296;
+        otext("Welcome! Splat2nRecomp turns YOUR copy of Splatoon 2 into a PC game.", 0, y - 40, W, AL_C, true, 24, c4(YELLOW));
+        static const char *const st[4][2] = {
+            {"1  Your files", "Point it to your own dump of the game, its 5.5.2 update and (if you have it) Octo Expansion, plus your Switch's keys."},
+            {"2  Build the game", "Your PC turns the game code into a Windows program. About 30-60 minutes, only once. Nothing is downloaded or uploaded."},
+            {"3  Shaders", "Builds every shader ahead of time for smooth play. Recommended: it can run while you do something else."},
+            {"4  Play", "Then the main menu: your save files, Options, and Continue."}};
+        for (int i = 0; i < 4; i++) {
+            float yy = y + 4 + i * 72;
+            S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 30, yy, W - x + 30, yy + 66), 12, 12), S.br);
+            otext(st[i][0], x - 10, yy + 1, 300, AL_L, true, 22, c4(i == 0 ? PINK : i == 1 ? INKS[1] : i == 2 ? YELLOW : INKS[4]));
+            wtext(st[i][1], x + 240, yy + 6, W - 2 * x - 230, 15, w8);
+        }
+        for (int b = 0; b < 2; b++) wz_button(b, wz_btn_label(b), b == 0);
+        break; }
+    case WZ_FILES: {
+        wz_panel(PINK);
+        otext("YOUR FILES", WZ_X + 28, WZ_Y + 6, 400, AL_L, true, 30, c4(PINK));
+        wtext("They stay where they are and never leave this PC. Choose your game dump, or a folder you extracted it to before.", WZ_X + 30, WZ_Y + 46, WZ_W - 60, 16, w8);
+        for (int i = 0; i < WF_N; i++) {
+            float y = WR_Y0 + i * WR_H;
+            S.br->SetColor(D2D1::ColorF(1, 1, 1, (i & 1) ? 0.05f : 0.08f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(WZ_X + 18, y + 4, WZ_X + WZ_W - 18, y + WR_H - 4), 10, 10), S.br);
+            const char *why; int s = wf_state(i, &why);
+            Col sc = s == 1 ? INKS[1] : s == 2 ? Col{0.55f, 0.55f, 0.62f} : s == 0 ? YELLOW : ORANGE;
+            S.br->SetColor(c4(sc)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(WZ_X + 44, y + WR_H / 2), 9, 9), S.br);
+            otext(WF_LAB[i], WZ_X + 66, y + 5, 260, AL_L, true, 22, w1);
+            const char *shown = Z.file[i][0] ? (i == WF_GAME && Z.game_folder ? Z.file[i] : base_of(Z.file[i])) : "";
+            char a[200]; snprintf(a, sizeof a, "%s", shown); if (strlen(a) > 58) { memmove(a + 3, a + strlen(a) - 55, 56); a[0] = a[1] = a[2] = '.'; }
+            text(a[0] ? a : "(not chosen)", WZ_X + 66, y + 36, 520, AL_L, false, 15, a[0] ? w8 : w6);
+            text(why, WZ_X + 300, y + 11, 300, AL_L, false, 14, c4(sc, s == 2 ? 0.8f : 1));
+        }
+        static const char *const lb[WB_N] = {"Choose file...", "Folder...", "Choose file...", "Choose file...", "Clear", "Choose file...", "Choose file...", "Back", "Build the game"};
+        for (int b = 0; b < WB_N; b++) if (wb_live(b)) wz_button(b, lb[b], b == WB_NEXT, b != WB_NEXT || wf_all_ok());
+        break; }
+    case WZ_BUILD: {
+        wz_panel(INKS[1]);
+        otext(Z.failed ? "THE BUILD STOPPED" : Z.finished ? "THE GAME IS BUILT" : "BUILDING THE GAME", WZ_X + 28, WZ_Y + 6, 600, AL_L, true, 30, Z.failed ? c4(ORANGE) : c4(INKS[1]));
+        float k = Z.frac; char pc[64];
+        snprintf(pc, sizeof pc, "%d %%", (int)(k * 100 + 0.5f));
+        bar(WZ_X + 30, WZ_Y + 64, WZ_X + WZ_W - 150, 26, k, Z.failed ? ORANGE : Z.finished ? YELLOW : INKS[1]);
+        ctext(pc, WZ_X + WZ_W - 80, WZ_Y + 77, true, 26, w1, true);
+        char ln[260]; EnterCriticalSection(&Z.cs); snprintf(ln, sizeof ln, "%s", Z.line); LeaveCriticalSection(&Z.cs);
+        text(ln, WZ_X + 30, WZ_Y + 98, WZ_W - 60, AL_L, true, 18, w8);
+        for (int i = 0; i < 8; i++) {
+            float y = WZ_Y + 140 + i * 34, cx = WZ_X + 52, cy = y + 14;
+            int s = Z.st[i];
+            if (s == 2) { S.br->SetColor(c4(INKS[1])); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 11, 11), S.br); check_mark(cx, cy, 13, D2D1::ColorF(0.05f, 0.03f, 0.08f, 1)); }
+            else if (s == 1) { float p = 0.6f + 0.4f * sinf((float)S.t * 5); S.br->SetColor(c4(YELLOW, p)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 11, 11), S.br); }
+            else if (s == 3) { S.br->SetColor(c4(ORANGE)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 11, 11), S.br); ctext("!", cx, cy, true, 16, D2D1::ColorF(0.05f, 0.03f, 0.08f, 1)); }
+            else { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.35f)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 10, 10), S.br, 2); }
+            text(WP_LAB[i], WZ_X + 78, y - 6, 600, AL_L, s == 1, 18, s ? w1 : w6);
+        }
+        float ry = WZ_Y + 140 + 8 * 34 + 8;
+        if (Z.failed && Z.err[0]) { wtext(Z.err, WZ_X + 30, ry, WZ_W - 60, 16, c4(ORANGE), true); }
+        else {
+            double el = (Z.t_end > -1e8 ? Z.t_end : S.t) - (Z.t_start > -1e8 ? Z.t_start : S.t);
+            char a[200]; snprintf(a, sizeof a, Z.finished ? "Done in %d min. Next: the shaders." : "Running for %d min. You can use your PC meanwhile. Closing this window stops the build; the next start goes on from where it stopped.", (int)(el / 60));
+            wtext(a, WZ_X + 30, ry, WZ_W - 60, 16, w8);
+        }
+        for (int b = 0; b < wz_nbtn(); b++) wz_button(b, wz_btn_label(b), b == 0);
+        break; }
+    case WZ_SHADERS: {
+        wz_panel(YELLOW);
+        otext("SHADERS", WZ_X + 28, WZ_Y + 6, 400, AL_L, true, 30, c4(YELLOW));
+        wtext("Shaders are the small programs your graphics card draws the game with. Built ahead of time, the game plays smoothly; "
+              "a shader that is not built yet is made the first time it is needed, which shows as a stutter or a short freeze.", WZ_X + 30, WZ_Y + 50, WZ_W - 60, 17, w8);
+        LONG64 d = 0, t = 0;
+        if (shd_running() && G.sb) for (int g = 0; g < SB_NGROUP; g++) { d += G.sb->wt_done[g]; t += G.sb->wt_total[g]; }
+        else for (int g = 0; g < SB_NGROUP; g++) if (G.wtot[g] > 0) { t += G.wtot[g]; d += G.wleft[g] >= 0 ? G.wtot[g] - G.wleft[g] : 0; }
+        bool all = shd_all_built();
+        float k = all ? 1.0f : t > 0 ? (float)((double)d / (double)t) : 0;
+        bar(WZ_X + 30, WZ_Y + 150, WZ_X + WZ_W - 150, 26, k, all ? YELLOW : INKS[1]);
+        char pc[32]; snprintf(pc, sizeof pc, "%d %%", (int)(k * 100 + 0.5f)); ctext(pc, WZ_X + WZ_W - 80, WZ_Y + 163, true, 26, w1, true);
+        char a[240], tl[48];
+        if (shd_running() && G.sb) { fmt_time(G.sb->eta_s, tl, sizeof tl); snprintf(a, sizeof a, "%s  -  %s  -  %lld parts made", G.sb->line[0] ? G.sb->line : "Starting", tl, (long long)G.sb->stages); }
+        else snprintf(a, sizeof a, "%s", all ? "Every shader is built: the best experience." : "Not started. Building all of them takes a while (about 1-3 hours, depending on the PC); it can pause and go on later.");
+        wtext(a, WZ_X + 30, WZ_Y + 190, WZ_W - 60, 17, w8, true);
+        for (int g = 0; g < SB_NGROUP; g++) {
+            bool kn; float f = shd_frac(g, &kn); float y = WZ_Y + 236 + g * 40;
+            text(SH_NAME[g], WZ_X + 40, y - 6, 400, AL_L, true, 17, w1);
+            bar(WZ_X + 440, y + 2, WZ_X + WZ_W - 150, 14, shd_group_done(g) ? 1.0f : kn ? f : 0, shd_group_done(g) ? YELLOW : INKS[1]);
+            text(shd_group_done(g) ? "done" : kn ? "" : "not yet", WZ_X + WZ_W - 136, y - 6, 120, AL_L, false, 15, w6);
+        }
+        wtext("Play now, build later: the builder keeps going while this menu is open, and the Shaders button of the main menu shows it. Starting a save pauses it.",
+              WZ_X + 30, WZ_Y + 440, WZ_W - 60, 15, w6);
+        for (int b = 0; b < wz_nbtn(); b++) wz_button(b, wz_btn_label(b), b == 0);
+        break; }
+    default: {
+        otext("ALL SET!", 0, 250, W, AL_C, true, 60, c4(YELLOW));
+        otext("Splat2nRecomp is ready. Have fun!", 0, 340, W, AL_C, false, 24, w1);
+        wz_button(0, wz_btn_label(0), true);
+        break; }
+    }
+    float fx = 70, fy = H - 24;
+    fx = prompt("keyboard_arrows_vertical", "xbox_dpad_vertical", "Move", fx, fy, 30, 18, w8);
+    fx = prompt("keyboard_enter", "xbox_button_color_a", "Select", fx, fy, 30, 18, w8);
+    prompt("keyboard_escape", "xbox_button_color_b", Z.page == WZ_WELCOME ? "Quit" : "Back", fx, fy, 30, 18, w8);
+    if (S.msg[0] && S.t < S.msg_until) text(S.msg, 0, 588, W, AL_C, true, 18, c4(YELLOW), true);
+}
+/* at start: is the game built? (the status check also tells which steps are done, for the build page) */
+void wz_init() {
+    const char *e = getenv("SPLAT_WIZARD");
+    bool force = e && atoi(e) == 1, off = e && atoi(e) == 0;
+    if (off || (!force && wz_game_ready())) return;
+    if (!Z.cs_made) { InitializeCriticalSection(&Z.cs); Z.cs_made = true; }
+    S.screen = 2; wz_load();
+    e = getenv("SPLAT_WIZARD_PAGE"); if (e) Z.page = atoi(e) % WZ_NPAGE;
+    if (!getenv("SPLAT_PICKER_SHOT")) wz_start(true);
+}
 /* ------------------------------------------------------------------ Options (user 2026-12-10)
  * Three tabs, the same settings as the in-game Esc menu, saved at once to the same files:
  *   VIDEO    graphics.ini (runtime/nvn/gfx_options.c; gfx_ini_set writes a key, gfx_options_reload at the end of the
@@ -1621,7 +2083,8 @@ void draw() {
     S.rt->SetTransform(D2D1::Matrix3x2F::Scale(S.scale, S.scale) * D2D1::Matrix3x2F::Translation(S.ox, S.oy));
     S.rt->PushAxisAlignedClip(D2D1::RectF(0, 0, W, H), D2D1_ANTIALIAS_MODE_ALIASED);
     draw_background();
-    if (S.screen == 0) { draw_main(); draw_band(S.band_p, H - 100, 160, -30, 1); draw_footer(); }
+    if (S.screen == 2) draw_wizard();
+    else if (S.screen == 0) { draw_main(); draw_band(S.band_p, H - 100, 160, -30, 1); draw_footer(); }
     else {
         for (int i = 0; i < g_nslot; i++) if (i != S.sel) draw_card(i);
         draw_card(S.sel);                                // the chosen one on top (it is bigger)
@@ -2181,6 +2644,13 @@ void poll_pad(double now) {
     if (b != prev && b) S.pad = true;
     WORD down = b & ~prev;
     if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) { prev = b; return; }
+    if (S.screen == 2) {                                 // the first-run wizard: up / down (left / right) move, A press, B back
+        if (down & (0x0004 | 0x0001)) wz_move(-1);
+        if (down & (0x0008 | 0x0002)) wz_move(1);
+        if (down & 0x1000) wz_activate(Z.sel);
+        if (down & 0x2000) wz_back();
+        prev = b; return;
+    }
     if (G.open) {                                        // the shader panel: up / down, A press, B or View close
         if (down & 0x0004) shd_move(-1);
         if (down & 0x0008) shd_move(1);
@@ -2246,12 +2716,23 @@ void poll_pad(double now) {
 
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
-    case WM_CLOSE: if (shd_running()) { shd_stop(); G.quit_after = true; return 0; } DestroyWindow(h); return 0;      /* the shader builder saves first */
+    case WM_CLOSE:
+        printf("save picker: close asked (screen %d)\n", S.screen);
+        if (wz_running() && !Z.status_only && MessageBoxA(h, "The game is still being built.\n\nClose anyway? What is done so far is kept: the next start goes on from there.", "Splat2nRecomp", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+        wz_stop();
+        if (shd_running()) { shd_stop(); G.quit_after = true; return 0; } DestroyWindow(h); return 0;      /* the shader builder saves first */
     case WM_DESTROY: PostQuitMessage(0); return 0;
     case WM_SIZE: if (S.hrt) S.hrt->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l))); return 0;
     case WM_KEYDOWN:
         S.pad = false;
         if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) return 0;
+        if (S.screen == 2) {                             // the first-run wizard
+            if (w == VK_UP || w == VK_LEFT || w == 'W' || w == 'A' || (w == VK_TAB && GetKeyState(VK_SHIFT) < 0)) wz_move(-1);
+            else if (w == VK_DOWN || w == VK_RIGHT || w == 'S' || w == 'D' || w == VK_TAB) wz_move(1);
+            else if (w == VK_RETURN || w == VK_SPACE) wz_activate(Z.sel);
+            else if (w == VK_ESCAPE) wz_back();
+            return 0;
+        }
         if (G.open) {                                    // the shader panel
             if (w == VK_UP || w == 'W') shd_move(-1);
             else if (w == VK_DOWN || w == 'S') shd_move(1);
@@ -2316,6 +2797,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_CHAR: if (S.skip_char) S.skip_char = 0; else key_char((unsigned)w); return 0;      /* skip: the N that opened the name box */
     case WM_MOUSEMOVE: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
+        if (S.screen == 2) { int r = wz_btn_at(x, y); if (r >= 0) Z.sel = r; S.pad = false; return 0; }
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) G.sel = r; S.pad = false; return 0; }
         if (S.panel == 1) { int r = opt_row_at(x, y); if (r >= 0) O.sel = r; S.pad = false; return 0; }
         if (S.panel == 2) { int r = m_row_at(x, y); if (r >= 0) M.sel = r; S.pad = false; return 0; }
@@ -2325,6 +2807,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) S.sel = c; S.pad = false; return 0; }
     case WM_LBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
         if (G.stopping && (S.chosen_at >= 0 || G.quit_after)) return 0;
+        if (S.screen == 2) { int r = wz_btn_at(x, y); if (r >= 0) { Z.sel = r; wz_activate(r); } return 0; }
         if (G.open) { int r = shd_row_at(x, y); if (r >= 0) shd_activate(r); else if (x < SP_X || x > SP_X + SP_W || y < SP_Y || y > SP_Y + SP_H) G.open = 0; return 0; }
         if (S.panel == 1) { opt_click(x, y); return 0; }
         if (S.panel == 2) { m_click(x, y); return 0; }
@@ -2334,12 +2817,13 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (S.menu) { int r = v_at(x, y), tb = tab_at(x, y); if (tb >= 0) v_tab(tb); else if (r >= V_BTN0) menu_choose(r - V_BTN0); else if (r >= 0) { S.menu_sel = r; if (!S.vtab) S.hsec = r; if (S.vtab == 2) v_activate(); } else if (x < VX || x > VX + VW || y < VY || y > VY + VH) S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && (!S.naming || c == S.sel)) { S.sel = c; activate(); } return 0; }
     case WM_RBUTTONDOWN: { float x, y; to_logical((short)LOWORD(l), (short)HIWORD(l), &x, &y);
+        if (S.screen == 2) return 0;
         if (G.open) { G.open = 0; return 0; }
         if (S.panel) { S.panel = 0; return 0; }
         if (S.screen == 0) return 0;
         if (S.menu) { S.menu = 0; return 0; }
         int c = card_at(x, y); if (c >= 0 && !S.naming && S.chosen_at < 0) { S.sel = c; kettle_start(); } return 0; }
-    case WM_MOUSEWHEEL: if (S.panel == 2) { m_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.panel == 1) { opt_change(O.sel, GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1); return 0; } if (S.panel) return 0; if (S.screen == 0 && !G.open) { mm_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) return 0; move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+    case WM_MOUSEWHEEL: if (S.screen == 2) return 0; if (S.panel == 2) { m_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.panel == 1) { opt_change(O.sel, GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1); return 0; } if (S.panel) return 0; if (S.screen == 0 && !G.open) { mm_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (G.open) { shd_move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0; } if (S.menu) return 0; move(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -2365,7 +2849,16 @@ int shot(const char *path) {                             // test aid: render off
     if (bmp && SUCCEEDED(S.fac->CreateWicBitmapRenderTarget(bmp, D2D1::RenderTargetProperties(), &S.rt))) {
         make_resources(); fit((int)W, (int)H);
         const char *e = getenv("SPLAT_PICKER_RIBBONS"); g_fake_ribbons = e ? atoi(e) : 0;
-        e = getenv("SPLAT_PICKER_SCREEN"); S.screen = e ? atoi(e) : 0;      // 0 main menu, 1 save cards
+        e = getenv("SPLAT_PICKER_SCREEN"); if (S.screen != 2) S.screen = e ? atoi(e) : 0;      // 0 main menu, 1 save cards (2 = the wizard, from wz_init)
+        e = getenv("SPLAT_WIZARD_FAKE"); if (e && S.screen == 2) {      // the wizard with made-up states: 1 files chosen, 2 building, 3 failed, 4 built
+            int k = atoi(e); g_wz_fake = k >= 1;
+            if (k >= 1) { snprintf(Z.file[WF_GAME], MAX_PATH, "D:\\Switch\\Splatoon 2 [0100F8F0000A2000].nsp"); snprintf(Z.file[WF_UPDATE], MAX_PATH, "D:\\Switch\\Splatoon 2 v5.5.2 [0100F8F0000A2800].nsp");
+                          snprintf(Z.file[WF_DLC], MAX_PATH, "D:\\Switch\\Octo Expansion [0100F8F0000A3001].nsp"); snprintf(Z.file[WF_PROD], MAX_PATH, "C:\\Users\\you\\.switch\\prod.keys"); Z.game_folder = 0; Z.sel = WB_NEXT; }
+            if (k == 2) { Z.frac = 0.43f; snprintf(Z.line, sizeof Z.line, "Compiling the game: 2104/4880 files (about 21 min left)"); for (int i = 0; i < 4; i++) Z.st[i] = 2; Z.st[4] = 1; Z.t_start = -60 * 14; }
+            if (k == 3) { Z.frac = 0.06f; Z.st[0] = 2; Z.st[1] = 3; Z.failed = 1; Z.sel = 0; snprintf(Z.err, sizeof Z.err, "This is game version 5.5.1 (build id 0F2B...), Splat2nRecomp needs 5.5.2: choose the 5.5.2 update file."); }
+            if (k == 4) { Z.frac = 1; for (int i = 0; i < 8; i++) Z.st[i] = 2; Z.finished = 1; Z.t_start = -60 * 47; Z.t_end = 0; snprintf(Z.line, sizeof Z.line, "Splat2nRecomp is built"); }
+            e = getenv("SPLAT_PICKER_PAD"); if (e) S.pad = atoi(e) != 0;
+        }
         e = getenv("SPLAT_PICKER_MAIN"); S.main_sel = e ? atoi(e) % MM_N : 0; if (!mm_live(S.main_sel)) mm_move(1);
         e = getenv("SPLAT_PICKER_OPT"); S.panel = e ? atoi(e) : 0;      // 1 Options, 2 Mods
         e = getenv("SPLAT_PICKER_OPT_TAB"); if (e && S.panel == 2) { m_tab(atoi(e)); e = getenv("SPLAT_PICKER_OPT_ROW"); if (e) M.sel = atoi(e); }      // Mods
@@ -2405,7 +2898,8 @@ extern "C" const char *splat2_save_picker(void) {
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &S.fac))) return "";
     make_fonts();
     const char *shot_path = getenv("SPLAT_PICKER_SHOT");
-    shd_init(!(shot_path && shot_path[0]));
+    wz_init();                                           // the game not built on this PC yet: the first-run wizard
+    shd_init(!(shot_path && shot_path[0]) && S.screen != 2);
     if (getenv("SPLAT_PICKER_PANEL")) G.open = 1;        // test aid: the shot with the shader panel open
     if (getenv("SPLAT_PICKER_PANEL") && atoi(getenv("SPLAT_PICKER_PANEL")) == 2 && shot_path && shot_path[0]) {      // ... and made-up numbers of a running builder
         static SbShared fake = {};
@@ -2442,6 +2936,7 @@ extern "C" const char *splat2_save_picker(void) {
         if (GetForegroundWindow() == S.hwnd) poll_pad(S.t);
         update(dt);
         shd_poll();
+        wz_poll();
         draw();                                          // Present waits for the display's refresh
         if (S.chosen_at >= 0 && S.t - S.chosen_at > 0.6) {
             if (shd_running()) shd_stop();               // the shader builder saves the cache and ends before the game starts

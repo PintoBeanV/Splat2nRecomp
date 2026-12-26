@@ -15,7 +15,7 @@ terrain models: the game opening one starts that pack; maps themselves come from
 import os, re, struct, hashlib, collections
 import oead
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.environ.get('SPLAT_DATA_ROOT') or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # prepare/splat2nrecomp_prepare.py: the player's data folder
 STORE = os.path.join(ROOT, 'cache', 'vk_containers2')
 BIG = 12288
 

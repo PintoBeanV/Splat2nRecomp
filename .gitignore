@@ -63,3 +63,6 @@ tools/piece_cut/obj/
 
 # web pages the user saved for research (not ours to ship)
 Webrips/
+
+# first-run wizard: the player's own file paths
+config/setup.ini

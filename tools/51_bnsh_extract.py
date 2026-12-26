@@ -11,7 +11,7 @@ Full list: logs/51_bnsh_extract.txt. Prints a short summary.
 import os, sys, struct, time, shutil
 import oead, hashlib
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.environ.get('SPLAT_DATA_ROOT') or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # prepare/splat2nrecomp_prepare.py: the player's data folder
 SRC = [os.path.join(ROOT, 'dump', 'romfs'), os.path.join(ROOT, 'dump', 'dlc_romfs')]
 out_dir = os.path.join(ROOT, 'cache', 'vk_containers2')
 dry = '--dry' in sys.argv

@@ -1,0 +1,392 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Splat2nRecomp PREPARE step: builds the game on the player's PC from their own copy (RELEASE_PLAN.md section 1).
+
+Run by the first-run wizard of our launcher (games/splat2/save_picker.cpp) and by RecompLauncher's "prepare". Steps, in
+order; each is skipped when its output is already there, so a crash, a reboot or a closed window continues where it
+stopped:
+  extract  your NSP / XCI (+ update, + Octo Expansion DLC) with your keys -> dump/exefs, dump/romfs, dump/dlc_romfs
+           (or an already extracted folder with exefs/ + romfs/: linked, not copied)
+  check    the game code is Splatoon 2 5.5.2 (build ID 592C7051...): the only version this recomp is made for
+  elf      dump/exefs/main + sdk -> dump/elf/*.elf
+  lift     main.elf -> C (build/splat2/gen), about a minute
+  compile  the C -> objects (build/splat2/obj_O2), the long one: about 30-60 min
+  link     objects -> build/splat2/bin/splat2_game.dll
+  shaders  the shader containers of the game data -> cache/vk_containers2 (the shader builder makes them next)
+  packs    which containers each mode needs (pack_*.txt): boots the game once to read its object table (about 3 min)
+Output lines (stdout): "progress <0..1> <text>" (RecompLauncher's format), "step <name> <todo|running|done|skipped|failed>",
+"error <text>". Everything else goes to <out>/logs/prepare/prepare.log.
+  python -I prepare/splat2nrecomp_prepare.py --game=<nsp|xci|folder> [--update=<nsp>] [--dlc=<nsp>] [--prod-keys=<file>]
+         [--title-keys=<file>] [--out=<folder>] [--status] [--force=<step,...>] [--clang=<clang.exe>] [--jobs=N] [--dev-exe]
+--status prints each step's state and exits (the wizard uses it to know where to start). --out defaults to the folder
+this script's repo is in (the developer layout). --dev-exe also links the host exe (developer builds; a release ships it).
+Nothing here is ever sent anywhere; nothing made from the game leaves the --out folder.
+"""
+import os, sys, subprocess, shutil, struct, time, json
+
+SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # the recomp's own files (recompiler/, runtime/, tools/)
+BUILD_ID = '592C7051A4E620563D0296096D8F0AC5'
+STEPS = ['extract', 'check', 'elf', 'lift', 'compile', 'link', 'shaders', 'packs']
+# share of the whole bar each step takes (compile is most of the time)
+WEIGHT = {'extract': 8, 'check': 1, 'elf': 1, 'lift': 3, 'compile': 75, 'link': 4, 'shaders': 4, 'packs': 4}
+KEEP_O0 = 'c_01b2.c'          # clang needs 20+ min and GBs of RAM on this file's huge functions above -O0 (tools/10)
+
+
+def args():
+    a = {'game': '', 'update': '', 'dlc': '', 'prod-keys': '', 'title-keys': '', 'out': SRC, 'force': '', 'clang': '', 'jobs': '0'}
+    flags = set()
+    for s in sys.argv[1:]:
+        if s.startswith('--') and '=' in s:
+            k, v = s[2:].split('=', 1)
+            if k not in a: sys.exit('unknown option --%s' % k)
+            a[k] = v.strip().strip('"')
+        elif s in ('--status', '--dev-exe', '--dry'):
+            flags.add(s[2:])
+        else:
+            sys.exit('unknown argument %s' % s)
+    for k in ('out', 'game', 'update', 'dlc', 'prod-keys', 'title-keys', 'clang'):
+        if a[k]: a[k] = os.path.abspath(a[k])      # the steps run in other folders
+    return a, flags
+
+
+A, F = args()
+OUT = A['out']
+P = lambda *p: os.path.join(OUT, *p)
+LOGDIR = P('logs', 'prepare')
+os.makedirs(LOGDIR, exist_ok=True)
+LOG = open(os.path.join(LOGDIR, 'prepare.log'), 'a', encoding='utf-8', errors='replace')
+
+
+def log(s):
+    LOG.write('[%s] %s\n' % (time.strftime('%H:%M:%S'), s)); LOG.flush()
+
+
+def say(s):
+    print(s, flush=True); log(s)
+
+
+_base = 0.0
+def progress(step, frac, text):
+    """frac = how far into this step (0..1)"""
+    tot = sum(WEIGHT.values())
+    before = sum(WEIGHT[s] for s in STEPS[:STEPS.index(step)])
+    print('progress %.4f %s' % ((before + WEIGHT[step] * max(0.0, min(1.0, frac))) / tot, text), flush=True)
+
+
+class Fail(Exception):
+    pass
+
+
+def run(argv, name, env=None, cwd=None, on_line=None):
+    """runs a program, its output to logs/prepare/<name>.log; on_line(line) sees each line"""
+    log('run %s: %s' % (name, ' '.join('"%s"' % x if ' ' in x else x for x in argv)))
+    with open(os.path.join(LOGDIR, name + '.log'), 'w', encoding='utf-8', errors='replace') as lf:
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=cwd or OUT,
+                             text=True, errors='replace', creationflags=0x08000000)      # CREATE_NO_WINDOW
+        for line in p.stdout:
+            lf.write(line); lf.flush()
+            if on_line: on_line(line.rstrip('\r\n'))
+        rc = p.wait()
+    if rc:
+        tail = open(os.path.join(LOGDIR, name + '.log'), encoding='utf-8', errors='replace').read().splitlines()[-6:]
+        raise Fail('%s failed (exit %d): %s (full log: logs/prepare/%s.log)' % (name, rc, ' | '.join(tail), name))
+
+
+def nonempty(d):
+    if not os.path.isdir(d): return False
+    for _r, _ds, fs in os.walk(d):
+        if fs: return True
+    return False
+
+
+# --------------------------------------------------------------------------- tools we need
+def find_clang():
+    c = [A['clang'], os.path.join(SRC, 'prepare', 'llvm', 'bin', 'clang.exe'), r'C:\llvm-9.0.0\bin\clang.exe',
+         os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'), 'LLVM', 'bin', 'clang.exe')]
+    for x in c:
+        if x and os.path.isfile(x): return x
+    raise Fail('no C compiler: clang.exe was not found (prepare/llvm, C:\\llvm-9.0.0 or Program Files\\LLVM)')
+
+
+def find_hactool():
+    for x in (os.path.join(SRC, 'prepare', 'bin', 'hactool.exe'), os.path.join(SRC, 'tools', 'bin', 'hactool', 'hactool.exe')):
+        if os.path.isfile(x): return x
+    raise Fail('hactool.exe is missing (prepare/bin/hactool.exe): it reads your NSP / XCI files')
+
+
+def jobs():
+    n = int(A['jobs'] or 0)
+    return n if n > 0 else max(2, (os.cpu_count() or 4) - 2)
+
+
+# --------------------------------------------------------------------------- the state of each step
+def done(step):
+    if step == 'extract':
+        ok = os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs'))
+        return ok and (not A['dlc'] or nonempty(P('dump', 'dlc_romfs')))
+    if step == 'check':
+        return os.path.isfile(P('dump', 'exefs', 'main')) and build_id(P('dump', 'exefs', 'main')) == BUILD_ID and os.path.isfile(P('dump', '.checked'))
+    if step == 'elf':
+        return os.path.isfile(P('dump', 'elf', 'main.elf')) and os.path.isfile(P('dump', 'elf', 'sdk.elf'))
+    if step == 'lift':
+        return os.path.isfile(P('build', 'splat2', 'gen', 'table.c'))
+    if step == 'compile':
+        return os.path.isfile(P('build', 'splat2', 'obj_O2', 'complete.txt'))
+    if step == 'link':
+        dll, ok = P('build', 'splat2', 'bin', 'splat2_game.dll'), P('build', 'splat2', 'obj_O2', 'complete.txt')
+        return os.path.isfile(dll) and os.path.isfile(ok) and os.path.getmtime(dll) >= os.path.getmtime(ok)
+    if step == 'shaders':
+        return os.path.isfile(P('cache', 'vk_containers2', 'common.txt'))
+    if step == 'packs':
+        return os.path.isfile(P('cache', 'vk_containers2', 'pack_start.txt'))
+    return False
+
+
+def build_id(nso):
+    try:
+        with open(nso, 'rb') as f: h = f.read(0x60)
+        return h[0x40:0x50].hex().upper() if h[:4] == b'NSO0' else ''
+    except OSError:
+        return ''
+
+
+# --------------------------------------------------------------------------- extract
+def hactool(argv, name):
+    run([find_hactool(), '-k', A['prod-keys']] + argv, name)
+
+
+def tickets(d):
+    """title keys from the tickets inside an NSP (common tickets only)"""
+    keys = {}
+    for n in os.listdir(d):
+        if not n.endswith('.tik'): continue
+        b = open(os.path.join(d, n), 'rb').read()
+        if len(b) < 0x2C0: continue
+        if b[0x281] != 0: say('error the ticket %s is personalised: dump the game again with "remove console specific data" on' % n)
+        keys[b[0x2A0:0x2B0].hex()] = b[0x180:0x190].hex()
+    return keys
+
+
+def title_keys_file():
+    keys = {}
+    if A['title-keys'] and os.path.isfile(A['title-keys']):
+        for l in open(A['title-keys'], encoding='utf-8', errors='replace'):
+            if '=' in l:
+                k, v = [x.strip() for x in l.split('=', 1)]
+                if len(k) == 32 and len(v) == 32: keys[k.lower()] = v
+    return keys
+
+
+def ncas(d, tk, name):
+    """[(path, content type, rights id, size)] of the NCAs in d (cnmt left out)"""
+    out = []
+    for n in sorted(os.listdir(d)):
+        if not n.endswith('.nca') or n.endswith('.cnmt.nca'): continue
+        info_name = 'info_%s_%s' % (name, n[:8])
+        hactool(['-i', os.path.join(d, n)], info_name)
+        t = open(os.path.join(LOGDIR, info_name + '.log'), encoding='utf-8', errors='replace').read()
+        ct = rid = ''
+        for l in t.splitlines():
+            if 'Content Type:' in l: ct = l.split(':', 1)[1].strip()
+            if 'Rights ID:' in l: rid = l.split(':', 1)[1].strip().lower()
+        out.append((os.path.join(d, n), ct, rid if rid.strip('0') else '', os.path.getsize(os.path.join(d, n))))
+    return out
+
+
+def unpack(container, name, work):
+    """NSP (PFS0) or XCI (secure partition) -> a folder of NCAs"""
+    d = os.path.join(work, name)
+    if os.path.isfile(os.path.join(d, '.unpacked')): return d
+    if os.path.isdir(d): shutil.rmtree(d)
+    os.makedirs(d)
+    if container.lower().endswith('.xci'): hactool(['-t', 'xci', '--securedir=' + d, container], 'unpack_' + name)
+    else: hactool(['-t', 'pfs0', '--outdir=' + d, container], 'unpack_' + name)
+    if not any(n.endswith('.nca') for n in os.listdir(d)): raise Fail('%s: no NCA files inside %s' % (name, container))
+    open(os.path.join(d, '.unpacked'), 'w').close()
+    return d
+
+
+def junction(link, target):
+    if os.path.exists(link): return
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    subprocess.run(['cmd', '/c', 'mklink', '/J', link, target], capture_output=True)
+    if not os.path.isdir(link): shutil.copytree(target, link)
+
+
+def step_extract():
+    g = A['game']
+    if not g: raise Fail('no game given (--game=<your Splatoon 2 NSP, XCI or extracted folder>)')
+    if os.path.isdir(g):      # an extracted folder: exefs/ + romfs/ (+ dlc_romfs/)
+        if not os.path.isfile(os.path.join(g, 'exefs', 'main')) or not nonempty(os.path.join(g, 'romfs')):
+            raise Fail('the folder %s has no exefs\\main and romfs\\ (an extracted game, with the 5.5.2 update applied)' % g)
+        for sub in ('exefs', 'romfs', 'dlc_romfs'):
+            if os.path.isdir(os.path.join(g, sub)): junction(P('dump', sub), os.path.abspath(os.path.join(g, sub)))
+        if A['dlc'] and os.path.isdir(A['dlc']): junction(P('dump', 'dlc_romfs'), os.path.abspath(A['dlc']))
+        return
+    if not os.path.isfile(g): raise Fail('the game file %s is not there' % g)
+    if not A['prod-keys'] or not os.path.isfile(A['prod-keys']): raise Fail('an NSP / XCI needs your prod.keys (--prod-keys=<file>)')
+    work = P('dump', 'work')
+    tk = title_keys_file()
+    if os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and A['dlc']:
+        # the game is there already, only Octo Expansion is new: the game code is unchanged (no new compile)
+        progress('extract', 0.5, 'Opening Octo Expansion')
+        d = unpack(A['dlc'], 'dlc', work); tk.update(tickets(d))
+        c = sorted([x for x in ncas(d, tk, 'dlc') if x[1] in ('Data', 'PublicData')], key=lambda x: -x[3])
+        if not c: raise Fail('the DLC file has no data content')
+        if c[0][2] and c[0][2] not in tk: raise Fail('no title key for the DLC: give your title.keys')
+        if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
+        hactool((['--titlekey=' + tk[c[0][2]]] if c[0][2] else []) + ['--romfsdir=' + P('dump', 'dlc_romfs'), c[0][0]], 'dlc_romfs')
+        shutil.rmtree(work, ignore_errors=True)
+        return 'extract_dlc'
+    if not os.path.isfile(g): raise Fail('the game file %s is not there' % g)
+    if not A['update'] or not os.path.isfile(A['update']): raise Fail('the 5.5.2 update NSP is needed (--update=<file>)')
+    progress('extract', 0.02, 'Opening your game file')
+    parts = {'base': unpack(g, 'base', work)}
+    progress('extract', 0.10, 'Opening the update')
+    parts['update'] = unpack(A['update'], 'update', work)
+    if A['dlc']:
+        progress('extract', 0.15, 'Opening Octo Expansion')
+        parts['dlc'] = unpack(A['dlc'], 'dlc', work)
+    for d in parts.values(): tk.update(tickets(d))
+    progress('extract', 0.20, 'Reading the contents')
+    found = {k: ncas(d, tk, k) for k, d in parts.items()}
+
+    def pick(k, types):
+        c = sorted([x for x in found[k] if x[1] in types], key=lambda x: -x[3])
+        if not c: raise Fail('%s: no %s content (found: %s)' % (k, '/'.join(types), ', '.join(x[1] for x in found[k]) or 'nothing'))
+        return c[0]
+
+    def tkarg(n):
+        if not n[2]: return []
+        if n[2] not in tk: raise Fail('no title key for %s (rights ID %s): give your title.keys' % (os.path.basename(n[0]), n[2]))
+        return ['--titlekey=' + tk[n[2]]]
+
+    base, upd = pick('base', ('Program',)), pick('update', ('Program',))
+    for sub in ('exefs', 'romfs'):
+        if os.path.isdir(P('dump', sub)): shutil.rmtree(P('dump', sub))
+    progress('extract', 0.25, 'Extracting the game code')
+    hactool(tkarg(upd) + ['--exefsdir=' + P('dump', 'exefs'), upd[0]], 'exefs')
+    progress('extract', 0.30, 'Extracting the game data with the update (takes a while)')
+    hactool(tkarg(upd) + ['--basenca=' + base[0], '--romfsdir=' + P('dump', 'romfs'), upd[0]], 'romfs')
+    if not os.path.isfile(P('dump', 'exefs', 'main')): raise Fail('the game code (exefs/main) did not come out: is the update the right file?')
+    if not nonempty(P('dump', 'romfs')): raise Fail('the game data (romfs) did not come out')
+    if A['dlc']:
+        progress('extract', 0.85, 'Extracting Octo Expansion')
+        dlc = pick('dlc', ('Data', 'PublicData'))
+        if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
+        hactool(tkarg(dlc) + ['--romfsdir=' + P('dump', 'dlc_romfs'), dlc[0]], 'dlc_romfs')
+    shutil.rmtree(work, ignore_errors=True)      # the unpacked NCAs (~9 GB): not needed any more
+    log('extract: done; work folder removed')
+
+
+def step_check():
+    bid = build_id(P('dump', 'exefs', 'main'))
+    if bid != BUILD_ID:
+        raise Fail('this game code is not Splatoon 2 5.5.2 (build ID %s, expected %s): give the 5.5.2 update' % (bid or 'unreadable', BUILD_ID))
+    open(P('dump', '.checked'), 'w').write(bid + '\n')
+
+
+def step_elf():
+    os.makedirs(P('dump', 'elf'), exist_ok=True)
+    for i, m in enumerate(('main', 'sdk')):
+        progress('elf', i / 2.0, 'Unpacking the game code (%s)' % m)
+        run([sys.executable, '-I', os.path.join(SRC, 'recompiler', 'extract', 'nso2elf.py'), P('dump', 'exefs', m), P('dump', 'elf', m + '.elf')], 'nso2elf_' + m)
+
+
+def step_lift():
+    env = dict(os.environ, RECOMP_GAME=os.path.join(SRC, 'games', 'splat2', 'game.json'), RECOMP_ELF=P('dump', 'elf', 'main.elf'))
+    gen = P('build', 'splat2', 'gen'); os.makedirs(gen, exist_ok=True)
+
+    def on(l):
+        if l.startswith('discovery'): progress('lift', 0.4, 'Translating the game code to C')
+    progress('lift', 0.05, 'Translating the game code to C')
+    run([sys.executable, '-I', os.path.join(SRC, 'recompiler', 'lifter', 'recomp.py'), 'full', gen, str(jobs())], 'lift', env=env, cwd=SRC, on_line=on)
+
+
+def step_compile():
+    gen, obj = P('build', 'splat2', 'gen'), P('build', 'splat2', 'obj_O2')
+    t0 = time.time()
+
+    def on(l):
+        s = l.strip().split()
+        if len(s) >= 1 and '/' in s[0] and s[0].replace('/', '').isdigit():
+            i, n = [int(x) for x in s[0].split('/')]
+            f = i / float(max(1, n))
+            left = (time.time() - t0) * (1 - f) / f if f > 0.02 else -1
+            eta = ' - about %d min left' % max(1, round(left / 60)) if left >= 0 else ''
+            progress('compile', f, 'Compiling the game (%d of %d files)%s' % (i, n, eta))
+    progress('compile', 0.0, 'Compiling the game (the long part: about 30-60 min)')
+    run([sys.executable, '-I', os.path.join(SRC, 'recompiler', 'build', 'compile.py'), '--gen', gen, '--obj', obj, '--clang', find_clang(),
+         '--jobs', str(jobs()), '--opt=-O2', '--o0=' + KEEP_O0, '--timeout=300', '--log', os.path.join(LOGDIR, 'compile_errors.log')], 'compile', on_line=on)
+    with open(os.path.join(obj, 'complete.txt'), 'w') as f: f.write('complete %s -O2\n' % time.strftime('%Y-%m-%dT%H:%M:%S'))
+
+
+def step_link():
+    progress('link', 0.1, 'Linking the game (a few minutes)')
+    argv = [sys.executable, '-I', os.path.join(SRC, 'recompiler', 'build', 'link.py'), '--game', 'splat2', '--obj', P('build', 'splat2', 'obj_O2'),
+            '--gen', P('build', 'splat2', 'gen'), '--out', P('build', 'splat2', 'bin'), '--clang', find_clang(), '--exe', 'splat2nrecomp.exe']
+    if 'dev-exe' not in F: argv.append('--dll-only')
+    run(argv, 'link')
+
+
+def step_shaders():
+    progress('shaders', 0.1, 'Finding the shaders in the game data')
+    env = dict(os.environ, SPLAT_DATA_ROOT=OUT)
+    run([sys.executable, '-I', os.path.join(SRC, 'tools', '51_bnsh_extract.py'), '--out', P('cache', 'vk_containers2')], 'shaders', env=env)
+
+
+def step_packs():
+    exe = P('build', 'splat2', 'bin', 'splat2nrecomp.exe')
+    if not os.path.isfile(P('cache', 'editor', 'ActorDb.byml')):
+        progress('packs', 0.1, 'Reading the game\'s object table (starts the game once, about 3 min)')
+        if not os.path.isfile(exe) and os.path.isfile(os.path.join(SRC, 'bin', 'splat2nrecomp.exe')): exe = os.path.join(SRC, 'bin', 'splat2nrecomp.exe')
+        run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', os.path.join(SRC, 'tools', '45_editor_actordb.ps1')], 'actordb', cwd=OUT)
+    progress('packs', 0.7, 'Sorting the shaders by game mode')
+    run([sys.executable, '-I', os.path.join(SRC, 'tools', '52_mode_packs.py')], 'packs', env=dict(os.environ, SPLAT_DATA_ROOT=OUT))
+
+
+RAN = set()      # steps run in this call ('extract_dlc' = only the DLC was extracted: the game code is unchanged)
+DEPS = {'extract': [], 'check': ['extract'], 'elf': ['extract'], 'lift': ['elf'], 'compile': ['lift'], 'link': ['compile'],
+        'shaders': ['extract', 'extract_dlc'], 'packs': ['shaders', 'link']}
+RUN = {'extract': step_extract, 'check': step_check, 'elf': step_elf, 'lift': step_lift, 'compile': step_compile, 'link': step_link,
+       'shaders': step_shaders, 'packs': step_packs}
+
+
+def main():
+    forced = [s for s in A['force'].split(',') if s]
+    for s in forced:
+        if s not in STEPS: sys.exit('unknown step %s (steps: %s)' % (s, ', '.join(STEPS)))
+    if 'status' in F:
+        st = {s: ('done' if done(s) and s not in forced else 'todo') for s in STEPS}
+        for s in STEPS: print('step %s %s' % (s, st[s]))
+        print('ready %d' % all(v == 'done' for v in st.values()))
+        return 0
+    log('==== prepare start: out %s, game %s, update %s, dlc %s, forced %s' % (OUT, A['game'], A['update'], A['dlc'] or '-', forced or '-'))
+    for s in STEPS:
+        # a step runs again when it is not done, is forced, or a step it depends on ran in this call (its output is stale)
+        stale = any(d in RAN for d in DEPS[s])
+        if done(s) and s not in forced and not stale:
+            print('step %s skipped' % s, flush=True); progress(s, 1.0, 'Already done: %s' % s)
+            continue
+        if s == 'compile' and os.path.isfile(P('build', 'splat2', 'obj_O2', 'complete.txt')):
+            os.remove(P('build', 'splat2', 'obj_O2', 'complete.txt'))      # an interrupted compile is not complete
+        print('step %s running' % s, flush=True)
+        t0 = time.time()
+        if 'dry' in F:
+            log('dry: would run %s' % s)
+        else:
+            try:
+                RAN.add(RUN[s]() or s)
+            except Fail as e:
+                print('step %s failed' % s, flush=True)
+                say('error %s' % e)
+                return 1
+        log('%s: %.0f s' % (s, time.time() - t0))
+        print('step %s done' % s, flush=True)
+        progress(s, 1.0, 'Done: %s' % s)
+    print('progress 1.0 Splat2nRecomp is ready', flush=True)
+    log('==== prepare finished')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
