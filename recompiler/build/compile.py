@@ -32,11 +32,13 @@ def main():
     ap.add_argument('--o0', default='', help='comma-separated files compiled at -O0 whatever --opt says')
     ap.add_argument('--timeout', type=int, default=0, help='seconds; a file that takes longer at --opt is compiled again at --fallback')
     ap.add_argument('--fallback', default='-O1', help='optimisation level for a file that hit --timeout')
+    ap.add_argument('--nocrt', action='store_true', help='no Visual Studio / Windows SDK headers: runtime/nocrt/include (a player PC; same code)')
     a = ap.parse_args()
     os.makedirs(a.obj, exist_ok=True)
     logf = open(a.log, 'w', encoding='utf-8') if a.log else sys.stdout
     keep_o0 = set(x.strip() for x in a.o0.split(',') if x.strip())
     flags = ['-c', a.opt, '-w', '-fno-strict-aliasing', '-I', RUNTIME, '-I', a.gen]
+    if a.nocrt: flags[2:2] = ['-nostdlibinc', '-I', os.path.join(RUNTIME, 'nocrt', 'include')]      # after the -O (keep_o0 swaps it)
     newest_header = max(os.path.getmtime(os.path.join(RUNTIME, h)) for h in HEADERS)
     sources = sorted(n for n in os.listdir(a.gen) if n.endswith('.c'))
     todo = []

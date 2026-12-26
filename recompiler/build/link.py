@@ -36,6 +36,8 @@ def main():
     ap.add_argument('--host-only', action='store_true')
     ap.add_argument('--compile-only', action='store_true', help='compile shim + host files, link nothing (quick check)')
     ap.add_argument('--dll-only', action='store_true', help='the game DLL only (a release ships the host exe built; prepare/splat2nrecomp_prepare.py)')
+    ap.add_argument('--release', action='store_true', help='host exe for a release: -DRECOMP_RELEASE (no Mods, Testing tab, debug keys); use its own --out')
+    ap.add_argument('--nocrt', action='store_true', help='with --dll-only: no Visual Studio / Windows SDK (runtime/nocrt + lld-link); a player PC')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     hobj = os.path.join(a.out, 'obj_host')
@@ -51,12 +53,33 @@ def main():
     shim_obj = os.path.join(hobj, '_shim.obj')
     shim_src = os.path.join(RUNTIME, 'game_shim.c')
     if newer(shim_obj, [shim_src] + headers):
-        code, out = run([a.clang, '-c', '-O1', '-w', '-fno-strict-aliasing', '-I', RUNTIME, '-I', a.gen, shim_src, '-o', shim_obj])
+        nocrt_inc = ['-nostdlibinc', '-I', os.path.join(RUNTIME, 'nocrt', 'include')] if a.nocrt else []
+        code, out = run([a.clang, '-c', '-O1', '-w', '-fno-strict-aliasing'] + nocrt_inc + ['-I', RUNTIME, '-I', a.gen, shim_src, '-o', shim_obj])
         if code:
             print('FAILED game_shim.c\n' + out[-3000:]); return 1
 
     if a.dll_only:      # only the shim (step 1) + the game DLL (step 3)
         gobjs = sorted(os.path.join(a.obj, n) for n in os.listdir(a.obj) if n.endswith('.obj')) + [shim_obj]
+        if a.nocrt:      # the few C runtime pieces the game code calls (runtime/nocrt/nocrt.c); linked by lld-link, no default libs
+            nocrt_src, nocrt_obj = os.path.join(RUNTIME, 'nocrt', 'nocrt.c'), os.path.join(hobj, '_nocrt.obj')
+            if newer(nocrt_obj, [nocrt_src]):
+                code, out = run([a.clang, '-c', '-O2', '-fno-builtin', '-nostdlibinc', nocrt_src, '-o', nocrt_obj])
+                if code:
+                    print('FAILED nocrt.c\n' + out[-3000:]); return 1
+            gobjs.append(nocrt_obj)
+            if not newer(dll, gobjs):
+                print('%s is up to date' % os.path.basename(dll)); return 0
+            rsp = os.path.join(hobj, 'dll_nocrt.rsp')
+            with open(rsp, 'w') as f:
+                f.write('\n'.join('"%s"' % o.replace('\\', '/') for o in gobjs))
+            lld = os.path.join(os.path.dirname(a.clang), 'lld-link.exe')
+            print('linking %s (no CRT) from %d objects...' % (os.path.basename(dll), len(gobjs)), flush=True)
+            t0 = time.time()
+            code, out = run([lld, '/DLL', '/NOENTRY', '/NODEFAULTLIB', '/OPT:REF', '/INCREMENTAL:NO', '/MACHINE:X64', '/OUT:' + dll, '@' + rsp])
+            if code:
+                print('FAILED to link the game DLL\n' + out[-4000:]); return 1
+            print('linked %s: %.0f MB in %.0f s' % (os.path.basename(dll), os.path.getsize(dll) / 1048576.0, time.time() - t0))
+            return 0
         if not newer(dll, gobjs):
             print('%s is up to date' % os.path.basename(dll)); return 0
         rsp = os.path.join(hobj, 'dll.rsp')
@@ -77,7 +100,7 @@ def main():
     use_imgui = os.path.isfile(os.path.join(IMGUI, 'imgui.h'))
     host_list = [n for n in HOST_RUNTIME if not (use_imgui and n == 'nvn/menu_stub.c')]
     srcs = [os.path.join(RUNTIME, n) for n in host_list] + sorted(os.path.join(game_dir, n) for n in os.listdir(game_dir) if n.endswith('.c'))
-    flags = ['-c', '-O1', '-g', '-Wall', '-fno-strict-aliasing', '-D_CRT_SECURE_NO_WARNINGS', '-I', RUNTIME, '-I', os.path.join(RUNTIME, 'nvn')] + TABLE_MACROS
+    flags = ['-c', '-O1', '-g', '-Wall', '-fno-strict-aliasing', '-D_CRT_SECURE_NO_WARNINGS', '-I', RUNTIME, '-I', os.path.join(RUNTIME, 'nvn')] + TABLE_MACROS + (['-DRECOMP_RELEASE'] if a.release else [])
     vkh = os.path.join(os.path.dirname(RUNTIME), 'deps', 'Vulkan-Headers', 'include')   # tools/16_fetch_gfx_deps.ps1
     if os.path.isdir(vkh): flags += ['-I', vkh]
     jobs, objs = [], []
@@ -98,7 +121,7 @@ def main():
     if use_imgui:   # (ssbu-recomp tools/lifter/build.py CXX_FLAGS)
         cxx = os.path.join(os.path.dirname(a.clang), 'clang++.exe')
         cxx_flags = ['-c', '-x', 'c++', '-std=c++14', '-O1', '-g', '-w', '-fno-exceptions', '-fno-rtti', '-D_CRT_SECURE_NO_WARNINGS',
-                     '-DIMGUI_USER_CONFIG="menu_imconfig.h"', '-I', NVN, '-I', RUNTIME, '-I', IMGUI]
+                     '-DIMGUI_USER_CONFIG="menu_imconfig.h"', '-I', NVN, '-I', RUNTIME, '-I', IMGUI] + (['-DRECOMP_RELEASE'] if a.release else [])
         cjobs = []
         for s in [os.path.join(NVN, 'menu.cpp')] + [os.path.join(IMGUI, n) for n in ('imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp')]:
             o = os.path.join(hobj, os.path.splitext(os.path.basename(s))[0] + '_cpp.obj')
@@ -119,7 +142,7 @@ def main():
         s = os.path.join(game_dir, n); o = os.path.join(hobj, n[:-4] + '_gcpp.obj')
         objs.append(o)
         if newer(o, [s] + headers): gjobs.append((s, o))
-    gflags = ['-c', '-x', 'c++', '-std=c++14', '-O1', '-g', '-w', '-fno-exceptions', '-fno-rtti', '-D_CRT_SECURE_NO_WARNINGS', '-I', RUNTIME, '-I', NVN]
+    gflags = ['-c', '-x', 'c++', '-std=c++14', '-O1', '-g', '-w', '-fno-exceptions', '-fno-rtti', '-D_CRT_SECURE_NO_WARNINGS', '-I', RUNTIME, '-I', NVN] + (['-DRECOMP_RELEASE'] if a.release else [])
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         for (s, o), (code, out) in zip(gjobs, pool.map(lambda j: run([gcxx] + gflags + [j[0], '-o', j[1]]), gjobs)):
             if code:

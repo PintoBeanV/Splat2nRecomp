@@ -980,8 +980,14 @@ enum { MM_CONT, MM_SAVES, MM_SHD, MM_OPT, MM_MODS, MM_EXIT, MM_N };
 const char *const MM_LAB[MM_N] = {"Continue", "Save Files", "Shaders", "Options", "Mods", "Exit"};
 const float MM_W = 470, MM_X = (W - 470) / 2, MM_Y0 = 262, MM_ROW = 56, MM_H = 46;
 int latest_slot() { for (int i = 0; i < g_nslot; i++) if (g_slot[i].has_save && !g_slot[i].is_new) return i; return -1; }      // slots are sorted newest first
-bool mm_live(int i) { return i != MM_CONT || latest_slot() >= 0; }
-float mm_y(int i) { return MM_Y0 + i * MM_ROW; }
+#ifdef RECOMP_RELEASE      /* release build (RELEASE_PLAN.md): the first release is the main game: no Mods row, no Campaign Kettle */
+const bool MM_HIDE_MODS = true; enum { V_NBTN = 2 };
+#else
+const bool MM_HIDE_MODS = false; enum { V_NBTN = 3 };
+#endif
+bool mm_hidden(int i) { return i == MM_MODS && MM_HIDE_MODS; }
+bool mm_live(int i) { return !mm_hidden(i) && (i != MM_CONT || latest_slot() >= 0); }
+float mm_y(int i) { return MM_Y0 + (i - (MM_HIDE_MODS && i > MM_MODS ? 1 : 0)) * MM_ROW + (MM_HIDE_MODS ? MM_ROW / 2 : 0); }
 int mm_at(float x, float y) {
     for (int i = 0; i < MM_N; i++) if (mm_live(i) && x >= MM_X - 30 && x <= MM_X + MM_W + 30 && y >= mm_y(i) && y < mm_y(i) + MM_H + 4) return i;
     return -1;
@@ -1013,6 +1019,7 @@ void draw_main() {
     draw_logo();
     int ls = latest_slot();
     for (int i = 0; i < MM_N; i++) {
+        if (mm_hidden(i)) continue;
         bool live = mm_live(i);
         float a = S.mm_anim[i], y = mm_y(i), tilt = (i & 1) ? 0.7f : -0.7f;
         float x0 = MM_X - 14 * a, x1 = MM_X + MM_W + 14 * a, cy = y + MM_H / 2;
@@ -2141,9 +2148,9 @@ const char *start_block(const Slot &s, int i) {          // NULL = this save can
  * stations with codes / names / weapon choices; per station from the save: cleared, open, mem cake). Each tab keeps
  * its 100 % tracker; the start buttons stay at the bottom. Items: hero 0..4 = sectors; octo 0..84 = stations;
  * V_BTN0.. = the start buttons. Q / E, Tab, LB / RB or a click on a tab switches. */
-enum { V_BTN0 = 100, V_N = 103 };
+enum { V_BTN0 = 100, V_N = V_BTN0 + V_NBTN };
 const float VX = 36, VY = 18, VW = W - 72, VH = H - 36;
-const float BT_Y = 610, BT_W = 320, BT_H = 50, BT_X0 = (W - (3 * 320 + 2 * 28)) / 2;
+const float BT_Y = 610, BT_W = 320, BT_H = 50, BT_X0 = (W - (V_NBTN * 320 + (V_NBTN - 1) * 28)) / 2;
 /* Octo Canyon sectors (hub kettles, Map/Fld_World01..05_Wld Obj_Gateway -> level numbers of card.ini) */
 const int SEC_FIRST[5] = {1, 4, 10, 16, 22}, SEC_N[5] = {3, 6, 6, 6, 6};
 struct LvTitle { int id; char title[64], sub[64]; };
@@ -2259,12 +2266,12 @@ void kettle_start() {                                    // right-click / K / X:
     if (g_slot[S.sel].is_new) { say("Pick an existing save to see its details"); return; }
     const Slot &s = g_slot[S.sel];
     S.menu = 1; S.menu_sel = V_BTN0;
-    for (int i = 0; i < 3; i++) if (!start_block(s, i)) { S.menu_sel = V_BTN0 + i; break; }
+    for (int i = 0; i < V_NBTN; i++) if (!start_block(s, i)) { S.menu_sel = V_BTN0 + i; break; }
     S.hsec = 0; for (int sc = 0; sc < 5; sc++) if (sec_reached(s, sc)) S.hsec = sc;
     v_tab(!_stricmp(s.stat[ST_LAST], "metro") ? 1 : 0);
 }
 void menu_choose(int i) {                                // a start button: 0 Octo Canyon, 1 Deepsea Metro, 2 the kettle
-    if (i < 0 || i > 2) return;
+    if (i < 0 || i >= V_NBTN) return;
     const char *why = start_block(g_slot[S.sel], i);
     if (why) { say(why); return; }
     S.menu = 0; S.start = i + 1; S.kettle = i == 2; activate();
@@ -2603,7 +2610,7 @@ void draw_menu() {
     else if (S.vtab == 0) draw_hero_tab(s); else draw_octo_tab(s);
     /* the start buttons */
     S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->DrawLine(D2D1::Point2F(VX + 30, BT_Y - 12), D2D1::Point2F(VX + VW - 30, BT_Y - 12), S.br, 2);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < V_NBTN; i++) {
         float x0, y0, x1, y1; v_rect(V_BTN0 + i, &x0, &y0, &x1, &y1);
         bool on = S.menu_sel == V_BTN0 + i, ok = !start_block(s, i);
         D2D1_ROUNDED_RECT br = D2D1::RoundedRect(D2D1::RectF(x0, y0, x1, y1), 25, 25);

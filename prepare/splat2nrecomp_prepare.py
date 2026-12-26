@@ -239,6 +239,10 @@ def step_extract():
         return 'extract_dlc'
     if not os.path.isfile(g): raise Fail('the game file %s is not there' % g)
     if not A['update'] or not os.path.isfile(A['update']): raise Fail('the 5.5.2 update NSP is needed (--update=<file>)')
+    need = sum(os.path.getsize(x) for x in (g, A['update'], A['dlc']) if x and os.path.isfile(x)) * 2 + (4 << 30)      # the unpacked files + the extracted game, then the build
+    free = shutil.disk_usage(OUT).free
+    if free < need:
+        raise Fail('not enough free disk space on this drive: %.0f GB free, about %.0f GB needed while setting up (less afterwards)' % (free / 2**30, need / 2**30))
     progress('extract', 0.02, 'Opening your game file')
     parts = {'base': unpack(g, 'base', work)}
     progress('extract', 0.10, 'Opening the update')
@@ -316,7 +320,7 @@ def step_compile():
             progress('compile', f, 'Compiling the game (%d of %d files)%s' % (i, n, eta))
     progress('compile', 0.0, 'Compiling the game (the long part: about 30-60 min)')
     run([sys.executable, '-I', os.path.join(SRC, 'recompiler', 'build', 'compile.py'), '--gen', gen, '--obj', obj, '--clang', find_clang(),
-         '--jobs', str(jobs()), '--opt=-O2', '--o0=' + KEEP_O0, '--timeout=300', '--log', os.path.join(LOGDIR, 'compile_errors.log')], 'compile', on_line=on)
+         '--jobs', str(jobs()), '--opt=-O2', '--o0=' + KEEP_O0, '--timeout=300', '--nocrt', '--log', os.path.join(LOGDIR, 'compile_errors.log')], 'compile', on_line=on)
     with open(os.path.join(obj, 'complete.txt'), 'w') as f: f.write('complete %s -O2\n' % time.strftime('%Y-%m-%dT%H:%M:%S'))
 
 
@@ -324,7 +328,7 @@ def step_link():
     progress('link', 0.1, 'Linking the game (a few minutes)')
     argv = [sys.executable, '-I', os.path.join(SRC, 'recompiler', 'build', 'link.py'), '--game', 'splat2', '--obj', P('build', 'splat2', 'obj_O2'),
             '--gen', P('build', 'splat2', 'gen'), '--out', P('build', 'splat2', 'bin'), '--clang', find_clang(), '--exe', 'splat2nrecomp.exe']
-    if 'dev-exe' not in F: argv.append('--dll-only')
+    if 'dev-exe' not in F: argv += ['--dll-only', '--nocrt']      # no Visual Studio / Windows SDK on a player PC (runtime/nocrt)
     run(argv, 'link')
 
 
@@ -334,12 +338,42 @@ def step_shaders():
     run([sys.executable, '-I', os.path.join(SRC, 'tools', '51_bnsh_extract.py'), '--out', P('cache', 'vk_containers2')], 'shaders', env=env)
 
 
-def step_packs():
+def actordb():
+    """the game's object table (Mush/ActorDb.release.byml is encrypted in the dump; the game decrypts it when a level loads):
+    one hidden, muted start of the game into a level with RT_DUMP_DECRYPT=1, as tools/45 does, then tools/45_pick_actordb.py
+    keeps it as cache/editor/ActorDb.byml. Up to 4 minutes; stops as soon as the table is there."""
     exe = P('build', 'splat2', 'bin', 'splat2nrecomp.exe')
+    if not os.path.isfile(exe): raise Fail('the game program is missing (%s): the install is incomplete' % exe)
+    dec = P('cache', 'decrypted'); shutil.rmtree(dec, ignore_errors=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('SPLAT_', 'SSBU_', 'RT_'))}      # not the launcher's menu, nothing of the wizard's own
+    env.update(RT_DUMP_DECRYPT='1', SPLAT_SCENE='Mission', SPLAT_SCENE_MAP='Fld_EasyHide00_Msn', SPLAT_HIDE='1', SPLAT_AUDIO='0', SPLAT_WATCHDOG='230', SPLAT_SAVE='_prepare')
+    os.makedirs(P('logs', 'prepare', 'actordb_run'), exist_ok=True)
+    out = open(os.path.join(LOGDIR, 'actordb_run.log'), 'w', encoding='utf-8', errors='replace')
+    log('actordb: %s (hidden, muted, level Fld_EasyHide00_Msn)' % exe)
+    p = subprocess.Popen([exe, '--phase', '0', '--logs', P('logs', 'prepare', 'actordb_run')], cwd=OUT, env=env, stdout=out, stderr=subprocess.STDOUT, creationflags=0x08000000)
+    t0, got = time.time(), False
+    pick = [sys.executable, '-I', os.path.join(SRC, 'tools', '45_pick_actordb.py'), dec, P('cache', 'editor', 'ActorDb.byml')]
+    try:
+        while time.time() - t0 < 240:
+            time.sleep(5)
+            progress('packs', 0.1 + 0.5 * min(1.0, (time.time() - t0) / 150.0), 'Reading the game\'s object table (the game starts once, hidden: up to 4 min)')
+            if time.time() - t0 > 20 and os.path.isdir(dec) and subprocess.run(pick, capture_output=True, creationflags=0x08000000).returncode == 0:
+                got = True; break
+            if p.poll() is not None: break
+        if not got and os.path.isdir(dec) and subprocess.run(pick, capture_output=True, creationflags=0x08000000).returncode == 0: got = True
+    finally:
+        if p.poll() is None: p.kill(); p.wait()
+        out.close()
+        shutil.rmtree(dec, ignore_errors=True)      # only the table is kept
+        shutil.rmtree(P('saves', '_prepare'), ignore_errors=True)      # the throwaway save of that start
+    if not got: raise Fail('the game did not show its object table (full log: logs/prepare/actordb_run.log)')
+    log('actordb: done in %.0f s' % (time.time() - t0))
+
+
+def step_packs():
     if not os.path.isfile(P('cache', 'editor', 'ActorDb.byml')):
-        progress('packs', 0.1, 'Reading the game\'s object table (starts the game once, about 3 min)')
-        if not os.path.isfile(exe) and os.path.isfile(os.path.join(SRC, 'bin', 'splat2nrecomp.exe')): exe = os.path.join(SRC, 'bin', 'splat2nrecomp.exe')
-        run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', os.path.join(SRC, 'tools', '45_editor_actordb.ps1')], 'actordb', cwd=OUT)
+        progress('packs', 0.1, 'Reading the game\'s object table (the game starts once, hidden: up to 4 min)')
+        actordb()
     progress('packs', 0.7, 'Sorting the shaders by game mode')
     run([sys.executable, '-I', os.path.join(SRC, 'tools', '52_mode_packs.py')], 'packs', env=dict(os.environ, SPLAT_DATA_ROOT=OUT))
 

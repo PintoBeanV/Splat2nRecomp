@@ -451,7 +451,11 @@ static DWORD WINAPI input_thread(void *arg) {
         if (f2 && !f2_prev) { look = !look; printf("input: mouse look %s (F2)\n", look ? "on" : "off"); fflush(stdout); was_in = 0; }
         f2_prev = f2;
         {   static int f3;                                  /* F3: pass log + window/offscreen shot of the frame after next (nvn_vk_draw.c, SPLAT_PASSLOG) */
+#ifdef RECOMP_RELEASE
+            int f3now = 0;                                  /* release build: no debug keys (RELEASE_PLAN.md) */
+#else
             int f3now = focused() && key(VK_F3);
+#endif
             if (f3now && !f3) { void splat_passlog_request(void); splat_passlog_request(); }
             f3 = f3now; }
         double mdx = 0, mdy = 0;

@@ -66,3 +66,7 @@ Webrips/
 
 # first-run wizard: the player's own file paths
 config/setup.ini
+
+# release staging (tools/87) and the release check's private list
+release/
+config/release_check_private.txt

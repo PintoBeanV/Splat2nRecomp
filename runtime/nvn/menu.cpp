@@ -1000,9 +1000,13 @@ static void draw_menu(int width, int height) {
         if (tab_ch < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_ch = e && !_stricmp(e, "Cheats") ? 1 : 0; }
         static int tab_mod = -1;      /* SPLAT_MENU_TAB=Mods (test aid) */
         if (tab_mod < 0) { const char *e = getenv("SPLAT_MENU_TAB"); tab_mod = e && !_stricmp(e, "Mods") ? 1 : 0; }
+#ifndef RECOMP_RELEASE      /* release build (RELEASE_PLAN.md): no Mods (first release = the main game), no Testing tab */
         if (ImGui::BeginTabItem("Mods", NULL, tab_mod == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_mod = 2; page_mods(); ImGui::EndTabItem(); }
+#endif
         if (ImGui::BeginTabItem("Cheats", NULL, tab_ch == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_ch = 2; page_cheats(); ImGui::EndTabItem(); }
+#ifndef RECOMP_RELEASE
         if (ImGui::BeginTabItem("Testing", NULL, tab_env == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { tab_env = 2; page_testing(); ImGui::EndTabItem(); }
+#endif
         ImGui::EndTabBar();
     }
     ImGui::End();
