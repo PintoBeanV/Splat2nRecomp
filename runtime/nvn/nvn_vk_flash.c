@@ -156,9 +156,118 @@ static void fl_capture(VTex *vt, const int *s4, LONG64 frame, int layout_before)
     }
     g_fl.n++;
 }
+/* 2026-12-25 E090 stage 2 (user: a black flash in the weapons menu, none reported by the copy above): the SAME check on the
+ * swapchain image itself, after the overlay, i.e. what goes to the window. A black run there while the game's picture of
+ * that frame is not dark = the black is made at the window level (present path / overlay / swapchain), not by the game.
+ * Also a short "dim" line (1-3 frames at half the brightness or less, then back) with the time, to match what the user saw. */
+static struct {
+    int made, n, hn, reports, dims_rep;
+    VkImage img; VMem imem; VkBuffer buf[FL_RING]; VMem bmem[FL_RING];
+    FlFrame ring[FL_RING], hist[FL_HIST];
+    int hgmean[FL_HIST];                       /* the game picture's brightness of the same frame (from the copy above; -1 = not known) */
+    LONG64 blacks, dims;
+} g_fs;
+static int fl_dimf(const FlFrame *a, const FlFrame *base) { return base->mean >= 35 && a->mean <= base->mean / 2; }
+static void fs_line(const char *what, int first, int count) {
+    char path[MAX_PATH + 16];
+    DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+    FILE *fp = NULL;
+    SYSTEMTIME st; GetLocalTime(&st);
+    if (n > 4) { strcpy(path + n - 4, "_flash.txt"); fp = fopen(path, "ab"); }
+    for (int pass = 0; pass < 2; pass++) {
+        FILE *o = pass ? fp : stdout;
+        if (!o) continue;
+        fprintf(o, "nvn_vk_flash: %s at frame %lld: %d frame(s), window brightness %d -> %d (black cells %d of 144), game picture of that frame %d (before %d) (%04d-%02d-%02d %02d:%02d:%02d)\n", what,
+                (long long)g_fs.hist[first].frame, count, g_fs.hist[first - 1].mean, g_fs.hist[first].mean, g_fs.hist[first].black, g_fs.hgmean[first], g_fs.hgmean[first - 1],
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        if (what[0] == 'B') for (int i = first - 1; i < g_fs.hn; i++) {
+            fprintf(o, "  %s frame %lld window map (game picture %d):\n", i < first ? "before" : i < first + count ? "BLACK " : "after ", (long long)g_fs.hist[i].frame, g_fs.hgmean[i]);
+            for (int y = 0; y < FL_H; y++) { fprintf(o, "    "); for (int x = 0; x < FL_W; x++) fprintf(o, "%02x ", g_fs.hist[i].lum[y * FL_W + x]); fprintf(o, "\n"); }
+        }
+        fflush(o);
+    }
+    if (fp) fclose(fp);
+}
+static void fs_analyse(FlFrame *f, int gmean, const uint8_t *px) {
+    int sum = 0, black = 0;
+    static unsigned char gam[256]; static int gam_made;
+    if (!gam_made) { for (int i = 0; i < 256; i++) { double v = pow((double)i / 255.0, 1.0 / 2.2) * 255.0 + 0.5; gam[i] = (unsigned char)(v > 255 ? 255 : v); } gam_made = 1; }
+    for (int i = 0; i < FL_W * FL_H; i++) {
+        int r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+        if (f->srgb) { r = gam[r]; g = gam[g]; b = gam[b]; }
+        int l = (r * 2 + g * 5 + b) >> 3, mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        f->lum[i] = (unsigned char)l; sum += l; if (mx <= 12) black++;
+    }
+    f->mean = sum / (FL_W * FL_H); f->black = black;
+    if (g_fs.hn == FL_HIST) { memmove(&g_fs.hist[0], &g_fs.hist[1], sizeof(FlFrame) * (FL_HIST - 1)); memmove(&g_fs.hgmean[0], &g_fs.hgmean[1], sizeof(int) * (FL_HIST - 1)); g_fs.hn--; }
+    g_fs.hgmean[g_fs.hn] = gmean; g_fs.hist[g_fs.hn++] = *f;
+    int last = g_fs.hn - 1;
+    for (int dim = 0; dim < 2; dim++) for (int k = 1; k <= 3; k++) {
+        int base = last - k - 1, all = 1;
+        if (base < 0) break;
+        int (*t)(const FlFrame *, const FlFrame *) = dim ? fl_dimf : fl_darkf;
+        if (base > 0 && t(&g_fs.hist[base], &g_fs.hist[base - 1])) continue;
+        for (int i = base + 1; i < last; i++) all &= t(&g_fs.hist[i], &g_fs.hist[base]);
+        if (!all || g_fs.hist[last].mean < g_fs.hist[base].mean - 30 || g_fs.hist[last].mean < 35) continue;
+        if (!dim) { g_fs.blacks++; if (g_fs.reports < 40) { g_fs.reports++; fs_line(g_fs.hgmean[base + 1] < 0 || g_fs.hgmean[base] < 0 ? "BLACK FLASH AT THE WINDOW (game picture brightness not known)" : g_fs.hgmean[base + 1] <= g_fs.hgmean[base] / 4 ? "BLACK FLASH AT THE WINDOW (the game picture was dark too)" : "BLACK FLASH AT THE WINDOW ONLY (the game picture was NOT dark: made after it)", base + 1, k); } dim = 2; }
+        else { g_fs.dims++; if (g_fs.dims_rep < 100) { g_fs.dims_rep++; fs_line("dim flicker (half brightness or less, then back)", base + 1, k); } }
+        break;
+    }
+}
+/* vk_present2, after overlay_draw: the swapchain image is in TRANSFER_DST. Returns 1 when it was left in TRANSFER_SRC. */
+static int fl_capture_sc(uint32_t index, LONG64 frame) {
+    if (!fl_on() || !g_sc_src || !g_fl.made) return 0;
+    if (!g_fs.made) {
+        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        VkMemoryRequirements rq;
+        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R8G8B8A8_UNORM; ci.extent.width = FL_W; ci.extent.height = FL_H; ci.extent.depth = 1; ci.mipLevels = 1; ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VKC(vkCreateImage(V.device, &ci, NULL, &g_fs.img));
+        vkGetImageMemoryRequirements(V.device, g_fs.img, &rq);
+        g_fs.imem = vmem_alloc(rq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        VKC(vkBindImageMemory(V.device, g_fs.img, g_fs.imem.mem, g_fs.imem.off));
+        for (int i = 0; i < FL_RING; i++) { g_fs.buf[i] = vbuf_new(FL_W * FL_H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_fs.bmem[i]); if (g_fs.bmem[i].map) memset(g_fs.bmem[i].map, 0, FL_W * FL_H * 4); }
+        g_fs.made = 1;
+        printf("nvn_vk_flash: window-level check on: the swapchain image (after the overlay) is read too; BLACK FLASH AT THE WINDOW / dim flicker lines\n");
+    }
+    int k = g_fs.n % FL_RING;
+    if (g_fs.ring[k].valid && g_fs.bmem[k].map) {
+        int gm = -1;      /* the game picture's brightness of the same frame: fl_capture analysed it just before (same ring step) */
+        for (int i = g_fl.hn - 1; i >= 0; i--) if (g_fl.hist[i].frame == g_fs.ring[k].frame) { gm = g_fl.hist[i].mean; break; }
+        fs_analyse(&g_fs.ring[k], gm, (const uint8_t *)g_fs.bmem[k].map);
+    }
+    memset(&g_fs.ring[k], 0, sizeof g_fs.ring[k]);
+    g_fs.ring[k].frame = frame; g_fs.ring[k].valid = 1; g_fs.ring[k].srgb = V.format.format == VK_FORMAT_B8G8R8A8_SRGB;
+    image_barrier(V.images[index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(g_fs.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    {
+        VkImageBlit b;
+        memset(&b, 0, sizeof b);
+        b.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.srcSubresource.layerCount = 1; b.dstSubresource = b.srcSubresource;
+        b.srcOffsets[1].x = (int)V.extent.width; b.srcOffsets[1].y = (int)V.extent.height; b.srcOffsets[1].z = 1;
+        b.dstOffsets[1].x = FL_W; b.dstOffsets[1].y = FL_H; b.dstOffsets[1].z = 1;
+        vkCmdBlitImage(R.cmd, V.images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_fs.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    }
+    image_barrier(g_fs.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    {
+        VkBufferImageCopy c;
+        memset(&c, 0, sizeof c);
+        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; c.imageSubresource.layerCount = 1; c.imageExtent.width = FL_W; c.imageExtent.height = FL_H; c.imageExtent.depth = 1;
+        vkCmdCopyImageToBuffer(R.cmd, g_fs.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_fs.buf[k], 1, &c);
+    }
+    g_fs.n++;
+    return 1;
+}
 static void fl_shutdown(void) {
     if (!g_fl.made) return;
     printf("nvn_vk_flash: %lld presented frames looked at, %lld WHITE FLASHES, %lld BLACK FLASHES (1-3 frames near white / black and back), %lld jumps that stayed (counted only with SSBU_VK_FLASHLOG=2)\n", (long long)g_fl.n, (long long)g_fl.flashes, (long long)g_fl.blacks, (long long)g_fl.jumps);
+    if (g_fs.made) {
+        printf("nvn_vk_flash: window level (swapchain image after the overlay): %lld frames, %lld BLACK FLASHES, %lld dim flickers\n", (long long)g_fs.n, (long long)g_fs.blacks, (long long)g_fs.dims);
+        for (int i = 0; i < FL_RING; i++) { vkDestroyBuffer(V.device, g_fs.buf[i], NULL); vmem_free(g_fs.bmem[i]); }
+        vkDestroyImage(V.device, g_fs.img, NULL); vmem_free(g_fs.imem);
+        g_fs.made = 0;
+    }
     for (int i = 0; i < FL_RING; i++) { vkDestroyBuffer(V.device, g_fl.buf[i], NULL); vmem_free(g_fl.bmem[i]); }
     vkDestroyImage(V.device, g_fl.img, NULL); vmem_free(g_fl.imem);
     g_fl.made = 0;

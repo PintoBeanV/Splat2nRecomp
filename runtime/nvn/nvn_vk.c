@@ -205,6 +205,7 @@ static int has_name(const VkExtensionProperties *e, uint32_t n, const char *name
 static void wait_last_submit(void);
 static void menu_vk_views_drop(void);                  /* U1 (nvn_vk_menu.c): its views of the swapchain images */
 static int g_mu_shot_src;                               /* U1: the swapchain images can be read back (SSBU_MENU_TEST only) */
+static int g_sc_src;                                    /* E090: the swapchain images can be read back for the flash detector (fl_capture_sc) */
 static void swapchain_destroy(void) {
     if (!V.swapchain) return;
     wait_last_submit();                                  /* also resets the fence for the next submit */
@@ -243,6 +244,10 @@ static int swapchain_create(void) {
     {   const char *mt = getenv("SSBU_MENU_TEST");             /* U1, test only: the settings menu's picture is read back from the swapchain image */
         g_mu_shot_src = mt && mt[0] && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         if (g_mu_shot_src) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT; }
+    {   /* E090: the flash detector also reads the swapchain image after the overlay (black flickers the window-texture copy did not see) */
+        const char *fe = getenv("SSBU_VK_FLASHLOG");
+        g_sc_src = (!fe || atoi(fe) != 0) && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        if (g_sc_src) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT; }
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
