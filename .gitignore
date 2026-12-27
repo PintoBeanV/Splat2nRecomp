@@ -114,3 +114,4 @@ __pycache__/
 /libs/editor_core/
 /games/splat2/editor/
 /OfflineBattle.bat
+!/tools/87_zip.py

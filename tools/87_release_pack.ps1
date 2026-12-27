@@ -118,7 +118,8 @@ $files = Get-ChildItem $R -Recurse -File
 "{0}: {1} files, {2:N0} MB" -f $name, $files.Count, (($files | Measure-Object Length -Sum).Sum / 1MB)
 if ($ok -and -not $NoZip) {
     $zip = Join-Path $Root "release\$name.zip"; if (Test-Path $zip) { Remove-Item $zip }
-    Compress-Archive -Path (Join-Path $R '*') -DestinationPath $zip -CompressionLevel Optimal
+    & python -I (Join-Path $PSScriptRoot '87_zip.py') $R $zip      # standard zip paths (Compress-Archive writes backslashes)
+if ($LASTEXITCODE) { throw 'zip failed' }
     "zip: $zip ({0:N0} MB)" -f ((Get-Item $zip).Length / 1MB)
 }
 if (-not $ok) { Write-Host 'RESULT: release check FAILED (no zip made)' -ForegroundColor Red; exit 1 }
