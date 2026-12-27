@@ -48,7 +48,8 @@ PutDir 'runtime\fonts_open' 'runtime\fonts_open' @('*.ttf', '*.txt', '*.md')    
 # the launcher's layout (tools/90_ui_editor.py) + the pictures it names: only art made for the project (games\splat2\ui\README.md)
 # the seed list (perf pass 2026-12-27, E091): our PC's pipeline keys + stage variant hashes (no game code or data); a new PC
 # copies it into its cache at the first start and makes those pipelines ahead (runtime/nvn/nvn_vk_m4.c vkc_seed)
-foreach ($s in 'pipes.bin', 'pipes_novi.bin', 'pipes_hot.bin') { if (Test-Path "cache\vk\$s") { Put "cache\vk\$s" "build\splat2\bin\assets\vk_seed\$s" } }
+python -I tools\87_seed_hb.py cache\vk cache\vk\drawn_hb.bin | Write-Host
+foreach ($s in 'pipes.bin', 'pipes_novi.bin', 'pipes_hot.bin', 'drawn_hb.bin') { if (Test-Path "cache\vk\$s") { Put "cache\vk\$s" "build\splat2\bin\assets\vk_seed\$s" } }
 if (Test-Path 'games\splat2\ui\layout.ini') { Put 'games\splat2\ui\layout.ini' 'build\splat2\bin\assets\ui\layout.ini' }
 if (Test-Path 'games\splat2\ui\img') { PutDir 'games\splat2\ui\img' 'build\splat2\bin\assets\ui\img' @('*.png', '*.jpg', '*.jpeg', '*.bmp') }
 # 2. the shader helper (Ryujinx's translator), self-contained: no .NET install needed

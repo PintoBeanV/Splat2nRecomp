@@ -115,3 +115,4 @@ __pycache__/
 /games/splat2/editor/
 /OfflineBattle.bat
 !/tools/87_zip.py
+!/tools/87_seed_hb.py

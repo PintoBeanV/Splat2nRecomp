@@ -104,9 +104,9 @@ static void vkc_seed(const char *d) {
     if (off && !atoi(off)) return;
     char exe[MAX_PATH]; DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
     char *sl = n ? strrchr(exe, '\\') : NULL; if (!sl) return; *sl = 0;
-    static const char *const files[] = {"pipes.bin", "pipes_novi.bin", "pipes_hot.bin"};
+    static const char *const files[] = {"pipes.bin", "pipes_novi.bin", "pipes_hot.bin", "drawn_hb.bin"};
     int copied = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         char src[MAX_PATH + 40], dst[260];
         snprintf(src, sizeof src, "%s\\assets\\vk_seed\\%s", exe, files[i]); snprintf(dst, sizeof dst, "%s/%s", d, files[i]);
         if (GetFileAttributesA(src) == INVALID_FILE_ATTRIBUTES || GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES) continue;
@@ -3462,6 +3462,16 @@ static void bld_used_load(void) {                  /* pipes.bin -> the stages' r
     }
     fclose(fp);
     printf("nvn_vk_bld: \"drawn before\": %lld pipelines in %s, %d distinct stage codes drawn (%lld stage records missing)\n", n, VK_PIPES_BIN, g_nused, miss);
+    /* 2026-12-27 (E091): a new PC has the seed list but none of its stage records yet: the shipped code hashes
+     * (drawn_hb.bin, tools/87_seed_hb.py) stand in, so the drawn variations are made first here too */
+    FILE *hf = fopen(vkc_file("drawn_hb.bin"), "rb");
+    char hm[8]; uint32_t hn = 0; int before = g_nused;
+    if (hf && fread(hm, 1, 8, hf) == 8 && !memcmp(hm, "SPDRHB01", 8) && fread(&hn, 4, 1, hf) == 1) {
+        uint64_t hb;
+        for (uint32_t i = 0; i < hn && fread(&hb, 8, 1, hf) == 1; i++) used_add(hb);
+        printf("nvn_vk_bld: \"drawn before\": %d more stage codes from the seed's drawn_hb.bin (%u listed)\n", g_nused - before, hn);
+    }
+    if (hf) fclose(hf);
 }
 static int bld_read(int f, uint8_t **raw) {        /* the container file into memory (the caller frees *raw); 0 = cannot */
     char path[400];
