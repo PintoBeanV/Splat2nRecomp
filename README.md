@@ -1,6 +1,7 @@
 # Splat2nRecomp
 
-An unofficial static recompilation of Splatoon 2 (v5.5.2) to PC. Single-player and offline only.
+An unofficial static recompilation of Splatoon 2 (v5.5.2) to PC. Single-player and offline only. Version 0.7.0 (first
+public beta).
 
 This repository and its releases contain **no game code or assets**. You need your own legally dumped copy of the game.
 Your PC turns it into the PC version during setup. Never use modified code online.
@@ -14,11 +15,16 @@ Your PC turns it into the PC version during setup. Never use modified code onlin
   - the 5.5.2 update, as an `.nsp` file,
   - Octo Expansion (optional, recommended), as an `.nsp` file,
   - your console's `prod.keys` and `title.keys` (Lockpick_RCM).
-  Or, instead of the files above, a folder with the game already extracted (`exefs` + `romfs`, with the 5.5.2 update applied).
+  Or a `.nup` file holding the game with the 5.5.2 update (and Octo Expansion if you have it): no keys needed.
+  Or a folder with the game already extracted (`exefs` + `romfs`, with the 5.5.2 update applied).
 - Free disk space for setup: about 20 GB while it runs, about 13 GB afterwards (with all shaders built).
 - Time: building the game takes about 30 minutes on a recent 8-core PC (longer on fewer cores), building all shaders about 1 to 3 hours more. Both run only once.
 
 ### Setup
+**With RecompLauncher:** find Splat2nRecomp, press Install and give it your files when it asks. The launcher keeps
+everything the game makes in its own data folder (`Splat2nRecomp.exe --data=<folder>`) and backs up your saves.
+
+**By hand:**
 1. Unzip the release anywhere you like (a folder you can write to, not Program Files).
 2. Start `Splat2nRecomp.exe`. The first time, it opens the setup:
    - **Your files**: point it to the files above. They stay where they are and are never uploaded anywhere.
@@ -28,13 +34,21 @@ Your PC turns it into the PC version during setup. Never use modified code onlin
      something. Recommended; you can also play right away and let it build in the background.
 3. Then the main menu opens: Continue, Save Files, Shaders, Options.
 
-Everything made from your game stays inside the Splat2nRecomp folder.
+Everything made from your game stays inside the Splat2nRecomp folder (or RecompLauncher's data folder).
+
+**Adding Octo Expansion later:** Options > GAME > Octo Expansion > "Add your DLC file...". Only the DLC is unpacked;
+nothing is compiled again.
+
+### Something went wrong?
+Options > GAME > Problem report > "Make a report zip". It collects the logs and settings (no saves, no game files, no
+keys; your user name, PC name and save names are taken out) and opens its folder. Open a GitHub issue, describe what
+happened and attach the zip. It is plain text inside if you want to read it first.
 
 ## Building it yourself (developers)
 - `recompiler/`: game-agnostic tools (NSO -> ELF, AArch64 -> C lifter, compile and link steps)
 - `runtime/`: game-agnostic host runtime (Switch services, NVN on Vulkan, input, audio)
 - `games/splat2/`: everything specific to Splatoon 2 (lifter config, patches, the launcher screens)
-- `prepare/`: the setup step a player's PC runs (`splat2nrecomp_prepare.py`)
+- `prepare/`: the setup step a player's PC runs (`splat2nrecomp_prepare.py`) and the problem report (`problem_report.py`)
 - `tools/`: numbered scripts. `tools/87_release_pack.ps1` makes a release from an allowlist; `tools/88_release_check.ps1` checks it.
 
 ## Credits
@@ -45,10 +59,16 @@ Everything made from your game stays inside the Splat2nRecomp folder.
 - **open-ead** (sead, agl) and the nnheaders project: library reference.
 - **Ryujinx** (MIT): its shader translator runs as the shader helper (`build/splat2/bin/shader_helper`).
 - **Kenney** (www.kenney.nl): Input Prompts 1.5 (CC0), the keyboard, mouse and gamepad icons.
+- **a55uka / nup** (MIT): the NUP file format spec; `recompiler/extract/nup.py` is our own reader written from it.
+- **RecompLauncher**: installing, updating and save backups for players.
 - Bundled in a release, each under its own licence (the licence files are next to them):
   LLVM / clang (Apache-2.0 with LLVM exception), hactool by SciresM (ISC), Python (PSF licence),
-  oead by leoetlino (GPL-2.0-or-later), python-lz4 (BSD), SDL3 (zlib), glslang (BSD/Apache-2.0), Dear ImGui (MIT).
-- Splat2nRecomp by Splat_Prodder.
+  oead by leoetlino (GPL-2.0-or-later), python-lz4 (BSD), python-zstandard (BSD), SDL3 (zlib), glslang (BSD/Apache-2.0),
+  Dear ImGui (MIT).
+- Splat2nRecomp by Splat_Prodder ([Recompster](https://github.com/Recompster) on GitHub).
+- Written together with **Claude** (Anthropic's AI, via Claude Code): much of the recompiler, runtime, launcher and
+  tools code was written by Claude under Splat_Prodder's direction and testing. Commits it helped with carry a
+  `Co-Authored-By: Claude` line.
 
 Splatoon is a trademark of Nintendo. This project is not affiliated with or endorsed by Nintendo.
 

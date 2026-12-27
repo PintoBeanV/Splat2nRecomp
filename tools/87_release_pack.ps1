@@ -62,7 +62,7 @@ Get-ChildItem runtime\nvn -File -Filter *.h | ForEach-Object { Put $_.FullName "
 Put 'runtime\game_shim.c' 'runtime\game_shim.c'
 PutDir 'runtime\nocrt' 'runtime\nocrt' @('*.c', '*.h')
 foreach ($f in '51_bnsh_extract.py', '52_mode_packs.py', '45_pick_actordb.py') { Put "tools\$f" "tools\$f" }
-# the lifter's function list: ADDRESSES ONLY (the first column), no names (user to OK shipping it at all)
+# the lifter's function list: ADDRESSES ONLY (the first column), no names; shipping it OK'd by the user 2026-12-27
 $roots = Join-Path $R 'games\splat2\function_roots_592C7051.tsv'; New-Item -ItemType Directory -Force (Split-Path $roots) | Out-Null
 Get-Content analysis\ghidra_main_functions.tsv | Where-Object { $_ -match '^[0-9a-fA-F]{10}\t' } | ForEach-Object { $_.Split("`t")[0] } | Set-Content $roots -Encoding ascii
 $gj = Get-Content games\splat2\game.json -Raw | ConvertFrom-Json
