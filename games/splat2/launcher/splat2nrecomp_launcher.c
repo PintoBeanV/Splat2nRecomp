@@ -91,6 +91,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
         CreateDirectoryW(data, NULL);
         swprintf(work, MAX_PATH, L"%s\\game", data); CreateDirectoryW(work, NULL);
         if (GetFileAttributesW(work) == INVALID_FILE_ATTRIBUTES) { fail(L"Could not make the game's data folder (RecompLauncher's --data)."); return 1; }
+        /* 2026-12-27: the options file lives in the data folder too, where RecompLauncher's Game Settings
+         * (recomplauncher.json "config" + "settings") read and write it: <data>\game\config\graphics.ini */
+        swprintf(p, MAX_PATH, L"%s\\config", work); CreateDirectoryW(p, NULL);
+        swprintf(p, MAX_PATH, L"%s\\config\\graphics.ini", work); SetEnvironmentVariableW(L"SSBU_GRAPHICS_CONFIG", p);
     } else swprintf(work, MAX_PATH, L"%s", root);
     SetEnvironmentVariableW(L"RT_INSTALL_DIR", root);
     swprintf(game, MAX_PATH, L"%s\\build\\splat2\\bin\\splat2nrecomp.exe", root);

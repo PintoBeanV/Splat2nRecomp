@@ -19,6 +19,8 @@ Known issues.
 - Takes `.nsp` / `.xci` with your keys, or one `.nup` file with no keys.
 - Octo Expansion can be added later: Options > GAME > Octo Expansion.
 - Works with RecompLauncher: everything the game makes stays in the launcher's data folder.
+- RecompLauncher shows Game Settings on the game's page (display, render resolution, VSync, input delay, texture
+  filtering, console mode, language); they are the same settings as the in-game Options menu.
 
 ### Performance
 - First visits are smooth on a new PC: the game ships the list of graphics pipelines it needs and makes them when it
