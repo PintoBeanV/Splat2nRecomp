@@ -66,7 +66,9 @@ happened and attach the zip. It is plain text inside if you want to read it firs
 - `runtime/`: game-agnostic host runtime (Switch services, NVN on Vulkan, input, audio)
 - `games/splat2/`: everything specific to Splatoon 2 (lifter config, patches, the launcher screens)
 - `prepare/`: the setup step a player's PC runs (`splat2nrecomp_prepare.py`) and the problem report (`problem_report.py`)
-- `tools/`: numbered scripts. `tools/87_release_pack.ps1` makes a release from an allowlist; `tools/88_release_check.ps1` checks it.
+- `tools/`: `11_link_boot.ps1` builds and links the game from a dump (`16`/`17` fetch and build the graphics libraries first),
+  `33` builds the shader helper, `59` the `Splat2nRecomp.exe` starter, `45`/`51`/`52` are used by the setup step,
+  `87_release_pack.ps1` makes a release from an allowlist and `88_release_check.ps1` checks it.
 
 ## Credits
 - **OpenSmash-Ultimate / ssbu-recomp** (GPL-3.0): `recompiler/extract/nso2elf.py` and `recompiler/lifter/recomp.py`

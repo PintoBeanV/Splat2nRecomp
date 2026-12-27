@@ -96,3 +96,20 @@ launcher.png
 /Record.bat
 __pycache__/
 *.pyc
+
+# development-only tools and the unfinished level editor: on the dev PC only (user 2026-12-27). A NEW tool is private
+# unless it is added to this list; the public ones build, prepare or pack the game.
+/tools/*
+!/tools/11_link_boot.ps1
+!/tools/16_fetch_gfx_deps.ps1
+!/tools/17_build_glslang.bat
+!/tools/33_build_shader_helper.ps1
+!/tools/45_pick_actordb.py
+!/tools/51_bnsh_extract.py
+!/tools/52_mode_packs.py
+!/tools/59_make_launcher.ps1
+!/tools/59_launcher_icon.py
+!/tools/87_release_pack.ps1
+!/tools/88_release_check.ps1
+/libs/editor_core/
+/games/splat2/editor/
