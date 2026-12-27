@@ -39,8 +39,11 @@ if ($LASTEXITCODE -ne 0) { throw 'release exe build failed (logs\87_release_pack
 Put 'build\splat2\release_bin\splat2nrecomp.exe' 'build\splat2\bin\splat2nrecomp.exe'
 foreach ($f in 'SDL3.dll', 'splat_glslang.dll') { Put "build\splat2\bin\$f" "build\splat2\bin\$f" }
 PutDir 'build\splat2\bin\assets\kenney_input' 'build\splat2\bin\assets\kenney_input'
-New-Item -ItemType Directory -Force (Join-Path $R 'build\splat2\config') | Out-Null
-PutDir 'runtime\fonts_open' 'runtime\fonts_open' @('*.ttf', '*.txt', '*.md')      # open-source stand-ins for the console's system fonts (Apache-2.0 / OFL-1.1 / GPL; README there)      # the game writes its defaults there
+New-Item -ItemType Directory -Force (Join-Path $R 'build\splat2\config') | Out-Null      # the game writes its defaults there
+PutDir 'runtime\fonts_open' 'runtime\fonts_open' @('*.ttf', '*.txt', '*.md')      # open-source stand-ins for the console's system fonts (Apache-2.0 / OFL-1.1 / GPL; README there)
+# the launcher's layout (tools/90_ui_editor.py) + the pictures it names: only art made for the project (games\splat2\ui\README.md)
+if (Test-Path 'games\splat2\ui\layout.ini') { Put 'games\splat2\ui\layout.ini' 'build\splat2\bin\assets\ui\layout.ini' }
+if (Test-Path 'games\splat2\ui\img') { PutDir 'games\splat2\ui\img' 'build\splat2\bin\assets\ui\img' @('*.png', '*.jpg', '*.jpeg', '*.bmp') }
 # 2. the shader helper (Ryujinx's translator), self-contained: no .NET install needed
 if (-not $SkipHelper) {
     $ErrorActionPreference = 'Continue'
