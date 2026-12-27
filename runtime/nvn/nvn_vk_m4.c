@@ -491,6 +491,15 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     }
     LONG64 t0 = tk();
     v = stage_ensure(&src, ssrc_hb(&src), key, fo, &how);
+    {   static const char *mc; static int mc_init;      /* 2026-12-27 (E091 store gap): SPLAT_MISS_CODE=<dir>: the code of a stage made at the draw, to find its source file */
+        if (!mc_init) { mc = getenv("SPLAT_MISS_CODE"); mc_init = 1; if (mc) CreateDirectoryA(mc, NULL); }
+        if (mc && how && v && src.code && src.code_len > 0) {
+            char fn[300]; snprintf(fn, sizeof fn, "%s/%d_%016llx.bin", mc, s, (unsigned long long)v->hb);
+            FILE *mf = GetFileAttributesA(fn) == INVALID_FILE_ATTRIBUTES ? fopen(fn, "wb") : NULL;
+            if (mf) { fwrite(src.code, 1, (size_t)src.code_len, mf); fclose(mf); }
+            snprintf(fn, sizeof fn, "%s/%d_%016llx.cd", mc, s, (unsigned long long)v->hb);
+            if (src.cdata && src.cdata_size && GetFileAttributesA(fn) == INVALID_FILE_ATTRIBUTES && (mf = fopen(fn, "wb"))) { fwrite(src.cdata, 1, src.cdata_size, mf); fclose(mf); }
+        } }
     if (how) { LONG64 dt = tk() - t0; hold_note(how == 1 ? H_STAGE_DRAW : H_STAGE_WAIT, dt); g_tm[6] += dt;
         if (holdlog_on()) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
             printf("nvn_vk_hold: frame %lld (%s): %s STAGE %s, %.2f ms: program #%d, code %016llx, key asked %x %x %x %x (kept %x %x %x %x), forced outputs %x; %s\n", (long long)nvn_front_frame_next(), g_in_fight ? "fight" : "no fight",
