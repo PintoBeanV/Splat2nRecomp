@@ -1233,7 +1233,9 @@ void draw_shd_saving() {
 enum { MM_CONT, MM_SAVES, MM_SHD, MM_OPT, MM_MODS, MM_EXIT, MM_N };
 const char *const MM_LAB[MM_N] = {"Continue", "Save Files", "Shaders", "Options", "Mods", "Exit"};
 const float MM_W = 470, MM_X = (W - 470) / 2, MM_Y0 = 262, MM_ROW = 56, MM_H = 46;
-int latest_slot() { for (int i = 0; i < g_nslot; i++) if (g_slot[i].has_save && !g_slot[i].is_new) return i; return -1; }      // slots are sorted newest first
+bool g_nosaves_test = false;                                 // SPLAT_PICKER_NOSAVES=1: the menu as if there were no saves (test shots, editor)
+int new_slot() { for (int i = 0; i < g_nslot; i++) if (g_slot[i].is_new) return i; return -1; }
+int latest_slot() { if (g_nosaves_test) return -1; for (int i = 0; i < g_nslot; i++) if (g_slot[i].has_save && !g_slot[i].is_new) return i; return -1; }      // slots are sorted newest first
 #ifdef RECOMP_RELEASE      /* release build (RELEASE_PLAN.md): the first release is the main game: no Mods row, no Campaign Kettle */
 enum { V_NBTN = 0 };      /* the visualizer's start buttons: removed (user 2026-12-27); the start code stays for later */
 #else
@@ -1241,7 +1243,7 @@ enum { V_NBTN = 0 };
 #endif
 #define MM_HIDE_MODS ui_release_look()                  /* the release; or SPLAT_UI_RELEASE=1: the editor's look of it */
 bool mm_hidden(int i) { return i == MM_MODS && MM_HIDE_MODS; }
-bool mm_live(int i) { return !mm_hidden(i) && (i != MM_CONT || latest_slot() >= 0); }
+bool mm_live(int i) { return !mm_hidden(i); }             // Continue is "Start a New Save" when there is no save
 float mm_y(int i) { return MM_Y0 + (i - (MM_HIDE_MODS && i > MM_MODS ? 1 : 0)) * MM_ROW + (MM_HIDE_MODS ? MM_ROW / 2 : 0); }
 const char *const MM_ID[MM_N] = {"main.btn.continue", "main.btn.saves", "main.btn.shaders", "main.btn.options", "main.btn.mods", "main.btn.exit"};
 /* the main menu's layout (v2): Continue = a wide card, the other buttons a row under it */
@@ -1323,6 +1325,7 @@ void draw_main() {
         float sc = 1 + 0.03f * a, bob = a * 3 * sinf((float)S.t * 3.0f);
         S.rt->SetTransform(D2D1::Matrix3x2F::Rotation(-1.2f, D2D1::Point2F(cx, cy)) * D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(cx, cy)) * old);
         Col ink = ls >= 0 ? card_col(g_slot[ls]) : Col{0.17f, 0.13f, 0.23f};
+        int ns = new_slot();
         D2D1_ROUNDED_RECT rr = {D2D1::RectF(x0, y0, x1, y1), 24, 24};
         D2D1_ROUNDED_RECT sh = rr; sh.rect.left += 7; sh.rect.top += 9; sh.rect.right += 7; sh.rect.bottom += 9;
         S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.45f)); S.rt->FillRoundedRectangle(sh, S.br);
@@ -1359,9 +1362,19 @@ void draw_main() {
                 }
                 ui_end();
             }
-        } else {
-            otext("No save yet", x0 + 40, y0 + 22, 500, AL_L, true, 40, D2D1::ColorF(1, 1, 1, 0.55f));
-            otext("Open Save Files to start a new game", x0 + 42, y0 + 80, 560, AL_L, false, 20, D2D1::ColorF(1, 1, 1, 0.7f));
+        } else {                                         /* no save yet: the card starts a new one (user 2026-12-27) */
+            float px = x0 + 70, py = cy + bob, ox = 0, oy = 0;
+            if (ns >= 0 && ns < 64) {
+                if (g_art.nsplash) ink_centre(g_art.splash[g_slot[ns].splash], 150, 150, g_slot[ns].tilt * 8, &ox, &oy);
+                bitmap(S.splash[ns], px - ox, py - oy, 150, 150, g_slot[ns].tilt * 8);
+            }
+            S.br->SetColor(D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
+            S.rt->FillRoundedRectangle({D2D1::RectF(px - 30, py - 9, px + 30, py + 9), 4, 4}, S.br);
+            S.rt->FillRoundedRectangle({D2D1::RectF(px - 9, py - 30, px + 9, py + 30), 4, 4}, S.br);
+            UiEl *te = ui_begin("main.new_save_text", x0 + 170, cy, UK_TEXT | UK_COL);
+            ctext(ui_text(te, "Start a New Save"), x0 + 170, cy - 16, true, 46, ui_c4(te, D2D1::ColorF(1, 1, 1, 1)), true, true);
+            ctext("Pick a name, then jump into Inkopolis", x0 + 172, cy + 30, false, 20, D2D1::ColorF(1, 1, 1, 0.8f), true, true);
+            ui_end();
         }
         S.rt->SetTransform(old);
         ui_end();
@@ -1393,7 +1406,10 @@ void draw_main() {
 void say(const char *m);
 void activate();
 void mm_choose(int i) {
-    if (!mm_live(i)) { if (i == MM_CONT) say("No save yet: open Save Files to make one"); return; }
+    if (!mm_live(i)) return;
+    if (i == MM_CONT && latest_slot() < 0) {             // no save: Save Files with the new save's name box open
+        int ns = new_slot(); S.screen = 1; if (ns >= 0) { S.sel = ns; S.naming = 1; S.newname[0] = 0; } return;
+    }
     switch (i) {
     case MM_CONT: S.sel = latest_slot(); activate(); S.wipe_x = W / 2; S.wipe_y = mm_y(MM_CONT) + MM_H / 2; break;
     case MM_SAVES: S.screen = 1; break;
@@ -1719,6 +1735,17 @@ void wtext(const char *u8, float x, float y, float w, float size, D2D1_COLOR_F c
     S.br->SetColor(col); S.rt->DrawTextLayout(D2D1::Point2F(x, y), l, S.br);
     rel(l);
 }
+/* wrapped text whose ink is centred on cy (one line or several) */
+void wtext_c(const char *u8, float x, float cy, float w, float size, D2D1_COLOR_F col, bool bold = false) {
+    WCHAR s[600]; MultiByteToWideChar(CP_UTF8, 0, u8, -1, s, 600);
+    IDWriteTextFormat *f = fmt(bold, size); IDWriteTextLayout *l = NULL;
+    if (!f || FAILED(S.dw->CreateTextLayout(s, (UINT32)wcslen(s), f, w, 400, &l))) return;
+    l->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP); l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    DWRITE_OVERHANG_METRICS ov = {}; l->GetOverhangMetrics(&ov);
+    float y0 = -ov.top, y1 = 400 + ov.bottom;
+    S.br->SetColor(col); S.rt->DrawTextLayout(D2D1::Point2F(x, cy - (y0 + y1) / 2), l, S.br);
+    rel(l);
+}
 void check_mark(float cx, float cy, float r, D2D1_COLOR_F col);      // (below, the trackers')
 void wz_button(int b, const char *lab, bool primary, bool live = true) {
     float x0, y0, x1, y1; wz_btn_rect(b, &x0, &y0, &x1, &y1);
@@ -1780,8 +1807,8 @@ void draw_wizard() {
         for (int i = 0; i < 4; i++) {
             float yy = y + 4 + i * 72;
             S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.07f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 30, yy, W - x + 30, yy + 66), 12, 12), S.br);
-            otext(st[i][0], x - 10, yy + 1, 300, AL_L, true, 22, c4(i == 0 ? PINK : i == 1 ? INKS[1] : i == 2 ? YELLOW : INKS[4]));
-            wtext(st[i][1], x + 240, yy + 6, W - 2 * x - 230, 15, w8);
+            ctext(st[i][0], x - 10, yy + 33, true, 22, c4(i == 0 ? PINK : i == 1 ? INKS[1] : i == 2 ? YELLOW : INKS[4]), true, true);      // centred in the box (user 2026-12-27)
+            wtext_c(st[i][1], x + 240, yy + 33, W - 2 * x - 230, 15, w8);
         }
         ui_end();
         wz_buttons_begin(); for (int b = 0; b < 2; b++) wz_button(b, wz_btn_label(b), b == 0); ui_end();
@@ -1799,11 +1826,12 @@ void draw_wizard() {
             const char *why; int s = wf_state(i, &why);
             Col sc = s == 1 ? INKS[1] : s == 2 ? Col{0.55f, 0.55f, 0.62f} : s == 0 ? YELLOW : ORANGE;
             S.br->SetColor(c4(sc)); S.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(WZ_X + 44, y + WR_H / 2), 9, 9), S.br);
-            otext(WF_LAB[i], WZ_X + 66, y + 5, 260, AL_L, true, 22, w1);
+            const float my = y + WR_H / 2;                   // the row's middle: name above, file below, centred as a pair (user 2026-12-27)
+            ctext(WF_LAB[i], WZ_X + 66, my - 10, true, 22, w1, true, true);
             const char *shown = Z.file[i][0] ? (i == WF_GAME && Z.game_folder ? Z.file[i] : base_of(Z.file[i])) : "";
             char a[200]; snprintf(a, sizeof a, "%s", shown); if (strlen(a) > 58) { memmove(a + 3, a + strlen(a) - 55, 56); a[0] = a[1] = a[2] = '.'; }
-            text(a[0] ? a : "(not chosen)", WZ_X + 66, y + 36, 520, AL_L, false, 15, a[0] ? w8 : w6);
-            text(why, WZ_X + 300, y + 11, 300, AL_L, false, 14, c4(sc, s == 2 ? 0.8f : 1));
+            ctext(a[0] ? a : "(not chosen)", WZ_X + 66, my + 14, false, 15, a[0] ? w8 : w6, false, true);
+            ctext(why, WZ_X + 300, my - 10, false, 14, c4(sc, s == 2 ? 0.8f : 1), false, true);
         }
         static const char *const lb[WB_N] = {"Choose file...", "Folder...", "Choose file...", "Choose file...", "Clear", "Choose file...", "Choose file...", "Back", "Build the game"};
         ui_end();
@@ -3372,6 +3400,7 @@ int shot(const char *path) {                             // test aid: render off
         e = getenv("SPLAT_PICKER_OPT"); S.panel = e ? atoi(e) : 0;      // 1 Options, 2 Mods
         e = getenv("SPLAT_PICKER_OPT_TAB"); if (e && S.panel == 2) { m_tab(atoi(e)); e = getenv("SPLAT_PICKER_OPT_ROW"); if (e) M.sel = atoi(e); }      // Mods
         e = getenv("SPLAT_PICKER_OPT_TAB"); if (e && S.panel == 1) { opt_tab(atoi(e)); e = getenv("SPLAT_PICKER_OPT_ROW"); if (e) O.sel = atoi(e); }      // Options tab 0..2, row
+        g_nosaves_test = getenv("SPLAT_PICKER_NOSAVES") && atoi(getenv("SPLAT_PICKER_NOSAVES"));
         e = getenv("SPLAT_PICKER_SEL"); S.sel = e ? (atoi(e) < 0 ? (g_nslot ? g_nslot - 1 : 0) : atoi(e) % (g_nslot ? g_nslot : 1)) : 0;      // -1 = the last card (New save)
         e = getenv("SPLAT_PICKER_NAME"); if (e && g_slot[S.sel].is_new) { S.naming = 1; snprintf(S.newname, sizeof S.newname, "%s", e); }
         e = getenv("SPLAT_PICKER_MENU"); if (e && !g_slot[S.sel].is_new) { S.screen = 1; kettle_start(); int n = atoi(e); if (n >= 300) { v_tab(2); n -= 300; } else if (n >= 200) { v_tab(1); n -= 200; } if (n > 0) { S.menu_sel = n - 1; if (!S.vtab && n - 1 < 5) S.hsec = n - 1; } }      /* the visualizer open: n = item+1 (101..103 the start buttons), +200 = the Octo tab; 0 = as opened */
