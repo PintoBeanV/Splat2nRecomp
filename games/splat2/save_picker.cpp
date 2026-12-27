@@ -237,9 +237,11 @@ void read_progress(Slot &s) {
     for (int r = 0; r < 85; r++) { size_t o = 0x86808 + (size_t)r * 20; s.oc_cake[r] = u32(o); s.oc_clear[r] = u32(o + 4); s.oc_state[r] = u32(o + 8); }
     int zap = 0, scr = 0, sar = 0;
     for (int r = 0; r < 128; r++) if (u32(0x3ad48 + (size_t)r * 0x3c) == 28) s.canyon = true;      // campaign kettle (stage 28)
-    for (int r = 0; r < 40; r++) {
+    /* levels 1..27 AND the bosses 101..105 (user 2026-12-27: the playthrough save showed 27/32 zapfish with every boss beaten; the boss
+     * records also carry the 5 boss-bonus sardinium in bit 1: 36 hidden + 5 = 41) */
+    for (int r = 0; r < 128; r++) {
         size_t o = 0x3ad48 + (size_t)r * 0x3c;
-        if (u32(o) < 1 || u32(o) > 40) continue;
+        if (lv_index(u32(o)) < 0) continue;
         if (u32(o + 4) == 3) zap++;
         scr += u32(o + 8) & 1; sar += (u32(o + 8) >> 1) & 1;
     }
@@ -881,10 +883,15 @@ void draw_card(int i) {
         }
         ui_end();
         {   /* the completion ribbons: only those earned (orange Hero Mode, purple Octo Expansion; star = 100 %) */
-            Comp ch = comp_hero(s), co = comp_octo(s); float rx = x + 14, ry = y + 98 + bob;      // pinned to the save book like medals
+            /* closed card: pinned to the save book like medals; opened: in the free space under the book (user 2026-12-27),
+             * a little bigger, side by side under the book's middle */
+            Comp ch = comp_hero(s), co = comp_octo(s);
+            int nr = (ch.beaten ? 1 : 0) + (co.beaten ? 1 : 0);
+            float k = sel, r = 17 + 4 * k, gap = 38 + 10 * k, bx = x - 8;
+            float rx = (x + 14) + ((bx - (nr > 1 ? gap / 2 : 0)) - (x + 14)) * k, ry = (y + 98) + 70 * k + bob;
             ui_begin("saves.card.ribbons", x + 33, y + 98);
-            if (ch.beaten) { ribbon(rx, ry, 17, ORANGE, comp_full(ch), false); rx += 38; }
-            if (co.beaten) ribbon(rx, ry + 3, 17, PURPLE, comp_full(co), false);
+            if (ch.beaten) { ribbon(rx, ry, r, ORANGE, comp_full(ch), false); rx += gap; }
+            if (co.beaten) ribbon(rx, ry + 3 * (1 - k), r, PURPLE, comp_full(co), false);
             ui_end();
         }
         char lv[48]; snprintf(lv, sizeof lv, "Lv. %s", s.stat[ST_LEVEL][0] ? s.stat[ST_LEVEL] : "?");
