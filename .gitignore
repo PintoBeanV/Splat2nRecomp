@@ -113,3 +113,4 @@ __pycache__/
 !/tools/88_release_check.ps1
 /libs/editor_core/
 /games/splat2/editor/
+/OfflineBattle.bat
