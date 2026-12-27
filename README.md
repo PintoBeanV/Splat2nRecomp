@@ -12,8 +12,9 @@ Your PC turns it into the PC version during setup. Never use modified code onlin
 ## Playing it
 
 ### What you need
-- A Windows 10 or 11 PC (64-bit) with a graphics card that supports Vulkan.
-- Your own Switch dumps, made on your own console:
+- A Windows 10 or 11 PC (64-bit) with a graphics card (or built-in graphics) that supports Vulkan, and 16 GB of RAM
+  (less is not tested yet). See "Tested on" below for the PC it is played on.
+- Your own Switch dumps, made on your own console (step by step: [docs/DUMPING.md](docs/DUMPING.md)):
   - Splatoon 2 (the game), as an `.nsp` or `.xci` file (nxdumptool),
   - the 5.5.2 update, as an `.nsp` file,
   - Octo Expansion (optional, recommended), as an `.nsp` file,
@@ -57,6 +58,7 @@ Everything made from your game stays inside the Splat2nRecomp folder (or RecompL
 nothing is compiled again.
 
 ### Something went wrong?
+First check [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). If it is not there:
 Options > GAME > Problem report > "Make a report zip". It collects the logs and settings (no saves, no game files, no
 keys; your user name, PC name and save names are taken out) and opens its folder. Open a GitHub issue, describe what
 happened and attach the zip. It is plain text inside if you want to read it first.
