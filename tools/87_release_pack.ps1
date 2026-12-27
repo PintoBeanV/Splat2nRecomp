@@ -33,6 +33,7 @@ function PutDir([string]$src, [string]$dst, [string[]]$include = @('*')) {      
 Put 'Splat2nRecomp.exe' 'Splat2nRecomp.exe'
 [IO.File]::WriteAllText((Join-Path $R 'VERSION.txt'), "$ver`n")      # the problem report reads it
 Put 'prepare\problem_report.py' 'prepare\problem_report.py'      # Options > GAME > Problem report
+Put 'CHANGELOG.md' 'CHANGELOG.md'
 Put 'games\splat2\recomplauncher.json' 'recomplauncher.json'      # RecompLauncher's setup file (RELEASE_PLAN.md section 3)
 # the game program built as a RELEASE (link.py --release: -DRECOMP_RELEASE = no Mods, no Campaign Kettle, no Testing tab, no debug keys)
 $ErrorActionPreference = 'Continue'
