@@ -604,7 +604,9 @@ float card_h(int i) {
     if (g_slot[i].is_new) return H_NEW + (S.naming && S.sel == i ? 44.0f : 0.0f);
     return H_BASE + (H_OPEN - H_BASE) * S.sel_anim[i];
 }
-float card_y0(int i) { float y = LIST_TOP; for (int k = 0; k < i; k++) y += card_h(k) + GAP; return y; }     // unscrolled
+/* the list starts below the title, wherever the layout moved it (user 2026-12-27: the title sat on the first card) */
+float list_top() { UiEl *e = ui_find("saves.title", false); return LIST_TOP + (e && !e->hide && e->dy > 0 ? e->dy : 0); }
+float card_y0(int i) { float y = list_top(); for (int k = 0; k < i; k++) y += card_h(k) + GAP; return y; }     // unscrolled
 float card_y(int i) { return card_y0(i) - S.scroll; }
 void ui_unmap(const char *id, float ax, float ay, float *x, float *y);
 /* where a splat picture's ink is centred, from the picture's middle, drawn w x h and turned deg degrees (cached per picture) */
@@ -624,7 +626,7 @@ int card_at(float x, float y) {
     for (int i = 0; i < g_nslot; i++) {
         float cy = card_y(i), ux = x, uy = y;            // the card as the layout moved it (layout.ini saves.card / saves.new)
         ui_unmap(g_slot[i].is_new ? "saves.new" : "saves.card", LIST_X + CARD_W / 2, cy + card_h(i) / 2, &ux, &uy);
-        if (ux >= LIST_X - 110 && ux < LIST_X + CARD_W && uy >= cy && uy < cy + card_h(i) && y > LIST_TOP - 20 && y < LIST_BOT + 10) return i;
+        if (ux >= LIST_X - 110 && ux < LIST_X + CARD_W && uy >= cy && uy < cy + card_h(i) && y > list_top() - 20 && y < LIST_BOT + 10) return i;
     }
     return -1;
 }
@@ -836,7 +838,7 @@ const bool SHOW_PLAYER_LEVEL = false;                   // the save cards' and t
 void draw_card(int i) {
     Slot &s = g_slot[i];
     float x = LIST_X, y = card_y(i), h = card_h(i), sel = S.sel_anim[i];
-    if (y + h < LIST_TOP - 60 || y > LIST_BOT + 60) return;
+    if (y + h < list_top() - 60 || y > LIST_BOT + 60) return;
     float sc = 1 + 0.03f * sel, cx = x + CARD_W / 2, cy = y + h / 2;
     /* layout elements (shared by every card): saves.card / saves.new = the card itself, its parts below it */
     UiEl *ce = ui_begin(s.is_new ? "saves.new" : "saves.card", cx, cy, s.is_new ? UK_COL : 0);
@@ -2525,8 +2527,17 @@ void draw() {
     if (S.screen == 2) draw_wizard();
     else if (S.screen == 0) { draw_main(); draw_footer_band("main.footer_band"); draw_footer(); }
     else {
+        /* cards fade out just under the title and just above the key hints (user 2026-12-27), not cut or covered */
+        ID2D1GradientStopCollection *gs = NULL; ID2D1LinearGradientBrush *fade = NULL; ID2D1Layer *ly = NULL;
+        float t0 = list_top() - 26, t1 = list_top() + 4, b0 = H - 82, b1 = H - 62;
+        D2D1_GRADIENT_STOP st[4] = {{0, D2D1::ColorF(0, 0, 0, 0)}, {(t1 - t0) / (b1 - t0), D2D1::ColorF(0, 0, 0, 1)}, {(b0 - t0) / (b1 - t0), D2D1::ColorF(0, 0, 0, 1)}, {1, D2D1::ColorF(0, 0, 0, 0)}};
+        if (SUCCEEDED(S.rt->CreateGradientStopCollection(st, 4, &gs)) && SUCCEEDED(S.rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, t0), D2D1::Point2F(0, b1)), gs, &fade)) && SUCCEEDED(S.rt->CreateLayer(&ly)))
+            S.rt->PushLayer(D2D1::LayerParameters(D2D1::RectF(g_vx0, t0, g_vx1, b1), NULL, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 1.0f, fade), ly);
+        else { rel(ly); ly = NULL; }
         for (int i = 0; i < g_nslot; i++) if (i != S.sel) draw_card(i);
         draw_card(S.sel);                                // the chosen one on top (it is bigger)
+        if (ly) S.rt->PopLayer();
+        rel(ly); rel(fade); rel(gs);
         draw_bands();
         draw_footer();
     }
@@ -3325,7 +3336,7 @@ void update(double dt) {
     /* keep the selection in view: centre it, without scrolling past either end (targets use the opened sizes) */
     float total = 0, ys = 0;
     for (int i = 0; i < g_nslot; i++) { float h = g_slot[i].is_new ? H_NEW : i == S.sel ? H_OPEN : H_BASE; if (i == S.sel) ys = total + h / 2; total += h + GAP; }
-    float view = LIST_BOT - LIST_TOP, want = ys - view / 2;
+    float view = LIST_BOT - list_top(), want = ys - view / 2;
     if (want > total - GAP - view) want = total - GAP - view;
     if (want < 0) want = 0;
     S.scroll += (want - S.scroll) * (float)(1 - exp(-dt * 10));
