@@ -1,7 +1,7 @@
 # Splat2nRecomp
 
 An unofficial static recompilation of Splatoon 2 (v5.5.2) to PC. Single-player and offline only. Version 0.7.0 (first
-public beta).
+public beta). What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 **Hero Mode is fully tested:** the whole story, from the tutorial to the final boss, has been played through on PC.
 **Octo Expansion is coming very soon** (it can already be added, but it has not been played through yet).
