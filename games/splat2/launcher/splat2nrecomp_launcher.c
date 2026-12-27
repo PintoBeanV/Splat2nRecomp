@@ -2,7 +2,10 @@
  * Splat2nRecomp.exe (user 2026-12-10): the double-click way in, instead of Play.bat. A Windows-subsystem program (no console)
  * that sits in the project folder and starts build\splat2\bin\splat2nrecomp.exe the way tools/20_playtest.ps1 does for a normal
  * run: the launcher's main menu (SPLAT_PICKER=1), logs to logs\play (stdout.txt / stderr.txt), English, the
- * diagnostic switches cleared. Extra command-line words are passed on to the game. Build: tools/59_make_launcher.ps1. */
+ * diagnostic switches cleared. Extra command-line words are passed on to the game. Build: tools/59_make_launcher.ps1.
+ * RecompLauncher (RELEASE_PLAN.md item 1, 2026-12-27): with --data=<folder> (or "--data <folder>", or RECOMPLAUNCHER_DATA)
+ * the game runs in <folder>\game: everything it writes (saves, config, cache, logs, the game built by the prepare step)
+ * goes there and the install folder stays read-only. RT_INSTALL_DIR tells the game where its own files are. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -60,20 +63,44 @@ static HANDLE out_file(const wchar_t *path) {
     return CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
+/* --data=<dir> / --data <dir> taken out of the command line (into data); the rest stays in args */
+static void take_data_arg(PWSTR args, wchar_t *data) {
+    if (!args) return;
+    wchar_t *a = wcsstr(args, L"--data");
+    if (!a || (a != args && a[-1] != L' ')) return;
+    wchar_t *v = a + 6, *end;
+    if (*v != L'=' && *v != L' ') return;
+    v++; while (*v == L' ') v++;
+    if (*v == L'"') { v++; end = wcschr(v, L'"'); if (!end) end = v + wcslen(v); }
+    else { end = wcschr(v, L' '); if (!end) end = v + wcslen(v); }
+    size_t L = (size_t)(end - v); if (L >= MAX_PATH) L = MAX_PATH - 1;
+    wmemcpy(data, v, L); data[L] = 0;
+    if (*end == L'"') end++;
+    wmemmove(a, end, wcslen(end) + 1);
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
     (void)inst; (void)prev; (void)show;
-    wchar_t root[MAX_PATH], game[MAX_PATH], logs[MAX_PATH], p[MAX_PATH];
+    wchar_t root[MAX_PATH], game[MAX_PATH], logs[MAX_PATH], p[MAX_PATH], data[MAX_PATH] = {0}, work[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, root, MAX_PATH);
     if (!n || n >= MAX_PATH) { fail(L"Could not find the program's own folder."); return 1; }
     wchar_t *slash = wcsrchr(root, L'\\'); if (slash) *slash = 0;
+    take_data_arg(args, data);
+    if (!data[0]) GetEnvironmentVariableW(L"RECOMPLAUNCHER_DATA", data, MAX_PATH);
+    if (data[0]) {                                       /* RecompLauncher's data folder: the game works in <data>\game */
+        CreateDirectoryW(data, NULL);
+        swprintf(work, MAX_PATH, L"%s\\game", data); CreateDirectoryW(work, NULL);
+        if (GetFileAttributesW(work) == INVALID_FILE_ATTRIBUTES) { fail(L"Could not make the game's data folder (RecompLauncher's --data)."); return 1; }
+    } else swprintf(work, MAX_PATH, L"%s", root);
+    SetEnvironmentVariableW(L"RT_INSTALL_DIR", root);
     swprintf(game, MAX_PATH, L"%s\\build\\splat2\\bin\\splat2nrecomp.exe", root);
     if (GetFileAttributesW(game) == INVALID_FILE_ATTRIBUTES) {
         fail(L"The game is not built yet:\nbuild\\splat2\\bin\\splat2nrecomp.exe is missing.\n\nRun tools\\11_link_boot.ps1 first.");
         return 1;
     }
-    swprintf(logs, MAX_PATH, L"%s\\logs", root); CreateDirectoryW(logs, NULL);
-    swprintf(logs, MAX_PATH, L"%s\\logs\\play", root); CreateDirectoryW(logs, NULL);
-    keep_last_run(root, logs);
+    swprintf(logs, MAX_PATH, L"%s\\logs", work); CreateDirectoryW(logs, NULL);
+    swprintf(logs, MAX_PATH, L"%s\\logs\\play", work); CreateDirectoryW(logs, NULL);
+    keep_last_run(work, logs);
     clear_dir_files(logs);
 
     /* a normal run: the launcher's main menu, no test or diagnostic switches left over from the shell */
@@ -94,7 +121,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
     STARTUPINFOW si = {sizeof si}; PROCESS_INFORMATION pi = {0};
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = so; si.hStdError = se;
-    BOOL ok = CreateProcessW(game, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, root, &si, &pi);
+    BOOL ok = CreateProcessW(game, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, work, &si, &pi);
     if (so != INVALID_HANDLE_VALUE) CloseHandle(so);
     if (se != INVALID_HANDLE_VALUE) CloseHandle(se);
     if (!ok) { fail(L"Could not start build\\splat2\\bin\\splat2nrecomp.exe."); return 1; }

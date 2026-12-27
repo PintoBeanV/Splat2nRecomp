@@ -2025,7 +2025,7 @@ void opt_audio() {                                       // the sound device ope
     for (int i = 1; i < O.ndev; i++) if (cur && !strcmp(cur, O.devs[i])) O.dev = i;
     if (cur && cur[0] && !O.dev && O.ndev < 16) { snprintf(O.devs[O.ndev], 128, "%s", cur); O.missing = O.dev = O.ndev++; }      // the saved choice stays visible
 }
-int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 10; }
+int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 11; }
 bool dlc_added() { return dir_has_files("dump\\dlc_romfs"); }       // Octo Expansion's data is extracted
 float sens_frac(float s) { return logf(s / 0.1f) / logf(50.0f); }         // 0.1 .. 5.0, logarithmic like the Esc menu
 float frac_sens(float f) { return 0.1f * powf(50.0f, f < 0 ? 0 : f > 1 ? 1 : f); }
@@ -2090,6 +2090,8 @@ void opt_row(int i, ORow *r) {
             if (dlc_added()) { r->kind = OK_INFO; snprintf(r->value, 96, "Added"); r->help = "Octo Expansion is in: the Deepsea Metro is in the game (reach it from Inkopolis Square)."; }
             else { r->kind = OK_BUTTON; snprintf(r->value, 96, "Add your DLC file..."); r->help = "Pick your Octo Expansion dump (.nsp with your keys, or .nup). Only the DLC is extracted and its shaders found: a few minutes, nothing is compiled again."; }
             break;
+        case 10: r->label = "Problem report"; r->kind = OK_BUTTON; snprintf(r->value, 96, "Make a report zip");
+            r->help = "Something went wrong? This makes one zip with the logs and settings (no saves, game files or keys; your user name, PC name and save names are taken out) and opens its folder. Attach it to your bug report."; break;
         }
     } else switch (i) {
     case 0: r->label = "Mouse moves"; snprintf(r->value, 96, "%s", O.ip.mouse_mode == MOUSE_MOTION ? "Motion controls" : O.ip.mouse_mode == MOUSE_RSTICK ? "Right stick" : "Nothing");
@@ -2117,6 +2119,18 @@ void opt_row(int i, ORow *r) {
 void gfx_set(const char *k, const char *v) { gfx_ini_set(k, v); }
 /* Options > GAME > Octo Expansion: pick the DLC, then the setup's Build page runs prepare, which only extracts the DLC and
  * finds its shaders (the game code is unchanged); after it: the Shaders page, then the main menu */
+/* Options > GAME > Problem report: prepare\\problem_report.py (shipped Python) zips the logs and settings, scrubbed, into
+ * problem_reports\\ and opens that folder */
+void opt_report() {
+    char script[MAX_PATH], py[MAX_PATH], cwd[MAX_PATH], cmd[3 * MAX_PATH + 64];
+    if (!find_up("prepare\\problem_report.py", script)) { say("prepare\\problem_report.py is missing"); return; }
+    if (!find_up("python\\pythonw.exe", py) && !find_up("python\\python.exe", py)) snprintf(py, sizeof py, "python");
+    GetCurrentDirectoryA(MAX_PATH, cwd);
+    snprintf(cmd, sizeof cmd, "\"%s\" -I \"%s\" \"--work=%s\" --open", py, script, cwd);
+    STARTUPINFOA si = {sizeof si}; PROCESS_INFORMATION pi = {0};
+    if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, cwd, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); say("Making the problem report: its folder opens in a moment"); }
+    else say("Could not start Python for the report");
+}
 void opt_add_dlc() {
     if (wz_running()) { say("The setup is busy: wait for it first"); return; }
     if (!Z.cs_made) { InitializeCriticalSection(&Z.cs); Z.cs_made = true; }
@@ -2171,6 +2185,7 @@ void opt_change(int i, int d) {                          // d = -1 / +1 (a step)
         case 7: O.wpn = !O.wpn; offbat_cfg_set("weapons", O.wpn); break;
         case 6: { static const int V[6] = {-1, 0, 25, 50, 75, 100}; int k = 0; for (int j = 0; j < 6; j++) if (V[j] == O.octo) k = j; k = ((k + st) % 6 + 6) % 6; O.octo = V[k]; offbat_cfg_set("octolings", O.octo); break; }
         case 9: if (!d && !dlc_added()) opt_add_dlc(); return;
+        case 10: if (!d) opt_report(); return;
         default: return;
         }
     } else {
@@ -2201,7 +2216,8 @@ const float PN_X = 140, PN_Y = 56, PN_W = 1000, PN_H = 600;
 const float OR_Y0 = PN_Y + 92, OR_H = 38, OV_X0 = PN_X + 560, OV_X1 = PN_X + PN_W - 40;
 const float OT_Y = PN_Y + 16, OT_H = 40, OT_W = 200, OT_X0 = PN_X + PN_W - 3 * 210 - 30;
 const float OPT_RAX = PN_X + PN_W / 2, OPT_RAY = OR_Y0 + 5 * OR_H;      // options.rows scales around here
-int opt_row_at(float x, float y) { if (S.panel == 1) ui_unmap("options.rows", OPT_RAX, OPT_RAY, &x, &y); if (x < PN_X + 20 || x > PN_X + PN_W - 20) return -1; int r = (int)floorf((y - OR_Y0) / OR_H); return y >= OR_Y0 && r >= 0 && r < opt_rows() ? r : -1; }
+float opt_rh() { return opt_rows() > 10 ? 10 * OR_H / opt_rows() : OR_H; }      // 11+ rows: thinner, same space
+int opt_row_at(float x, float y) { if (S.panel == 1) ui_unmap("options.rows", OPT_RAX, OPT_RAY, &x, &y); if (x < PN_X + 20 || x > PN_X + PN_W - 20) return -1; int r = (int)floorf((y - OR_Y0) / opt_rh()); return y >= OR_Y0 && r >= 0 && r < opt_rows() ? r : -1; }
 const float OT4_STEP = 170, OT4_W = 160, OT4_X0 = PN_X + PN_W - 4 * OT4_STEP - 30;      // Options: 4 tabs (Mods keeps 3)
 int opt_tab_at(float x, float y) {
     if (S.panel == 1) ui_unmap("options.tabs", OT4_X0 + 2 * OT4_STEP, OT_Y + OT_H / 2, &x, &y);
@@ -2260,8 +2276,8 @@ void draw_options() {
     ui_begin("options.rows", OPT_RAX, OPT_RAY);
     for (int i = 0; i < opt_rows(); i++) {
         ORow r; opt_row(i, &r); if (i == O.sel) cur = r;
-        float y = OR_Y0 + i * OR_H, cy = y + OR_H / 2; bool on = i == O.sel;
-        D2D1_ROUNDED_RECT br = D2D1::RoundedRect(D2D1::RectF(PN_X + 24, y + 2, PN_X + PN_W - 24, y + OR_H - 2), 12, 12);
+        const float RH = opt_rh(); float y = OR_Y0 + i * RH, cy = y + RH / 2; bool on = i == O.sel;
+        D2D1_ROUNDED_RECT br = D2D1::RoundedRect(D2D1::RectF(PN_X + 24, y + 2, PN_X + PN_W - 24, y + RH - 2), 12, 12);
         S.br->SetColor(on ? c4(ac, 0.28f) : D2D1::ColorF(1, 1, 1, i % 2 ? 0.03f : 0.06f)); S.rt->FillRoundedRectangle(br, S.br);
         if (on) { S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(br, S.br, 2.5f); }
         float a = r.dim ? 0.4f : 1.0f;
@@ -2284,7 +2300,7 @@ void draw_options() {
             arrow(b1 + 16, cy, 1, on ? c4(YELLOW, a) : D2D1::ColorF(1, 1, 1, 0.35f * a));
             ctext(r.value, (b1 + 30 + OV_X1) / 2, cy, true, 18, vc);
         } else if (r.kind == OK_BUTTON) {
-            D2D1_ROUNDED_RECT bb = D2D1::RoundedRect(D2D1::RectF(OV_X0 + 80, y + 5, OV_X1 - 80, y + OR_H - 5), 14, 14);
+            D2D1_ROUNDED_RECT bb = D2D1::RoundedRect(D2D1::RectF(OV_X0 + 80, y + 5, OV_X1 - 80, y + RH - 5), 14, 14);
             S.br->SetColor(on ? c4(PINK) : D2D1::ColorF(0.17f, 0.13f, 0.23f, 1)); S.rt->FillRoundedRectangle(bb, S.br);
             ctext(r.value, (OV_X0 + OV_X1) / 2, cy, true, 18, vc);
         } else ctext(r.value, (OV_X0 + OV_X1) / 2, cy, false, 17, D2D1::ColorF(1, 1, 1, 0.75f));

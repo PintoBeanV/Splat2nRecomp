@@ -3,5 +3,5 @@
  * (nn::oe::DisplayVersion). Change it for each release. */
 #ifndef SPLAT2_VERSION_H
 #define SPLAT2_VERSION_H
-#define SPLAT2NRECOMP_VERSION "0.7"
+#define SPLAT2NRECOMP_VERSION "0.7.0"
 #endif

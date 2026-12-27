@@ -1,0 +1,27 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Splat2nRecomp",
+  "repo": "PintoBeanV/Splat2PC",
+  "inputs": [
+    { "id": "game", "label": "Your Splatoon 2 (.nup needs no keys; .nsp/.xci need your keys)",
+      "formats": [ { "type": "file", "extensions": ["nup"] },
+                   { "type": "file", "extensions": ["nsp", "xci"], "requires": ["prod", "title"] } ],
+      "check": { "ids": ["0100F8F0000A2000", "01003BC0000A0000", "01003C700009C000"] } },
+    { "id": "update", "label": "The 5.5.2 update (.nsp)", "role": "update",
+      "formats": [ { "type": "file", "extensions": ["nsp"], "requires": ["prod", "title"] } ] },
+    { "id": "dlc", "label": "Octo Expansion (optional, recommended)", "role": "dlc", "optional": true,
+      "formats": [ { "type": "file", "extensions": ["nsp"], "requires": ["prod", "title"] } ] },
+    { "id": "prod", "label": "Your Switch's prod.keys", "role": "key", "formats": [ { "type": "file", "extensions": ["keys"] } ] },
+    { "id": "title", "label": "Your Switch's title.keys", "role": "key", "formats": [ { "type": "file", "extensions": ["keys"] } ] }
+  ],
+  "prepare": { "program": ["python/python.exe", "-I", "prepare/splat2nrecomp_prepare.py"],
+               "args": ["--game={input:game}", "--update={input:update}", "--dlc={input:dlc}",
+                        "--prod-keys={input:prod}", "--title-keys={input:title}", "--out={data}/game"],
+               "label": "Building Splat2nRecomp from your copy (about 30-60 min, once)",
+               "done": ["{data}/game/build/splat2/bin/splat2_game.dll"] },
+  "start": { "program": ["Splat2nRecomp.exe"], "args": ["--data={data}"] },
+  "saves": ["{data}/game/saves"],
+  "system": { "windows": { "version": "10", "graphics": "vulkan" } },
+  "exit_codes": { "0": "ok" }
+}

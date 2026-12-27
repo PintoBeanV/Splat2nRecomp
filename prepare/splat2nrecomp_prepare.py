@@ -351,7 +351,8 @@ def step_extract():
     parts = {'base': unpack(g, 'base', work)}
     progress('extract', 0.10, 'Opening the update')
     parts['update'] = unpack(A['update'], 'update', work)
-    if A['dlc']:
+    dlc_nup = bool(A['dlc']) and A['dlc'].lower().endswith('.nup')      # an NSP game with a .nup DLC: the DLC is read by nup.py
+    if A['dlc'] and not dlc_nup:
         progress('extract', 0.15, 'Opening Octo Expansion')
         parts['dlc'] = unpack(A['dlc'], 'dlc', work)
     for d in parts.values(): tk.update(tickets(d))
@@ -377,7 +378,9 @@ def step_extract():
     hactool(tkarg(upd) + ['--basenca=' + base[0], '--romfsdir=' + P('dump', 'romfs'), upd[0]], 'romfs')
     if not os.path.isfile(P('dump', 'exefs', 'main')): raise Fail('the game code (exefs/main) did not come out: is the update the right file?')
     if not nonempty(P('dump', 'romfs')): raise Fail('the game data (romfs) did not come out')
-    if A['dlc']:
+    if dlc_nup:
+        progress('extract', 0.85, 'Extracting Octo Expansion'); nup_extract_dlc(A['dlc'])
+    elif A['dlc']:
         progress('extract', 0.85, 'Extracting Octo Expansion')
         dlc = pick('dlc', ('Data', 'PublicData'))
         if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
@@ -447,6 +450,7 @@ def actordb():
     one hidden, muted start of the game into a level with RT_DUMP_DECRYPT=1, as tools/45 does, then tools/45_pick_actordb.py
     keeps it as cache/editor/ActorDb.byml. Up to 4 minutes; stops as soon as the table is there."""
     exe = P('build', 'splat2', 'bin', 'splat2nrecomp.exe')
+    if not os.path.isfile(exe): exe = os.path.join(SRC, 'build', 'splat2', 'bin', 'splat2nrecomp.exe')      # --out = RecompLauncher's data folder: the exe stays in the install
     if not os.path.isfile(exe): raise Fail('the game program is missing (%s): the install is incomplete' % exe)
     dec = P('cache', 'decrypted'); shutil.rmtree(dec, ignore_errors=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('SPLAT_', 'SSBU_', 'RT_'))}      # not the launcher's menu, nothing of the wizard's own

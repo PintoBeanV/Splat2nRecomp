@@ -31,10 +31,13 @@ static void load_font(unsigned type) {
     if (!g_fonts[type].tried) {
         g_fonts[type].tried = 1;
         const char *env = getenv("SPLAT_FONTS");
-        const char *dirs[2] = {env ? env : "sysdata\\fonts", "runtime\\fonts_open"};
+        /* RT_INSTALL_DIR: the install folder when the game runs in another one (RecompLauncher's data folder) */
+        const char *inst = getenv("RT_INSTALL_DIR"); char open_inst[MAX_PATH] = "";
+        if (inst && inst[0]) snprintf(open_inst, sizeof open_inst, "%s\\runtime\\fonts_open", inst);
+        const char *dirs[3] = {env ? env : "sysdata\\fonts", "runtime\\fonts_open", open_inst};
         char path[MAX_PATH];
         FILE *f = NULL;
-        for (int i = 0; i < 2 && !f; i++) { snprintf(path, sizeof path, "%s\\%s", dirs[i], font_files[type]); f = fopen(path, "rb"); }
+        for (int i = 0; i < 3 && !f; i++) { if (!dirs[i][0]) continue; snprintf(path, sizeof path, "%s\\%s", dirs[i], font_files[type]); f = fopen(path, "rb"); }
         if (f) {
             fseek(f, 0, SEEK_END);
             long size = ftell(f);
