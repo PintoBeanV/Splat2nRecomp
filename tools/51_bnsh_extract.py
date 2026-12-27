@@ -17,6 +17,46 @@ out_dir = os.path.join(ROOT, 'cache', 'vk_containers2')
 dry = '--dry' in sys.argv
 if '--out' in sys.argv: out_dir = os.path.abspath(sys.argv[sys.argv.index('--out') + 1])
 
+def raw_stages(dest):
+    """2026-12-27 (E091): the stages of the engine's .sharcb archives (no BNSH around them) that the release's list
+    names (build/splat2/bin/assets/vk_seed/sharcb_stages.txt, tools/87_seed_sharcb.py: stage, romfs, file, offset,
+    length), cut out of the player's own files into <dest>/raw_stages.bin for the shader builder (nvn_vk_m4.c bld_raw)."""
+    lst = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'build', 'splat2', 'bin', 'assets', 'vk_seed', 'sharcb_stages.txt')
+    if not os.path.isfile(lst): return 0, 0
+    out, miss, files = [], 0, {}
+    def inner(data, parts):
+        if data[:4] == b'Yaz0': data = bytes(oead.yaz0.decompress(data))
+        if not parts: return data
+        for f in oead.Sarc(data).get_files():
+            if f.name == parts[0]: return inner(bytes(f.data), parts[1:])
+        return None
+    for l in open(lst):
+        p = l.split()
+        if len(p) not in (5, 6): continue
+        s, root, path, off, ln = int(p[0]), p[1], p[2], int(p[3], 16), int(p[4], 16)
+        cl = int(p[5], 16) if len(p) == 6 else 0; ca = (off + ln + 0xff) & ~0xff      # constant data: the next 0x100 after the code
+        if path not in files:                      # the file on disk = the longest existing prefix; the rest = archive levels
+            parts, b = path.split('/'), None
+            for i in range(len(parts), 0, -1):
+                fp = os.path.join(ROOT, 'dump', root, *parts[:i])
+                if os.path.isfile(fp):
+                    try: b = inner(open(fp, 'rb').read(), parts[i:])
+                    except Exception: b = None
+                    break
+            files[path] = b
+        b = files[path]
+        if not b or off < 0x30 or off + ln > len(b) or b[off - 0x30:off - 0x2c] != b'\x78\x56\x34\x12' or ca + cl > len(b): miss += 1; continue
+        out.append((s, b[off:off + ln], b[ca:ca + cl]))
+    with open(os.path.join(dest, 'raw_stages.bin'), 'wb') as f:
+        f.write(b'SPRAWST2' + struct.pack('<I', len(out)))
+        for s, c, cd in out: f.write(struct.pack('<III', s, len(c), len(cd)) + c + cd)
+    return len(out), miss
+
+if '--raw-only' in sys.argv:                       # this step alone, into the existing store (a PC prepared before 2026-12-27)
+    os.makedirs(out_dir, exist_ok=True)
+    print('51_bnsh_extract: .sharcb stages: %d cut out, %d not found -> %s' % (raw_stages(out_dir) + (out_dir,)))
+    sys.exit(0)
+
 seen = {}          # content hash -> (size, first source)
 srcs = {}          # content hash -> every top-level file (path under romfs/ or dlc_romfs/) that holds it
 dups = 0
@@ -117,8 +157,10 @@ if not dry:
     with open(os.path.join(tmp, 'sources.txt'), 'w', newline='\n') as f:
         for k, tops in sorted(srcs.items()):
             for t in sorted(tops): f.write(f'{k}.bnsh\t{t}\n')
+    nraw = raw_stages(tmp)
     if os.path.isdir(out_dir): shutil.rmtree(out_dir)
     os.replace(tmp, out_dir)
+    print(f'  .sharcb stages: {nraw[0]} cut out, {nraw[1]} not found (raw_stages.bin)')
 by_kind = {}
 for size, where, _ in seen.values():
     ext = os.path.splitext(where.split('/')[-1])[1] or '(none)'

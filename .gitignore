@@ -116,3 +116,4 @@ __pycache__/
 /OfflineBattle.bat
 !/tools/87_zip.py
 !/tools/87_seed_hb.py
+!/tools/87_seed_sharcb.py

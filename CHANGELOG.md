@@ -25,6 +25,8 @@ Known issues.
 ### Performance
 - First visits are smooth on a new PC: the game ships the list of graphics pipelines it needs and makes them when it
   starts (about 10-25 seconds), instead of while you play. Level 24 on a fresh PC: 2 % slow frames instead of 93 %.
+- The shader build now also makes the game's post-process, lighting and ocean shaders, so the first Plaza visit no
+  longer stops for a few seconds.
 
 ### Hero Mode
 - The whole story, from the tutorial to the final boss, has been played through.

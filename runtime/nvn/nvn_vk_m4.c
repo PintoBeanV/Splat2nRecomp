@@ -3670,6 +3670,51 @@ static void bld_check_progress(long done, long total, long missing, long filled,
     static double lsave; if (secs < lsave) lsave = 0;
     if (secs - lsave >= 300 && filled) { lsave = secs; bld_save("check pass, every 5 minutes"); }      /* a crash loses at most 5 minutes (the workers go on; the cache is thread-safe) */
 }
+/* 2026-12-27 (E091): the stages of the engine's .sharcb archives (post-process, lighting, ocean): no BNSH container holds
+ * them, so the passes below never made them and a new PC compiled ~100 in play (the first Plaza load). tools/51 cuts the
+ * ones the release's list names out of the player's files into <store>/raw_stages.bin ("SPRAWST2", count, then per stage:
+ * u32 stage, u32 code length, u32 constant data length, the code, the constant data); they are made here first, on 8 threads, as the game hands them over (key 0, fo 0). */
+static uint8_t **g_raw_code; static uint32_t *g_raw_len, *g_raw_stage, *g_raw_cl; static volatile LONG g_raw_next, g_raw_ok; static LONG g_raw_n;
+static DWORD WINAPI bld_raw_worker(void *arg) {
+    (void)arg;
+    for (LONG i; (i = InterlockedIncrement(&g_raw_next) - 1) < g_raw_n;) {
+        SSrc s; memset(&s, 0, sizeof s);
+        s.stage = (int)g_raw_stage[i]; s.code_len = (int)g_raw_len[i]; s.code = g_raw_code[i];
+        if (g_raw_cl[i]) { s.cdata = g_raw_code[i] + ((g_raw_len[i] + 15) & ~15u) + 128; s.cdata_size = g_raw_cl[i]; }
+        PrepSt r = prep_stage(&s, 0, 0, NULL);
+        if (r.ok) InterlockedIncrement(&g_raw_ok);
+    }
+    return 0;
+}
+static void bld_raw(void) {
+    char path[400]; snprintf(path, sizeof path, "%s/raw_stages.bin", g_prep_dir);
+    FILE *fp = fopen(path, "rb");
+    char m[8]; uint32_t n = 0;
+    if (!fp) { printf("nvn_vk_bld: no raw_stages.bin in the store (prepared before 2026-12-27: tools/51 --raw-only makes it)\n"); return; }
+    if (fread(m, 1, 8, fp) != 8 || memcmp(m, "SPRAWST2", 8) || fread(&n, 4, 1, fp) != 1 || n > 100000) { fclose(fp); return; }
+    g_raw_code = calloc(n, sizeof *g_raw_code); g_raw_len = calloc(n, 4); g_raw_stage = calloc(n, 4); g_raw_cl = calloc(n, 4);
+    LONG k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t h[3];
+        if (fread(h, 4, 3, fp) != 3 || h[0] > 1 || !h[1] || h[1] > (16u << 20) || h[2] > 4096) break;
+        size_t co = ((h[1] + 15) & ~15u) + 128;   /* the code, slack past its end (as the container buffers have), the constant data */
+        uint8_t *c = calloc(1, co + h[2] + 16);
+        if (!c || fread(c, 1, h[1], fp) != h[1] || (h[2] && fread(c + co, 1, h[2], fp) != h[2])) { free(c); break; }
+        g_raw_code[k] = c; g_raw_len[k] = h[1]; g_raw_stage[k] = h[0]; g_raw_cl[k] = h[2]; k++;
+    }
+    fclose(fp);
+    g_raw_n = k;
+    LONG64 t0 = tk();
+    bld_status(SB_WORKING, "Compiling the post-process shaders");
+    HANDLE th[8]; int nt = 0;
+    for (int t = 0; t < 8; t++) if ((th[nt] = CreateThread(NULL, 1 << 20, bld_raw_worker, NULL, 0, NULL)) != NULL) nt++;
+    if (nt) WaitForMultipleObjects((DWORD)nt, th, TRUE, INFINITE); else bld_raw_worker(NULL);
+    for (int t = 0; t < nt; t++) CloseHandle(th[t]);
+    printf("nvn_vk_bld: .sharcb stages (raw_stages.bin): %ld of %ld made in %.1f s\n", (long)g_raw_ok, (long)g_raw_n, bld_secs(t0));
+    fflush(stdout);
+    for (LONG i = 0; i < g_raw_n; i++) free(g_raw_code[i]);
+    free(g_raw_code); free(g_raw_len); free(g_raw_stage); free(g_raw_cl);
+}
 static void bld_main(const char *dir) {
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     const char *nm = getenv("SPLAT_BLD_SHM");
@@ -3743,6 +3788,7 @@ static void bld_main(const char *dir) {
     int stop = 0;
     g_bld_t_work = tk();
     g_prep_urgent = 1; WakeAllConditionVariable(&g_jq_cv);      /* no game: every worker at normal priority (the process itself runs below normal) */
+    if (mask & 2) bld_raw();                       /* with the game-start group: drawn in the Plaza and the menus */
     bld_status(SB_WORKING, "Compiling");
     for (int p = 1; p <= 2 && !stop; p <<= 1)
         for (int oi = 0; oi < 4 && !stop; oi++)
