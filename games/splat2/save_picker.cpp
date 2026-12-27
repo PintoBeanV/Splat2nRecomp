@@ -468,6 +468,7 @@ UiEl g_ui[96]; int g_nui, g_ui_frame;
 char g_ui_path[MAX_PATH], g_ui_dir[MAX_PATH]; FILETIME g_ui_mtime; double g_ui_next_check;
 const char *g_ui_target;                                 // a dump pass: "" = all but the elements, else that element only
 const float UI_OFF = 100000;                             // a hidden element is drawn this far off the screen
+float g_vx0 = 0, g_vy0 = 0, g_vx1 = W, g_vy1 = H;         // the window's edges in layout units (wider / taller than 1280x720 when not 16:9)
 struct UiFr { D2D1_MATRIX_3X2_F saved; bool hid, layer; const char *id; };
 UiFr g_uis[16]; int g_nuis; bool g_ui_hid; ID2D1Layer *g_ui_layer[16];
 
@@ -619,7 +620,8 @@ void draw_band(ID2D1Bitmap *b, float y, float h, float speed, float op) {
     D2D1_SIZE_F z = b->GetSize();
     float tw = h * (z.width - 4) / z.height, off = fmodf((float)S.t * speed, tw - 1);
     D2D1_RECT_F src = D2D1::RectF(2, 0, z.width - 2, z.height);
-    for (float x = -off - tw; x < W + tw; x += tw - 1) S.rt->DrawBitmap(b, D2D1::RectF(x, y, x + tw, y + h), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+    float x0 = -off - tw; while (x0 > g_vx0) x0 -= tw - 1;      // from the window's left edge (wider than 16:9: past 0)
+    for (float x = x0; x < g_vx1 + tw; x += tw - 1) S.rt->DrawBitmap(b, D2D1::RectF(x, y, x + tw, y + h), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
 }
 void draw_background() {
     UiEl *ce = ui_find("bg.color", true); ce->kinds |= UK_COL;
@@ -629,8 +631,10 @@ void draw_background() {
     if (sq) {                                            // the squid pattern, tilted, drifting
         D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);
         S.rt->SetTransform(D2D1::Matrix3x2F::Rotation(-14, D2D1::Point2F(W / 2, H / 2)) * old);
-        float step = 150, off = fmodf((float)S.t * 14, step), th = 96; ui_aspect(e, sq, 96, &th);
-        for (int r = -3; r < 9; r++) for (int c = -3; c < 13; c++) {
+        /* the rows are staggered by half a step, so the pattern only repeats after (-4, +2) steps along the drift (x -1, y +0.5):
+         * wrapping every step (as before) jumped the grid half a step down: the visible cut back to the start (user 2026-12-27) */
+        float step = 150, off = fmodf((float)fmod(S.t * 14.0, 4.0 * step), 4 * step), th = 96; ui_aspect(e, sq, 96, &th);
+        for (int r = -8; r < 10; r++) for (int c = -4; c < 18; c++) {
             float x = c * step + (r & 1) * step / 2 - off, y = r * step + off * 0.5f;
             S.rt->DrawBitmap(sq, D2D1::RectF(x, y, x + 96, y + th), sq == S.squid ? 1 : 0.06f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         }
@@ -640,12 +644,18 @@ void draw_background() {
 }
 void draw_footer_band(const char *id) {                  // the pink zigzag band at the bottom
     UiEl *e = ui_begin(id, W / 2, H - 20, UK_IMG);
-    draw_band(ui_bmp(e, S.band_p), H - 100, 160, -30, 1);
+    ID2D1Bitmap *b = ui_bmp(e, S.band_p);
+    draw_band(b, H - 100, 160, -30, 1);
+    /* the band picture ends in a zigzag 60 px below the screen: in a window taller than 16:9 (or with the band moved up)
+     * that edge showed as a black bottom. Fill solid ink from inside the band's solid middle down past the window */
+    if (b == S.band_p && b) { S.br->SetColor(c4(PINK)); S.rt->FillRectangle(D2D1::RectF(g_vx0 - 10, H - 30, g_vx1 + 10, g_vy1 + 400), S.br); }      // from H - 30: the picture's dark lower outline starts near H - 17
     ui_end();
 }
 void draw_bands() {                                      // over the list, so cards scroll under them
     UiEl *be = ui_begin("saves.header_band", W / 2, 14, UK_IMG);
-    draw_band(ui_bmp(be, S.band_y), -96, 220, 40, 1);    // header: yellow zigzag band
+    ID2D1Bitmap *hb = ui_bmp(be, S.band_y);
+    draw_band(hb, -96, 220, 40, 1);                      // header: yellow zigzag band
+    if (hb == S.band_y && hb) { S.br->SetColor(c4(YELLOW)); S.rt->FillRectangle(D2D1::RectF(g_vx0 - 10, g_vy0 - 400, g_vx1 + 10, 6), S.br); }      // and above it, up past the window
     ui_end();
     UiEl *te = ui_begin("saves.title", W / 2, 34, UK_TEXT | UK_COL);
     const char *title = ui_text(te, "CHOOSE A SAVE FILE");
@@ -1193,14 +1203,32 @@ bool mm_hidden(int i) { return i == MM_MODS && MM_HIDE_MODS; }
 bool mm_live(int i) { return !mm_hidden(i) && (i != MM_CONT || latest_slot() >= 0); }
 float mm_y(int i) { return MM_Y0 + (i - (MM_HIDE_MODS && i > MM_MODS ? 1 : 0)) * MM_ROW + (MM_HIDE_MODS ? MM_ROW / 2 : 0); }
 const char *const MM_ID[MM_N] = {"main.btn.continue", "main.btn.saves", "main.btn.shaders", "main.btn.options", "main.btn.mods", "main.btn.exit"};
+/* the main menu's layout (v2): Continue = a wide card, the other buttons a row under it */
+int mm_row(int *row) { int n = 0; for (int i = 0; i < MM_N; i++) if (i != MM_CONT && !mm_hidden(i)) row[n++] = i; return n; }
+void mm_rect(int i, float *x0, float *y0, float *x1, float *y1) {
+    if (i == MM_CONT) { *x0 = 214; *x1 = 1066; *y0 = 262; *y1 = 396; return; }
+    int row[MM_N], n = mm_row(row), k = 0; while (k < n && row[k] != i) k++;
+    const float bw = 200, gap = 24, by = 432, bh = 60, bx = (W - (n * bw + (n - 1) * gap)) / 2;
+    *x0 = bx + k * (bw + gap); *x1 = *x0 + bw; *y0 = by; *y1 = by + bh;
+}
 int mm_at(float x, float y) {
     for (int i = 0; i < MM_N; i++) {
-        float ux = x, uy = y; ui_unmap(MM_ID[i], W / 2, mm_y(i) + MM_H / 2, &ux, &uy);      // the button as the layout moved it
-        if (mm_live(i) && ux >= MM_X - 30 && ux <= MM_X + MM_W + 30 && uy >= mm_y(i) && uy < mm_y(i) + MM_H + 4) return i;
+        if (!mm_live(i)) continue;
+        float x0, y0, x1, y1; mm_rect(i, &x0, &y0, &x1, &y1);
+        float ux = x, uy = y; ui_unmap(i == MM_CONT ? "main.continue_card" : MM_ID[i], (x0 + x1) / 2, (y0 + y1) / 2, &ux, &uy);      // as the layout moved it
+        if (ux >= x0 - 8 && ux <= x1 + 8 && uy >= y0 - 6 && uy <= y1 + 6) return i;
     }
     return -1;
 }
 void mm_move(int d) { do S.main_sel = (S.main_sel + d + MM_N) % MM_N; while (!mm_live(S.main_sel)); }
+/* arrows / d-pad / stick: up and down between the card and the row, left and right along the row */
+int g_mm_row_last = MM_SAVES;
+void mm_nav(int dx, int dy) {
+    int row[MM_N], n = mm_row(row), k = 0; while (k < n && row[k] != S.main_sel) k++;
+    if (S.main_sel == MM_CONT) { if (dy > 0 || dx) S.main_sel = mm_live(g_mm_row_last) ? g_mm_row_last : row[0]; return; }
+    if (dy < 0) { if (mm_live(MM_CONT)) { g_mm_row_last = S.main_sel; S.main_sel = MM_CONT; } return; }
+    if (dx && n) { k += dx; if (k < 0) k = 0; if (k >= n) k = n - 1; S.main_sel = row[k]; g_mm_row_last = S.main_sel; }
+}
 void draw_logo() {
     float cx = W / 2, cy = 128;
     for (int i = 0; i < 3; i++) {                        // ink behind the logo
@@ -1240,49 +1268,84 @@ void draw_logo() {
     otext(ui_text(se, "Splatoon 2 on PC  -  single player"), 0, cy + 92, W, AL_C, false, 20, ui_c4(se, D2D1::ColorF(1, 1, 1, 0.8f)));
     ui_end();
 }
+/* The main menu (UI rework v2, user 2026-12-27: "I love it!"): Continue as
+ * a big card of the latest save (its ink, its book, name, level, last played), the other buttons as a row of ink buttons. */
 void draw_main() {
-    draw_logo();
+    {   D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);      // the logo a little smaller and higher: the card is the star
+        S.rt->SetTransform(D2D1::Matrix3x2F::Scale(0.86f, 0.86f, D2D1::Point2F(W / 2, 128)) * D2D1::Matrix3x2F::Translation(0, -14) * old);
+        draw_logo(); S.rt->SetTransform(old); }
     int ls = latest_slot();
-    for (int i = 0; i < MM_N; i++) {
-        if (mm_hidden(i)) continue;
-        bool live = mm_live(i);
-        float a = S.mm_anim[i], y = mm_y(i), tilt = (i & 1) ? 0.7f : -0.7f;
-        float x0 = MM_X - 14 * a, x1 = MM_X + MM_W + 14 * a, cy = y + MM_H / 2;
-        UiEl *e = ui_begin(MM_ID[i], W / 2, cy, UK_TEXT | UK_COL);
+    {   /* the Continue card */
+        float a = S.mm_anim[MM_CONT], x0, y0, x1, y1; mm_rect(MM_CONT, &x0, &y0, &x1, &y1); float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+        UiEl *e = ui_begin("main.continue_card", cx, cy, UK_TEXT);
         D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);
-        S.rt->SetTransform(D2D1::Matrix3x2F::Rotation(tilt * (1 - a), D2D1::Point2F(W / 2, cy)) * old);
-        if (a > 0.02f) {                                 // a splat at the chosen button's left end (its own element: one picture for all)
-            UiEl *ke = ui_begin("main.btn_splat", x0 + 6, cy, UK_IMG);
-            ID2D1Bitmap *kb = ui_bmp(ke, S.btn_ink); float kw = 120 * a, kh = 100 * a; ui_aspect(ke, kb, kw, &kh);
-            bitmap(kb, x0 + 6, cy, kw, kh, (float)S.t * 20);
-            ui_end();
-        }
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x0, y, x1, y + MM_H), 23, 23);
-        D2D1_ROUNDED_RECT sh = rr; sh.rect.left += 5; sh.rect.top += 7; sh.rect.right += 5; sh.rect.bottom += 7;
+        float sc = 1 + 0.03f * a, bob = a * 3 * sinf((float)S.t * 3.0f);
+        S.rt->SetTransform(D2D1::Matrix3x2F::Rotation(-1.2f, D2D1::Point2F(cx, cy)) * D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(cx, cy)) * old);
+        Col ink = ls >= 0 ? card_col(g_slot[ls]) : Col{0.17f, 0.13f, 0.23f};
+        D2D1_ROUNDED_RECT rr = {D2D1::RectF(x0, y0, x1, y1), 24, 24};
+        D2D1_ROUNDED_RECT sh = rr; sh.rect.left += 7; sh.rect.top += 9; sh.rect.right += 7; sh.rect.bottom += 9;
         S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.45f)); S.rt->FillRoundedRectangle(sh, S.br);
-        Col base = ui_col(e, {0.17f, 0.13f, 0.23f});     // color= : the button when not chosen
-        Col c = {base.r + (PINK.r - base.r) * a, base.g + (PINK.g - base.g) * a, base.b + (PINK.b - base.b) * a};
-        S.br->SetColor(c4(c, 0.96f)); S.rt->FillRoundedRectangle(rr, S.br);
+        if (ls >= 0 && ls < 64) bitmap(S.splash[ls], x1 + 6, cy, 200, 170, g_slot[ls].tilt * 6);      // the save's own splat at the right end
+        S.br->SetColor(c4(ink)); S.rt->FillRoundedRectangle(rr, S.br);
         if (a > 0.02f) { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.7f * a)); S.rt->DrawRoundedRectangle(rr, S.br, 3); }
-        float la = live ? 1.0f : 0.35f;
-        const char *lab = ui_text(e, MM_LAB[i]);
-        if (i == MM_CONT && ls >= 0) {                   // Continue: the save's name on the right
-            otext(lab, x0 + 40, y - 12, 300, AL_L, true, 30, D2D1::ColorF(1, 1, 1, la));
-            otext(g_slot[ls].title, x1 - 330, y + 2, 300, AL_R, false, 20, D2D1::ColorF(1, 1, 1, 0.85f));
-        } else if (i == MM_SHD) {                        // Shaders: built or not, on the right
-            bool all = shd_all_built();
-            otext(lab, x0 + 40, y - 12, 300, AL_L, true, 30, D2D1::ColorF(1, 1, 1, la));
-            char st[64];
-            if (shd_running()) { LONG64 d = 0, t = 0; for (int g = 0; g < SB_NGROUP; g++) { d += G.sb->wt_done[g]; t += G.sb->wt_total[g]; } if (t > 0) snprintf(st, sizeof st, "building %d%%", (int)(100.0 * d / t)); else snprintf(st, sizeof st, "building..."); }
-            else snprintf(st, sizeof st, "%s", all ? "all built" : "not all built!");
-            otext(st, x1 - 330, y + 2, 300, AL_R, true, 20, all && !shd_running() ? D2D1::ColorF(1, 1, 1, 0.85f) : c4(YELLOW));
-        } else otext(lab, x0 + 40, y - 12, 300, AL_L, true, 30, D2D1::ColorF(1, 1, 1, la));
+        if (ls >= 0) {
+            const Slot &s = g_slot[ls];
+            bitmap(S.cover, x0 + 8, cy + bob, 150, 150, -7 + s.tilt * 0.5f);
+            const float tx = x0 + 120;
+            ctext(ui_text(e, "Continue"), tx, y0 + 42, true, 46, D2D1::ColorF(1, 1, 1, 1), true, true);
+            ctext(s.title, tx + 2, y0 + 86, true, 26, D2D1::ColorF(1, 1, 1, 0.95f), true, true);
+            float ix = tx + 2;
+            if (s.stat[ST_LEVEL][0]) { char lv[32]; snprintf(lv, sizeof lv, "Lv. %s", s.stat[ST_LEVEL]); ctext(lv, ix, y0 + 114, true, 19, D2D1::ColorF(1, 1, 1, 0.9f), true, true); ix += tw(lv, true, 19) + 18; }
+            ctext(s.when, ix, y0 + 114, false, 17, D2D1::ColorF(1, 1, 1, 0.75f), true, true);
+            {   /* progress per campaign (user 2026-12-27): its ribbon (faded until earned, star at 100 %) and what is left */
+                Comp ch = comp_hero(s), co = comp_octo(s);
+                struct { const Comp *c; Col col; const char *name; char left[48]; } row[2] = {{&ch, ORANGE, "Octo Canyon", ""}, {&co, PURPLE, "Octo Expansion", ""}};
+                if (!ch.known[0]) snprintf(row[0].left, sizeof row[0].left, "Not started yet");
+                else if (ch.done[0] >= ch.tot[0]) snprintf(row[0].left, sizeof row[0].left, comp_full(ch) ? "100 %% done" : "All cleared");
+                else snprintf(row[0].left, sizeof row[0].left, "%d level%s left", ch.tot[0] - ch.done[0], ch.tot[0] - ch.done[0] == 1 ? "" : "s");
+                if (!co.known[0] || co.done[0] == 0) snprintf(row[1].left, sizeof row[1].left, "Not started yet");
+                else if (co.done[0] >= co.tot[0]) snprintf(row[1].left, sizeof row[1].left, comp_full(co) ? "100 %% done" : "All cleared");
+                else snprintf(row[1].left, sizeof row[1].left, "%d station%s left", co.tot[0] - co.done[0], co.tot[0] - co.done[0] == 1 ? "" : "s");
+                UiEl *pe = ui_begin("main.continue_progress", x1 - 190, cy);
+                const float px = x1 - 330;
+                S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.18f)); S.rt->DrawLine(D2D1::Point2F(px - 34, y0 + 22), D2D1::Point2F(px - 34, y1 - 22), S.br, 2);
+                for (int k = 0; k < 2; k++) {
+                    float ry = cy - 28 + k * 54;
+                    const Comp &c = *row[k].c;
+                    ribbon(px, ry - 6, 15, row[k].col, comp_full(c), !c.beaten);
+                    ctext(row[k].name, px + 30, ry - 10, true, 20, D2D1::ColorF(1, 1, 1, 0.95f), true, true);
+                    ctext(row[k].left, px + 30, ry + 13, false, 17, D2D1::ColorF(1, 1, 1, 0.75f), true, true);
+                }
+                ui_end();
+            }
+        } else {
+            otext("No save yet", x0 + 40, y0 + 22, 500, AL_L, true, 40, D2D1::ColorF(1, 1, 1, 0.55f));
+            otext("Open Save Files to start a new game", x0 + 42, y0 + 80, 560, AL_L, false, 20, D2D1::ColorF(1, 1, 1, 0.7f));
+        }
         S.rt->SetTransform(old);
         ui_end();
     }
-    if (ls < 0) {
-        UiEl *ne = ui_begin("main.no_save_hint", W / 2, mm_y(MM_CONT) + 24, UK_TEXT | UK_COL);
-        otext(ui_text(ne, "No save yet: Save Files makes a new one"), 0, mm_y(MM_CONT) + 12, W, AL_C, false, 18, ui_c4(ne, D2D1::ColorF(1, 1, 1, 0.7f)));
+    /* the other buttons in a row */
+    int row[5], n = mm_row(row);
+    for (int k = 0; k < n; k++) {
+        int i = row[k]; float a = S.mm_anim[i], x0, by, x1, y1; mm_rect(i, &x0, &by, &x1, &y1); float bw = x1 - x0, bh = y1 - by, cx = x0 + bw / 2, cy = by + bh / 2, tilt = (k & 1) ? 2.2f : -1.8f;
+        UiEl *e = ui_begin(MM_ID[i], cx, cy, UK_TEXT | UK_COL);
+        D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);
+        float sc = 1 + 0.08f * a;
+        S.rt->SetTransform(D2D1::Matrix3x2F::Rotation(tilt * (1 - 0.6f * a), D2D1::Point2F(cx, cy)) * D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(cx, cy)) * old);
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x0, by, x0 + bw, by + bh), 26, 26);
+        D2D1_ROUNDED_RECT sh = rr; sh.rect.left += 5; sh.rect.top += 7; sh.rect.right += 5; sh.rect.bottom += 7;
+        S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.45f)); S.rt->FillRoundedRectangle(sh, S.br);
+        Col base = ui_col(e, {0.17f, 0.13f, 0.23f});
+        Col c = {base.r + (PINK.r - base.r) * a, base.g + (PINK.g - base.g) * a, base.b + (PINK.b - base.b) * a};
+        S.br->SetColor(c4(c, 0.96f)); S.rt->FillRoundedRectangle(rr, S.br);
+        if (a > 0.02f) { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.7f * a)); S.rt->DrawRoundedRectangle(rr, S.br, 3); }
+        ctext(ui_text(e, MM_LAB[i]), cx, cy, true, 28, D2D1::ColorF(1, 1, 1, 1), true);
+        S.rt->SetTransform(old);
+        if (i == MM_SHD) {                               // built or not: a small note under the button
+            bool all = shd_all_built();
+            otext(shd_running() ? "building..." : all ? "all built" : "not all built!", x0, by + bh + 4, bw, AL_C, true, 17, all && !shd_running() ? D2D1::ColorF(1, 1, 1, 0.7f) : c4(YELLOW));
+        }
         ui_end();
     }
 }
@@ -2327,7 +2390,9 @@ void draw() {
     g_ui_frame++; g_nuis = 0;
     D2D1::Matrix3x2F root = D2D1::Matrix3x2F::Scale(S.scale, S.scale) * D2D1::Matrix3x2F::Translation(S.ox, S.oy);
     S.rt->SetTransform(root);
-    S.rt->PushAxisAlignedClip(D2D1::RectF(0, 0, W, H), D2D1_ANTIALIAS_MODE_ALIASED);
+    /* the whole window in layout units: a window that is not 16:9 shows more background and band, not black bars (user 2026-12-27) */
+    g_vx0 = -S.ox / S.scale; g_vy0 = -S.oy / S.scale; g_vx1 = W + S.ox / S.scale; g_vy1 = H + S.oy / S.scale;
+    S.rt->PushAxisAlignedClip(D2D1::RectF(g_vx0, g_vy0, g_vx1, g_vy1), D2D1_ANTIALIAS_MODE_ALIASED);
     g_ui_hid = g_ui_target && g_ui_target[0];            // a dump pass of one element: everything else off the screen
     if (g_ui_hid) S.rt->SetTransform(root * D2D1::Matrix3x2F::Translation(UI_OFF, 0));
     draw_background();
@@ -2933,9 +2998,11 @@ void poll_pad(double now) {
         prev = b; return;
     }
     if (S.panel) { if (down & (0x2000 | 0x1000)) S.panel = 0; prev = b; return; }
-    if (S.screen == 0 && S.chosen_at < 0) {              // the main menu: up / down, A choose, B quit
-        if (down & 0x0004) mm_move(-1);
-        if (down & 0x0008) mm_move(1);
+    if (S.screen == 0 && S.chosen_at < 0) {              // the main menu: d-pad / stick in 4 directions, A choose, B quit
+        static WORD p4;                                  // (the bits above fold left / right into previous / next: read them here)
+        WORD d4 = (WORD)((st.buttons & 0xF) | (st.ly > 16000 ? 1 : 0) | (st.ly < -16000 ? 2 : 0) | (st.lx < -16000 ? 4 : 0) | (st.lx > 16000 ? 8 : 0));
+        WORD n4 = d4 & ~p4; p4 = d4;
+        if (n4 & 1) mm_nav(0, -1); if (n4 & 2) mm_nav(0, 1); if (n4 & 4) mm_nav(-1, 0); if (n4 & 8) mm_nav(1, 0);
         if (down & 0x1000) mm_choose(S.main_sel);
         if (down & 0x2000) back();
         if (down & 0x0020) mm_choose(MM_SHD);
@@ -3017,8 +3084,11 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (S.panel) { if (w == VK_ESCAPE || w == VK_RETURN || w == VK_SPACE) S.panel = 0; return 0; }
         if (S.screen == 0) {                             // the main menu
             if (S.chosen_at >= 0) return 0;
-            if (w == VK_UP || w == 'W') mm_move(-1);
-            else if (w == VK_DOWN || w == 'S') mm_move(1);
+            if (w == VK_UP || w == 'W') mm_nav(0, -1);
+            else if (w == VK_DOWN || w == 'S') mm_nav(0, 1);
+            else if (w == VK_LEFT || w == 'A') mm_nav(-1, 0);
+            else if (w == VK_RIGHT || w == 'D') mm_nav(1, 0);
+            else if (w == VK_TAB) mm_move(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
             else if (w == VK_RETURN || w == VK_SPACE) mm_choose(S.main_sel);
             else if (w == VK_ESCAPE) back();
             else if (w == 'H') mm_choose(MM_SHD);
@@ -3140,9 +3210,10 @@ int shot(const char *path) {                             // test aid: render off
     IWICImagingFactory *wic = NULL; IWICBitmap *bmp = NULL; int ok = 0;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return 0;
-    wic->CreateBitmap((UINT)W, (UINT)H, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp);
+    UINT sw = (UINT)W, sh = (UINT)H; if (const char *z = getenv("SPLAT_PICKER_SHOT_SIZE")) { unsigned a = 0, b = 0; if (sscanf(z, "%ux%u", &a, &b) == 2 && a >= 320 && b >= 200 && a <= 7680 && b <= 4320) { sw = a; sh = b; } }      // test aid: another window shape
+    wic->CreateBitmap(sw, sh, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp);
     if (bmp && SUCCEEDED(S.fac->CreateWicBitmapRenderTarget(bmp, D2D1::RenderTargetProperties(), &S.rt))) {
-        make_resources(); fit((int)W, (int)H);
+        make_resources(); fit((int)sw, (int)sh);
         const char *e = getenv("SPLAT_PICKER_RIBBONS"); g_fake_ribbons = e ? atoi(e) : 0;
         e = getenv("SPLAT_PICKER_SCREEN"); if (S.screen != 2) S.screen = e ? atoi(e) : 0;      // 0 main menu, 1 save cards (2 = the wizard, from wz_init)
         e = getenv("SPLAT_WIZARD_FAKE"); if (e && S.screen == 2) {      // the wizard with made-up states: 1 files chosen, 2 building, 3 failed, 4 built
@@ -3168,7 +3239,7 @@ int shot(const char *path) {                             // test aid: render off
         WCHAR wp[MAX_PATH]; MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, MAX_PATH);
         if (SUCCEEDED(wic->CreateStream(&st)) && SUCCEEDED(st->InitializeFromFilename(wp, GENERIC_WRITE)) && SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, NULL, &enc))
             && SUCCEEDED(enc->Initialize(st, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&fr, NULL)) && SUCCEEDED(fr->Initialize(NULL))) {
-            WICPixelFormatGUID pf = GUID_WICPixelFormat32bppPBGRA; fr->SetSize((UINT)W, (UINT)H); fr->SetPixelFormat(&pf);
+            WICPixelFormatGUID pf = GUID_WICPixelFormat32bppPBGRA; fr->SetSize(sw, sh); fr->SetPixelFormat(&pf);
             ok = SUCCEEDED(fr->WriteSource(bmp, NULL)) && SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
         }
         rel(fr); rel(enc); rel(st);
