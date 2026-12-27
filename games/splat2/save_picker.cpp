@@ -1109,6 +1109,7 @@ void shd_row_x(int r, float *x0, float *x1) {
 }
 bool shd_row_live(int r) { return r != SH_ROW_STOP || shd_running(); }
 int shd_row_at(float x, float y) {
+    ui_unmap("shaders.rows", SP_X + SP_W / 2, SP_Y + SP_H / 2, &x, &y);
     for (int r = 0; r < SH_NROW; r++) { float x0, x1; shd_row_x(r, &x0, &x1); if (shd_row_live(r) && x >= x0 && x <= x1 && y >= shd_row_y(r) && y <= shd_row_y(r) + shd_row_h(r)) return r; }
     return -1;
 }
@@ -1126,11 +1127,16 @@ void shd_move(int d) { do G.sel = (G.sel + d + SH_NROW) % SH_NROW; while (!shd_r
 void draw_shaders() {
     S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(SP_X, SP_Y, SP_X + SP_W, SP_Y + SP_H), 18, 18);
-    S.br->SetColor(c4(BG, 0.97f)); S.rt->FillRoundedRectangle(rr, S.br);
-    S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
-    otext("SHADERS", SP_X + 30, SP_Y - 8, 400, AL_L, true, 36, c4(YELLOW));
+    {   UiEl *e = ui_begin("shaders.panel", SP_X + SP_W / 2, SP_Y + SP_H / 2, UK_COL);
+        S.br->SetColor(ui_c4(e, c4(BG, 0.97f))); S.rt->FillRoundedRectangle(rr, S.br);
+        S.br->SetColor(c4(YELLOW)); S.rt->DrawRoundedRectangle(rr, S.br, 3); ui_end(); }
+    {   UiEl *e = ui_begin("shaders.title", SP_X + 30, SP_Y + 14, UK_TEXT | UK_COL);
+        otext(ui_text(e, "SHADERS"), SP_X + 30, SP_Y - 8, 400, AL_L, true, 36, ui_c4(e, c4(YELLOW))); ui_end(); }
     char st[64]; snprintf(st, sizeof st, "Builder: %s", shd_state_word());
+    ui_begin("shaders.state", SP_X + SP_W - 30, SP_Y + 20);
     text(st, SP_X + SP_W - 330, SP_Y + 4, 300, AL_R, true, 20, D2D1::ColorF(1, 1, 1, 0.85f));
+    ui_end();
+    ui_begin("shaders.warning", SP_X + SP_W / 2, SP_Y + 84);
     {   /* the warning (user 2026-12-10): the best experience needs EVERY group built before play; louder while building */
         bool all = shd_all_built();
         bool ticked_all = (G.groups & 31) == 31, run = shd_running();
@@ -1159,6 +1165,8 @@ void draw_shaders() {
         otext(l1, SP_X + 88, SP_Y + 51, SP_W - 120, AL_L, true, 19, all ? D2D1::ColorF(1, 1, 1, 1) : c4(YELLOW));
         text(l2, SP_X + 88, SP_Y + 79, SP_W - 120, AL_L, false, 15, D2D1::ColorF(1, 1, 1, 0.85f));
     }
+    ui_end();
+    ui_begin("shaders.rows", SP_X + SP_W / 2, SP_Y + SP_H / 2);
     for (int r = 0; r < SH_NROW; r++) {
         if (!shd_row_live(r)) continue;
         float x0, x1, y = shd_row_y(r), h = shd_row_h(r); shd_row_x(r, &x0, &x1);
@@ -1194,7 +1202,9 @@ void draw_shaders() {
             text(lab, bx + 40, y + h / 2 - 23, SP_W - 120, AL_L, true, 19, D2D1::ColorF(1, 1, 1, 0.95f));
         }
     }
+    ui_end();
     float ly = shd_row_y(SH_ROW_GO) + 54;                // the builder's own lines
+    ui_begin("shaders.status", SP_X + SP_W / 2, ly + 20);
     if (shd_running() && G.sb) {
         char a[200], tl[40]; fmt_time(G.sb->eta_s, tl, sizeof tl);
         snprintf(a, sizeof a, "%s  |  %s  |  %lld parts made  |  %.1f GB", G.sb->line[0] ? G.sb->line : "Starting", tl, (long long)G.sb->stages, G.sb->mem_mb / 1024.0);
@@ -1204,7 +1214,10 @@ void draw_shaders() {
             text(a, SP_X + 30 + i * 250, ly + 22, 240, AL_L, true, 15, c4(YELLOW, 0.9f));
         }
     } else text(G.last_exit == 0 ? "All chosen groups are ready." : "Not running. START compiles the ticked groups; you can pause, or start a save at any time.", SP_X + 30, ly, SP_W - 60, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.75f));
+    ui_end();
+    ui_begin("shaders.footer", SP_X + SP_W / 2, SP_Y + SP_H - 30);
     text(S.pad ? "A: tick / press    B or View: close" : "Enter: tick / press    Esc or H: close", SP_X, SP_Y + SP_H - 40, SP_W, AL_C, false, 16, D2D1::ColorF(1, 1, 1, 0.6f));
+    ui_end();
 }
 /* starting a save or closing the screen while the builder runs: it saves the cache and stops first */
 void draw_shd_saving() {
@@ -1540,7 +1553,12 @@ void wz_btn_rect(int b, float *x0, float *y0, float *x1, float *y1) {
     int n = wz_nbtn(); float bw = 330, gap = 30, tot = n * bw + (n - 1) * gap;
     *x0 = (W - tot) / 2 + b * (bw + gap); *x1 = *x0 + bw; *y0 = 602; *y1 = *y0 + 52;
 }
-int wz_btn_at(float x, float y) { for (int b = 0; b < wz_nbtn(); b++) { float a, c, d, e; if (Z.page == WZ_FILES && !wb_live(b)) continue; wz_btn_rect(b, &a, &c, &d, &e); if (x >= a && x < d && y >= c && y < e) return b; } return -1; }
+/* the wizard page's button layer (layout.ini wizard.<page>.buttons) and the point it scales around */
+const char *wz_btn_layer(float *ax, float *ay) {
+    static const char *const id[WZ_NPAGE] = {"wizard.welcome.buttons", "wizard.files.buttons", "wizard.build.buttons", "wizard.shaders.buttons", "wizard.done.buttons"};
+    *ax = W / 2; *ay = Z.page == WZ_FILES ? H / 2 : 628; return id[Z.page % WZ_NPAGE];
+}
+int wz_btn_at(float x, float y) { { float ax, ay; const char *ly = wz_btn_layer(&ax, &ay); ui_unmap(ly, ax, ay, &x, &y); } for (int b = 0; b < wz_nbtn(); b++) { float a, c, d, e; if (Z.page == WZ_FILES && !wb_live(b)) continue; wz_btn_rect(b, &a, &c, &d, &e); if (x >= a && x < d && y >= c && y < e) return b; } return -1; }
 void wz_move(int d) { int n = wz_nbtn(); for (int k = 0; k < n; k++) { Z.sel = (Z.sel + d + n) % n; if (Z.page != WZ_FILES || wb_live(Z.sel)) break; } }
 /* the build: a child process; a thread reads its lines */
 const char *find_up(const char *rel, char *out) {      // rel next to the exe or 1..4 folders above it
@@ -1723,25 +1741,37 @@ void wz_steps_bar() {                                    // the four steps acros
         x += w + gap;
     }
 }
-void wz_panel(Col ac) {
+void wz_panel(Col ac, const char *id) {
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(WZ_X, WZ_Y, WZ_X + WZ_W, 590), 18, 18);
-    S.br->SetColor(c4(BG, 0.93f)); S.rt->FillRoundedRectangle(rr, S.br);
+    UiEl *e = ui_begin(id, WZ_X + WZ_W / 2, (WZ_Y + 590) / 2, UK_COL);
+    S.br->SetColor(ui_c4(e, c4(BG, 0.93f))); S.rt->FillRoundedRectangle(rr, S.br);
     S.br->SetColor(c4(ac)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
+    ui_end();
 }
+/* a page's buttons, in its layer */
+void wz_buttons_begin() { float ax, ay; const char *ly = wz_btn_layer(&ax, &ay); ui_begin(ly, ax, ay); }
 void bar(float x0, float y, float x1, float h, float k, Col c) {
     S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.14f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y, x1, y + h), h / 2, h / 2), S.br);
     if (k > 0) { S.br->SetColor(c4(c)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y, x0 + (x1 - x0) * (k > 1 ? 1 : k), y + h), h / 2, h / 2), S.br); }
 }
 void draw_wizard() {
     draw_band(S.band_y, -110, 200, 40, 1);
-    if (Z.page != WZ_WELCOME) { otext("FIRST-TIME SETUP", 0, 4, W, AL_C, true, 34, D2D1::ColorF(1, 1, 1, 1)); wz_steps_bar(); }
+    if (Z.page != WZ_WELCOME) {
+        {   UiEl *e = ui_begin("wizard.title", W / 2, 24, UK_TEXT | UK_COL);
+            otext(ui_text(e, "FIRST-TIME SETUP"), 0, 4, W, AL_C, true, 34, ui_c4(e, D2D1::ColorF(1, 1, 1, 1))); ui_end(); }
+        ui_begin("wizard.steps", W / 2, 83); wz_steps_bar(); ui_end();
+    }
     D2D1_COLOR_F w1 = D2D1::ColorF(1, 1, 1, 1), w8 = D2D1::ColorF(1, 1, 1, 0.82f), w6 = D2D1::ColorF(1, 1, 1, 0.6f);
     switch (Z.page) {
     case WZ_WELCOME: {
         D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);
-        S.rt->SetTransform(D2D1::Matrix3x2F::Translation(0, 14) * old); draw_logo(); S.rt->SetTransform(old);
+        ui_begin("wizard.welcome.logo", W / 2, 140);
+        S.rt->GetTransform(&old); S.rt->SetTransform(D2D1::Matrix3x2F::Translation(0, 14) * old); draw_logo(); S.rt->SetTransform(old);
+        ui_end();
         float x = 250, y = 296;
-        otext("Welcome! Splat2nRecomp turns YOUR copy of Splatoon 2 into a PC game.", 0, y - 40, W, AL_C, true, 24, c4(YELLOW));
+        {   UiEl *e = ui_begin("wizard.welcome.headline", W / 2, y - 22, UK_TEXT | UK_COL);
+            otext(ui_text(e, "Welcome! Splat2nRecomp turns YOUR copy of Splatoon 2 into a PC game."), 0, y - 40, W, AL_C, true, 24, ui_c4(e, c4(YELLOW))); ui_end(); }
+        ui_begin("wizard.welcome.steps", W / 2, y + 4 + 2 * 72);
         static const char *const st[4][2] = {
             {"1  Your files", "Point it to your own dump of the game, its 5.5.2 update and (if you have it) Octo Expansion, plus your Switch's keys."},
             {"2  Build the game", "Your PC turns the game code into a Windows program. About 30-60 minutes, only once. Nothing is downloaded or uploaded."},
@@ -1753,12 +1783,16 @@ void draw_wizard() {
             otext(st[i][0], x - 10, yy + 1, 300, AL_L, true, 22, c4(i == 0 ? PINK : i == 1 ? INKS[1] : i == 2 ? YELLOW : INKS[4]));
             wtext(st[i][1], x + 240, yy + 6, W - 2 * x - 230, 15, w8);
         }
-        for (int b = 0; b < 2; b++) wz_button(b, wz_btn_label(b), b == 0);
+        ui_end();
+        wz_buttons_begin(); for (int b = 0; b < 2; b++) wz_button(b, wz_btn_label(b), b == 0); ui_end();
         break; }
     case WZ_FILES: {
-        wz_panel(PINK);
-        otext("YOUR FILES", WZ_X + 28, WZ_Y + 6, 400, AL_L, true, 30, c4(PINK));
-        wtext("They stay where they are and never leave this PC. Choose your game dump, or a folder you extracted it to before.", WZ_X + 30, WZ_Y + 46, WZ_W - 60, 16, w8);
+        wz_panel(PINK, "wizard.files.panel");
+        {   UiEl *e = ui_begin("wizard.files.title", WZ_X + 28, WZ_Y + 24, UK_TEXT | UK_COL);
+            otext(ui_text(e, "YOUR FILES"), WZ_X + 28, WZ_Y + 6, 400, AL_L, true, 30, ui_c4(e, c4(PINK))); ui_end(); }
+        {   UiEl *e = ui_begin("wizard.files.intro", WZ_X + 30, WZ_Y + 56, UK_TEXT);
+            wtext(ui_text(e, "They stay where they are and never leave this PC. Choose your game dump, or a folder you extracted it to before."), WZ_X + 30, WZ_Y + 46, WZ_W - 60, 16, w8); ui_end(); }
+        ui_begin("wizard.files.rows", W / 2, WR_Y0 + WF_N * WR_H / 2);
         for (int i = 0; i < WF_N; i++) {
             float y = WR_Y0 + i * WR_H;
             S.br->SetColor(D2D1::ColorF(1, 1, 1, (i & 1) ? 0.05f : 0.08f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(WZ_X + 18, y + 4, WZ_X + WZ_W - 18, y + WR_H - 4), 10, 10), S.br);
@@ -1772,17 +1806,23 @@ void draw_wizard() {
             text(why, WZ_X + 300, y + 11, 300, AL_L, false, 14, c4(sc, s == 2 ? 0.8f : 1));
         }
         static const char *const lb[WB_N] = {"Choose file...", "Folder...", "Choose file...", "Choose file...", "Clear", "Choose file...", "Choose file...", "Back", "Build the game"};
-        for (int b = 0; b < WB_N; b++) if (wb_live(b)) wz_button(b, lb[b], b == WB_NEXT, b != WB_NEXT || wf_all_ok());
+        ui_end();
+        wz_buttons_begin(); for (int b = 0; b < WB_N; b++) if (wb_live(b)) wz_button(b, lb[b], b == WB_NEXT, b != WB_NEXT || wf_all_ok()); ui_end();
         break; }
     case WZ_BUILD: {
-        wz_panel(INKS[1]);
+        wz_panel(INKS[1], "wizard.build.panel");
+        ui_begin("wizard.build.title", WZ_X + 28, WZ_Y + 24);
         otext(Z.failed ? "THE BUILD STOPPED" : Z.finished ? "THE GAME IS BUILT" : "BUILDING THE GAME", WZ_X + 28, WZ_Y + 6, 600, AL_L, true, 30, Z.failed ? c4(ORANGE) : c4(INKS[1]));
+        ui_end();
+        ui_begin("wizard.build.progress", W / 2, WZ_Y + 90);
         float k = Z.frac; char pc[64];
         snprintf(pc, sizeof pc, "%d %%", (int)(k * 100 + 0.5f));
         bar(WZ_X + 30, WZ_Y + 64, WZ_X + WZ_W - 150, 26, k, Z.failed ? ORANGE : Z.finished ? YELLOW : INKS[1]);
         ctext(pc, WZ_X + WZ_W - 80, WZ_Y + 77, true, 26, w1, true);
         char ln[260]; EnterCriticalSection(&Z.cs); snprintf(ln, sizeof ln, "%s", Z.line); LeaveCriticalSection(&Z.cs);
         text(ln, WZ_X + 30, WZ_Y + 98, WZ_W - 60, AL_L, true, 18, w8);
+        ui_end();
+        ui_begin("wizard.build.steps", WZ_X + 52, WZ_Y + 140 + 4 * 34);
         for (int i = 0; i < 8; i++) {
             float y = WZ_Y + 140 + i * 34, cx = WZ_X + 52, cy = y + 14;
             int s = Z.st[i];
@@ -1792,20 +1832,26 @@ void draw_wizard() {
             else { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.35f)); S.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 10, 10), S.br, 2); }
             text(WP_LAB[i], WZ_X + 78, y - 6, 600, AL_L, s == 1, 18, s ? w1 : w6);
         }
+        ui_end();
         float ry = WZ_Y + 140 + 8 * 34 + 8;
+        ui_begin("wizard.build.note", W / 2, ry + 20);
         if (Z.failed && Z.err[0]) { wtext(Z.err, WZ_X + 30, ry, WZ_W - 60, 16, c4(ORANGE), true); }
         else {
             double el = (Z.t_end > -1e8 ? Z.t_end : S.t) - (Z.t_start > -1e8 ? Z.t_start : S.t);
             char a[200]; snprintf(a, sizeof a, Z.finished ? "Done in %d min. Next: the shaders." : "Running for %d min. You can use your PC meanwhile. Closing this window stops the build; the next start goes on from where it stopped.", (int)(el / 60));
             wtext(a, WZ_X + 30, ry, WZ_W - 60, 16, w8);
         }
-        for (int b = 0; b < wz_nbtn(); b++) wz_button(b, wz_btn_label(b), b == 0);
+        ui_end();
+        wz_buttons_begin(); for (int b = 0; b < wz_nbtn(); b++) wz_button(b, wz_btn_label(b), b == 0); ui_end();
         break; }
     case WZ_SHADERS: {
-        wz_panel(YELLOW);
-        otext("SHADERS", WZ_X + 28, WZ_Y + 6, 400, AL_L, true, 30, c4(YELLOW));
-        wtext("Shaders are the small programs your graphics card draws the game with. Built ahead of time, the game plays smoothly; "
-              "a shader that is not built yet is made the first time it is needed, which shows as a stutter or a short freeze.", WZ_X + 30, WZ_Y + 50, WZ_W - 60, 17, w8);
+        wz_panel(YELLOW, "wizard.shaders.panel");
+        {   UiEl *e = ui_begin("wizard.shaders.title", WZ_X + 28, WZ_Y + 24, UK_TEXT | UK_COL);
+            otext(ui_text(e, "SHADERS"), WZ_X + 28, WZ_Y + 6, 400, AL_L, true, 30, ui_c4(e, c4(YELLOW))); ui_end(); }
+        {   UiEl *e = ui_begin("wizard.shaders.intro", W / 2, WZ_Y + 80, UK_TEXT);
+            wtext(ui_text(e, "Shaders are the small programs your graphics card draws the game with. Built ahead of time, the game plays smoothly; "
+              "a shader that is not built yet is made the first time it is needed, which shows as a stutter or a short freeze."), WZ_X + 30, WZ_Y + 50, WZ_W - 60, 17, w8); ui_end(); }
+        ui_begin("wizard.shaders.progress", W / 2, WZ_Y + 180);
         LONG64 d = 0, t = 0;
         if (shd_running() && G.sb) for (int g = 0; g < SB_NGROUP; g++) { d += G.sb->wt_done[g]; t += G.sb->wt_total[g]; }
         else for (int g = 0; g < SB_NGROUP; g++) if (G.wtot[g] > 0) { t += G.wtot[g]; d += G.wleft[g] >= 0 ? G.wtot[g] - G.wleft[g] : 0; }
@@ -1817,26 +1863,34 @@ void draw_wizard() {
         if (shd_running() && G.sb) { fmt_time(G.sb->eta_s, tl, sizeof tl); snprintf(a, sizeof a, "%s  -  %s  -  %lld parts made", G.sb->line[0] ? G.sb->line : "Starting", tl, (long long)G.sb->stages); }
         else snprintf(a, sizeof a, "%s", all ? "Every shader is built: the best experience." : "Not started. Building all of them takes a while (about 1-3 hours, depending on the PC); it can pause and go on later.");
         wtext(a, WZ_X + 30, WZ_Y + 190, WZ_W - 60, 17, w8, true);
+        ui_end();
+        ui_begin("wizard.shaders.groups", W / 2, WZ_Y + 236 + 2 * 40);
         for (int g = 0; g < SB_NGROUP; g++) {
             bool kn; float f = shd_frac(g, &kn); float y = WZ_Y + 236 + g * 40;
             text(SH_NAME[g], WZ_X + 40, y - 6, 400, AL_L, true, 17, w1);
             bar(WZ_X + 440, y + 2, WZ_X + WZ_W - 150, 14, shd_group_done(g) ? 1.0f : kn ? f : 0, shd_group_done(g) ? YELLOW : INKS[1]);
             text(shd_group_done(g) ? "done" : kn ? "" : "not yet", WZ_X + WZ_W - 136, y - 6, 120, AL_L, false, 15, w6);
         }
-        wtext("Play now, build later: the builder keeps going while this menu is open, and the Shaders button of the main menu shows it. Starting a save pauses it.",
-              WZ_X + 30, WZ_Y + 440, WZ_W - 60, 15, w6);
-        for (int b = 0; b < wz_nbtn(); b++) wz_button(b, wz_btn_label(b), b == 0);
+        ui_end();
+        {   UiEl *e = ui_begin("wizard.shaders.note", W / 2, WZ_Y + 450, UK_TEXT);
+            wtext(ui_text(e, "Play now, build later: the builder keeps going while this menu is open, and the Shaders button of the main menu shows it. Starting a save pauses it."),
+              WZ_X + 30, WZ_Y + 440, WZ_W - 60, 15, w6); ui_end(); }
+        wz_buttons_begin(); for (int b = 0; b < wz_nbtn(); b++) wz_button(b, wz_btn_label(b), b == 0); ui_end();
         break; }
     default: {
-        otext("ALL SET!", 0, 250, W, AL_C, true, 60, c4(YELLOW));
-        otext("Splat2nRecomp is ready. Have fun!", 0, 340, W, AL_C, false, 24, w1);
-        wz_button(0, wz_btn_label(0), true);
+        {   UiEl *e = ui_begin("wizard.done.title", W / 2, 290, UK_TEXT | UK_COL);
+            otext(ui_text(e, "ALL SET!"), 0, 250, W, AL_C, true, 60, ui_c4(e, c4(YELLOW))); ui_end(); }
+        {   UiEl *e = ui_begin("wizard.done.text", W / 2, 355, UK_TEXT | UK_COL);
+            otext(ui_text(e, "Splat2nRecomp is ready. Have fun!"), 0, 340, W, AL_C, false, 24, ui_c4(e, w1)); ui_end(); }
+        wz_buttons_begin(); wz_button(0, wz_btn_label(0), true); ui_end();
         break; }
     }
+    ui_begin("wizard.footer", 70, H - 24);
     float fx = 70, fy = H - 24;
     fx = prompt("keyboard_arrows_vertical", "xbox_dpad_vertical", "Move", fx, fy, 30, 18, w8);
     fx = prompt("keyboard_enter", "xbox_button_color_a", "Select", fx, fy, 30, 18, w8);
     prompt("keyboard_escape", "xbox_button_color_b", Z.page == WZ_WELCOME ? "Quit" : "Back", fx, fy, 30, 18, w8);
+    ui_end();
     if (S.msg[0] && S.t < S.msg_until) text(S.msg, 0, 588, W, AL_C, true, 18, c4(YELLOW), true);
 }
 /* at start: is the game built? (the status check also tells which steps are done, for the build page) */
@@ -2086,9 +2140,11 @@ void opt_set_frac(int i, float f) {                      // a click on a slider 
 const float PN_X = 140, PN_Y = 56, PN_W = 1000, PN_H = 600;
 const float OR_Y0 = PN_Y + 92, OR_H = 38, OV_X0 = PN_X + 560, OV_X1 = PN_X + PN_W - 40;
 const float OT_Y = PN_Y + 16, OT_H = 40, OT_W = 200, OT_X0 = PN_X + PN_W - 3 * 210 - 30;
-int opt_row_at(float x, float y) { if (x < PN_X + 20 || x > PN_X + PN_W - 20) return -1; int r = (int)floorf((y - OR_Y0) / OR_H); return y >= OR_Y0 && r >= 0 && r < opt_rows() ? r : -1; }
+const float OPT_RAX = PN_X + PN_W / 2, OPT_RAY = OR_Y0 + 5 * OR_H;      // options.rows scales around here
+int opt_row_at(float x, float y) { if (S.panel == 1) ui_unmap("options.rows", OPT_RAX, OPT_RAY, &x, &y); if (x < PN_X + 20 || x > PN_X + PN_W - 20) return -1; int r = (int)floorf((y - OR_Y0) / OR_H); return y >= OR_Y0 && r >= 0 && r < opt_rows() ? r : -1; }
 const float OT4_STEP = 170, OT4_W = 160, OT4_X0 = PN_X + PN_W - 4 * OT4_STEP - 30;      // Options: 4 tabs (Mods keeps 3)
 int opt_tab_at(float x, float y) {
+    if (S.panel == 1) ui_unmap("options.tabs", OT4_X0 + 2 * OT4_STEP, OT_Y + OT_H / 2, &x, &y);
     if (y < OT_Y || y > OT_Y + OT_H) return -1;
     if (S.panel == 1) { for (int t = 0; t < 4; t++) if (x >= OT4_X0 + t * OT4_STEP && x < OT4_X0 + t * OT4_STEP + OT4_W) return t; return -1; }
     for (int t = 0; t < 3; t++) if (x >= OT_X0 + t * 210 && x < OT_X0 + t * 210 + OT_W) return t; return -1;
@@ -2099,6 +2155,7 @@ void opt_click(float x, float y) {
     int tb = opt_tab_at(x, y); if (tb >= 0) { opt_tab(tb); return; }
     int r = opt_row_at(x, y); if (r < 0) { if (x < PN_X || x > PN_X + PN_W || y < PN_Y || y > PN_Y + PN_H) S.panel = 0; return; }
     O.sel = r; ORow row; opt_row(r, &row);
+    { float uy = y; ui_unmap("options.rows", OPT_RAX, OPT_RAY, &x, &uy); }      // the slider and arrows in the moved rows
     if (row.kind == OK_SLIDER && x >= OV_X0 + 40 && x <= OV_X1 - 120) { opt_set_frac(r, (x - (OV_X0 + 40)) / (OV_X1 - 120 - (OV_X0 + 40))); return; }
     if (x >= OV_X0 && x < OV_X0 + 40) opt_change(r, -1);
     else if (x >= OV_X1 - 40 && x <= OV_X1) opt_change(r, 1);
@@ -2118,10 +2175,13 @@ void draw_options() {
     if (O.sel >= opt_rows()) O.sel = 0;
     S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f)); S.rt->FillRectangle(D2D1::RectF(0, 0, W, H), S.br);
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(PN_X, PN_Y, PN_X + PN_W, PN_Y + PN_H), 18, 18);
-    S.br->SetColor(c4(BG, 1)); S.rt->FillRoundedRectangle(rr, S.br);
     Col ac = INKS[1];
-    S.br->SetColor(c4(ac)); S.rt->DrawRoundedRectangle(rr, S.br, 3);
-    otext("OPTIONS", PN_X + 30, PN_Y + 4, 300, AL_L, true, 34, c4(ac));
+    {   UiEl *e = ui_begin("options.panel", PN_X + PN_W / 2, PN_Y + PN_H / 2, UK_COL);
+        S.br->SetColor(ui_c4(e, c4(BG, 1))); S.rt->FillRoundedRectangle(rr, S.br);
+        S.br->SetColor(c4(ac)); S.rt->DrawRoundedRectangle(rr, S.br, 3); ui_end(); }
+    {   UiEl *e = ui_begin("options.title", PN_X + 30, PN_Y + 24, UK_TEXT | UK_COL);
+        otext(ui_text(e, "OPTIONS"), PN_X + 30, PN_Y + 4, 300, AL_L, true, 34, ui_c4(e, c4(ac))); ui_end(); }
+    ui_begin("options.tabs", OT4_X0 + 2 * OT4_STEP, OT_Y + OT_H / 2);
     for (int t = 0; t < 4; t++) {                        // tabs, Q / E (LB / RB) either side
         float x0 = OT4_X0 + t * OT4_STEP;
         D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(x0, OT_Y, x0 + OT4_W, OT_Y + OT_H), 20, 20);
@@ -2130,10 +2190,14 @@ void draw_options() {
     }
     prompt("keyboard_q", "xbox_lb", NULL, OT4_X0 - 42, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
     prompt("keyboard_e", "xbox_rb", NULL, OT4_X0 + 4 * OT4_STEP - 2, OT_Y + OT_H / 2, 34, 14, D2D1::ColorF(1, 1, 1, 0.9f));
+    ui_end();
+    ui_begin("options.subtitle", PN_X + 34, PN_Y + 66);
     if (O.tab == 2) { char pf[96]; snprintf(pf, sizeof pf, "Profile: %s", input_profile_name(input_profile_active())); text(pf, PN_X + 34, PN_Y + 56, 400, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f)); }
     else if (O.tab == 3) text("Offline battles with bots. Saved at once, used from the next start.", PN_X + 34, PN_Y + 56, 520, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
     else text("Saved at once. The in-game Esc menu uses the same settings.", PN_X + 34, PN_Y + 56, 520, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
+    ui_end();
     ORow cur = {};
+    ui_begin("options.rows", OPT_RAX, OPT_RAY);
     for (int i = 0; i < opt_rows(); i++) {
         ORow r; opt_row(i, &r); if (i == O.sel) cur = r;
         float y = OR_Y0 + i * OR_H, cy = y + OR_H / 2; bool on = i == O.sel;
@@ -2165,14 +2229,19 @@ void draw_options() {
             ctext(r.value, (OV_X0 + OV_X1) / 2, cy, true, 18, vc);
         } else ctext(r.value, (OV_X0 + OV_X1) / 2, cy, false, 17, D2D1::ColorF(1, 1, 1, 0.75f));
     }
+    ui_end();
     /* the chosen row explained */
     float hy = PN_Y + PN_H - 112;
+    ui_begin("options.help", PN_X + PN_W / 2, hy + 31);
     S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.06f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(PN_X + 24, hy, PN_X + PN_W - 24, hy + 62), 12, 12), S.br);
     if (cur.help) wtext(cur.help, PN_X + 44, hy + 8, PN_W - 88, false, 16, D2D1::ColorF(1, 1, 1, 0.85f));
+    ui_end();
     float px = PN_X + PN_W / 2 - 260, py = PN_Y + PN_H - 26;
+    ui_begin("options.footer", PN_X + PN_W / 2, py);
     px = prompt("keyboard_arrows_vertical", "xbox_dpad_vertical", "Choose", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
     px = prompt("keyboard_arrows_horizontal", "xbox_dpad_horizontal", "Change", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
     prompt("keyboard_escape", "xbox_button_color_b", "Back", px, py, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    ui_end();
 }
 
 /* ------------------------------------------------------------------ MODS panel (2026-12-10)
