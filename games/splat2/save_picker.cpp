@@ -1452,6 +1452,7 @@ struct Wz {
     int status_only = 0, finished = 0, failed = 0, ready = 0;
     double t_start = -1e9, t_end = -1e9;                // S.t of the build's start / end (-1e9 = none)
     int fake = 0;                                        // screenshots: made-up states
+    int dlc_only = 0;                                    // Options > Add Octo Expansion: prepare gets only the DLC (+ keys)
 };
 Wz Z;
 bool g_wz_fake;                                          // screenshots: the made-up paths count as there
@@ -1465,24 +1466,28 @@ bool wz_game_ready() {
 const char *ext_of(const char *p) { const char *d = strrchr(p, '.'), *s = strrchr(p, '\\'); return d && (!s || d > s) ? d : ""; }
 const char *base_of(const char *p) { const char *s = strrchr(p, '\\'), *t = strrchr(p, '/'); if (t > s) s = t; return s ? s + 1 : p; }
 /* a row's state: 0 missing (needed), 1 fine, 2 not needed / optional and empty, 3 wrong */
+bool wz_nup() { return !Z.game_folder && !_stricmp(ext_of(Z.file[WF_GAME]), ".nup"); }      // a .nup: unencrypted, no keys, the update (+ DLC) inside
 int wf_state(int i, const char **why) {
     const char *p = Z.file[i]; *why = "";
-    bool nsp = !Z.game_folder;
+    bool nup = wz_nup(), nsp = !Z.game_folder && !nup;
+    if (nup && (i == WF_PROD || i == WF_TITLE)) { *why = "not needed for a .nup"; return 2; }
     switch (i) {
     case WF_GAME:
-        if (!p[0]) { *why = "needed: your NSP / XCI dump, or a folder with exefs + romfs"; return 0; }
+        if (!p[0]) { *why = "needed: your NSP / XCI / NUP dump, or a folder with exefs + romfs"; return 0; }
         if (Z.game_folder) { char q[MAX_PATH + 16]; snprintf(q, sizeof q, "%s\\exefs\\main", p); if (!file_ok(q)) { *why = "this folder has no exefs\\main"; return 3; } *why = "extracted folder (with the 5.5.2 update applied)"; return 1; }
         if (!file_ok(p)) { *why = "the file is not there any more"; return 3; }
-        if (_stricmp(ext_of(p), ".nsp") && _stricmp(ext_of(p), ".xci")) { *why = "not an .nsp or .xci file"; return 3; }
-        *why = "game dump"; return 1;
+        if (_stricmp(ext_of(p), ".nsp") && _stricmp(ext_of(p), ".xci") && _stricmp(ext_of(p), ".nup")) { *why = "not an .nsp, .xci or .nup file"; return 3; }
+        *why = nup ? ".nup dump (no keys needed)" : "game dump"; return 1;
     case WF_UPDATE:
+        if (nup) { *why = "inside your .nup (it must hold the 5.5.2 update)"; return 2; }
         if (!nsp) { *why = "not needed for an extracted folder"; return 2; }
         if (!p[0]) { *why = "needed: the 5.5.2 update (.nsp)"; return 0; }
         if (!file_ok(p) || _stricmp(ext_of(p), ".nsp")) { *why = "not an .nsp file"; return 3; }
         *why = "update"; return 1;
     case WF_DLC:
-        if (!p[0]) { *why = "optional, recommended: without it there is no Octo Expansion"; return 2; }
-        if (Z.game_folder ? !dir_ok(p) && !file_ok(p) : !file_ok(p) || _stricmp(ext_of(p), ".nsp")) { *why = "not an .nsp file"; return 3; }
+        if (!p[0]) { *why = nup ? "optional: taken from your .nup when it has it" : "optional, recommended: without it there is no Octo Expansion"; return 2; }
+        if (nup) { if (!file_ok(p) || _stricmp(ext_of(p), ".nup")) { *why = "with a .nup game: a .nup (no keys)"; return 3; } *why = "Octo Expansion DLC"; return 1; }
+        if (Z.game_folder ? !dir_ok(p) && !file_ok(p) : !file_ok(p) || (_stricmp(ext_of(p), ".nsp") && _stricmp(ext_of(p), ".nup"))) { *why = "not an .nsp or .nup file"; return 3; }
         *why = "Octo Expansion DLC"; return 1;
     case WF_PROD:
         if (!nsp) { *why = "not needed for an extracted folder"; return 2; }
@@ -1625,7 +1630,10 @@ void wz_start(bool status_only) {
     if (status_only) k += snprintf(cmd + k, sizeof cmd - k, " --status");
     else {
         static const char *const opt[WF_N] = {"--game", "--update", "--dlc", "--prod-keys", "--title-keys"};
-        for (int i = 0; i < WF_N; i++) { const char *w; if (Z.file[i][0] && wf_state(i, &w) == 1) k += snprintf(cmd + k, sizeof cmd - k, " \"%s=%s\"", opt[i], Z.file[i]); }
+        for (int i = 0; i < WF_N; i++) {
+            const char *w; bool pass = Z.dlc_only ? (i == WF_DLC || i == WF_PROD || i == WF_TITLE) && file_ok(Z.file[i]) : wf_state(i, &w) == 1;
+            if (Z.file[i][0] && pass) k += snprintf(cmd + k, sizeof cmd - k, " \"%s=%s\"", opt[i], Z.file[i]);
+        }
     }
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     HANDLE wr = NULL;
@@ -1689,14 +1697,14 @@ void wz_go(int page) {
     if (page == WZ_SHADERS) { shd_read_groups(); }
     if (page == WZ_DONE && G.open) G.open = 0;
 }
-void wz_finish() { Z.page = WZ_DONE; S.screen = 0; S.main_sel = 0; if (!mm_live(S.main_sel)) mm_move(1); }
+void wz_finish() { Z.dlc_only = 0; Z.page = WZ_DONE; S.screen = 0; S.main_sel = 0; if (!mm_live(S.main_sel)) mm_move(1); }
 void wz_choose_file(int b) {
     char p[MAX_PATH] = "";
     switch (b) {
-    case WB_GAME_FILE: if (pick_path(false, L"Your Splatoon 2 dump", L"Switch game (*.nsp; *.xci)", L"*.nsp;*.xci", p)) { snprintf(Z.file[WF_GAME], MAX_PATH, "%s", p); Z.game_folder = 0; } break;
+    case WB_GAME_FILE: if (pick_path(false, L"Your Splatoon 2 dump", L"Switch game (*.nsp; *.xci; *.nup)", L"*.nsp;*.xci;*.nup", p)) { snprintf(Z.file[WF_GAME], MAX_PATH, "%s", p); Z.game_folder = 0; } break;
     case WB_GAME_DIR: if (pick_path(true, L"A folder with your extracted game (exefs + romfs)", NULL, NULL, p)) { snprintf(Z.file[WF_GAME], MAX_PATH, "%s", p); Z.game_folder = 1; } break;
     case WB_UPDATE: if (pick_path(false, L"The Splatoon 2 5.5.2 update", L"Switch update (*.nsp)", L"*.nsp", p)) snprintf(Z.file[WF_UPDATE], MAX_PATH, "%s", p); break;
-    case WB_DLC: if (pick_path(false, L"The Octo Expansion DLC", L"Switch DLC (*.nsp)", L"*.nsp", p)) snprintf(Z.file[WF_DLC], MAX_PATH, "%s", p); break;
+    case WB_DLC: if (pick_path(false, L"The Octo Expansion DLC", L"Switch DLC (*.nsp; *.nup)", L"*.nsp;*.nup", p)) snprintf(Z.file[WF_DLC], MAX_PATH, "%s", p); break;
     case WB_DLC_CLEAR: Z.file[WF_DLC][0] = 0; break;
     case WB_PROD: if (pick_path(false, L"Your prod.keys (from Lockpick_RCM)", L"Keys (*.keys)", L"*.keys", p)) snprintf(Z.file[WF_PROD], MAX_PATH, "%s", p); break;
     case WB_TITLE: if (pick_path(false, L"Your title.keys", L"Keys (*.keys)", L"*.keys", p)) snprintf(Z.file[WF_TITLE], MAX_PATH, "%s", p); break;
@@ -2017,7 +2025,8 @@ void opt_audio() {                                       // the sound device ope
     for (int i = 1; i < O.ndev; i++) if (cur && !strcmp(cur, O.devs[i])) O.dev = i;
     if (cur && cur[0] && !O.dev && O.ndev < 16) { snprintf(O.devs[O.ndev], 128, "%s", cur); O.missing = O.dev = O.ndev++; }      // the saved choice stays visible
 }
-int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 9; }
+int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 10; }
+bool dlc_added() { return dir_has_files("dump\\dlc_romfs"); }       // Octo Expansion's data is extracted
 float sens_frac(float s) { return logf(s / 0.1f) / logf(50.0f); }         // 0.1 .. 5.0, logarithmic like the Esc menu
 float frac_sens(float f) { return 0.1f * powf(50.0f, f < 0 ? 0 : f > 1 ? 1 : f); }
 void opt_row(int i, ORow *r) {
@@ -2077,6 +2086,10 @@ void opt_row(int i, ORow *r) {
                             : "Every bot uses the Splattershot (Splat Bombs, Splashdown)."; break;
         case 8: r->label = "How to play"; r->kind = OK_INFO; snprintf(r->value, 96, "OfflineBattle.bat");
             r->help = "For now an offline battle starts from OfflineBattle.bat in the game folder (a menu entry comes later). Settings apply at the next start."; break;
+        case 9: r->label = "Octo Expansion";       /* adding the DLC after setup (user 2026-12-27) */
+            if (dlc_added()) { r->kind = OK_INFO; snprintf(r->value, 96, "Added"); r->help = "Octo Expansion is in: the Deepsea Metro is in the game (reach it from Inkopolis Square)."; }
+            else { r->kind = OK_BUTTON; snprintf(r->value, 96, "Add your DLC file..."); r->help = "Pick your Octo Expansion dump (.nsp with your keys, or .nup). Only the DLC is extracted and its shaders found: a few minutes, nothing is compiled again."; }
+            break;
         }
     } else switch (i) {
     case 0: r->label = "Mouse moves"; snprintf(r->value, 96, "%s", O.ip.mouse_mode == MOUSE_MOTION ? "Motion controls" : O.ip.mouse_mode == MOUSE_RSTICK ? "Right stick" : "Nothing");
@@ -2102,6 +2115,21 @@ void opt_row(int i, ORow *r) {
     }
 }
 void gfx_set(const char *k, const char *v) { gfx_ini_set(k, v); }
+/* Options > GAME > Octo Expansion: pick the DLC, then the setup's Build page runs prepare, which only extracts the DLC and
+ * finds its shaders (the game code is unchanged); after it: the Shaders page, then the main menu */
+void opt_add_dlc() {
+    if (wz_running()) { say("The setup is busy: wait for it first"); return; }
+    if (!Z.cs_made) { InitializeCriticalSection(&Z.cs); Z.cs_made = true; }
+    wz_load();
+    char p[MAX_PATH] = "";
+    if (!pick_path(false, L"Your Octo Expansion DLC", L"Switch DLC (*.nsp; *.nup)", L"*.nsp;*.nup", p)) return;
+    bool nup = !_stricmp(ext_of(p), ".nup");
+    if (!nup && (!Z.file[WF_PROD][0] || !file_ok(Z.file[WF_PROD]))) { say("An .nsp needs your prod.keys: give them in the setup first (or use a .nup)"); return; }
+    snprintf(Z.file[WF_DLC], MAX_PATH, "%s", p); wz_save(); Z.dlc_only = 1;
+    S.panel = 0; S.screen = 2; wz_go(WZ_BUILD);
+    for (int i = 0; i < 8; i++) Z.st[i] = 0;
+    Z.t_start = S.t; Z.t_end = -1e9; wz_start(false);
+}
 void opt_change(int i, int d) {                          // d = -1 / +1 (a step), or 0 = press
     auto cyc = [&](int &v, int n) { v = ((v + (d ? d : 1)) % n + n) % n; };
     if (O.tab == 0) {
@@ -2142,6 +2170,7 @@ void opt_change(int i, int d) {                          // d = -1 / +1 (a step)
         case 5: O.looks = !O.looks; offbat_cfg_set("looks", O.looks); break;
         case 7: O.wpn = !O.wpn; offbat_cfg_set("weapons", O.wpn); break;
         case 6: { static const int V[6] = {-1, 0, 25, 50, 75, 100}; int k = 0; for (int j = 0; j < 6; j++) if (V[j] == O.octo) k = j; k = ((k + st) % 6 + 6) % 6; O.octo = V[k]; offbat_cfg_set("octolings", O.octo); break; }
+        case 9: if (!d && !dlc_added()) opt_add_dlc(); return;
         default: return;
         }
     } else {

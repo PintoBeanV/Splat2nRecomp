@@ -78,22 +78,22 @@ Put "$Llvm\bin\lld-link.exe" 'prepare\llvm\bin\lld-link.exe'
 $cv = (Get-ChildItem "$Llvm\lib\clang" -Directory | Select-Object -First 1).Name
 PutDir "$Llvm\lib\clang\$cv\include" "prepare\llvm\lib\clang\$cv\include" @('*.h')
 Lic 'https://raw.githubusercontent.com/llvm/llvm-project/release/9.x/llvm/LICENSE.TXT' 'llvm9_LICENSE.txt' 'prepare\llvm\LICENSE.TXT'
-# 5. the official embeddable Python + oead + lz4
+# 5. the official embeddable Python + oead + lz4 + zstandard (.nup input: zstd-compressed files)
 $pz = Join-Path $dl "python-$PyVer-embed-amd64.zip"
 if (-not (Test-Path $pz)) { Write-Host "downloading Python $PyVer (embeddable, python.org)..."; Invoke-WebRequest "https://www.python.org/ftp/python/$PyVer/python-$PyVer-embed-amd64.zip" -OutFile $pz -UseBasicParsing }
 $wd = Join-Path $dl 'wheels'
 $pyshort = ($PyVer.Split('.')[0..1] -join '')
-if (-not (Get-ChildItem $wd -Filter 'oead-*.whl' -ErrorAction SilentlyContinue) -or -not (Get-ChildItem $wd -Filter 'lz4-*.whl' -ErrorAction SilentlyContinue)) {
-    Write-Host 'downloading the oead + lz4 wheels (PyPI)...'
+if (-not (Get-ChildItem $wd -Filter 'oead-*.whl' -ErrorAction SilentlyContinue) -or -not (Get-ChildItem $wd -Filter 'lz4-*.whl' -ErrorAction SilentlyContinue) -or -not (Get-ChildItem $wd -Filter 'zstandard-*.whl' -ErrorAction SilentlyContinue)) {
+    Write-Host 'downloading the oead + lz4 + zstandard wheels (PyPI)...'
     $ErrorActionPreference = 'Continue'      # pip's notices go to stderr
-    & python -m pip download oead lz4 --only-binary=:all: --platform win_amd64 --python-version $pyshort -d $wd -q --disable-pip-version-check 2>&1 | ForEach-Object { [string]$_ } | Add-Content $log
+    & python -m pip download oead lz4 zstandard --only-binary=:all: --platform win_amd64 --python-version $pyshort -d $wd -q --disable-pip-version-check 2>&1 | ForEach-Object { [string]$_ } | Add-Content $log
     $ErrorActionPreference = 'Stop'
 }
 $py = Join-Path $R 'python'; New-Item -ItemType Directory -Force $py | Out-Null
 Expand-Archive $pz -DestinationPath $py -Force
 $sp = Join-Path $py 'Lib\site-packages'; New-Item -ItemType Directory -Force $sp | Out-Null
 $ErrorActionPreference = 'Continue'      # pip installs the wheels as Python would (a wheel's .data parts, e.g. oead's C++ runtime DLL)
-& python -m pip install --target $sp --no-deps --no-index --find-links $wd --platform win_amd64 --python-version $pyshort --only-binary=:all: --disable-pip-version-check --no-compile -q oead lz4 2>&1 | ForEach-Object { [string]$_ } | Add-Content $log
+& python -m pip install --target $sp --no-deps --no-index --find-links $wd --platform win_amd64 --python-version $pyshort --only-binary=:all: --disable-pip-version-check --no-compile -q oead lz4 zstandard 2>&1 | ForEach-Object { [string]$_ } | Add-Content $log
 $ErrorActionPreference = 'Stop'
 Get-ChildItem $sp -Directory -Filter 'bin' | Remove-Item -Recurse -Force      # pip's script folder (not needed)
 $pth = Get-ChildItem $py -Filter 'python*._pth' | Select-Object -First 1

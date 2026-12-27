@@ -1,4 +1,4 @@
-﻿# Never commit game files or keys
+# Never commit game files or keys
 dump/
 *.nsz
 *.nsp
@@ -70,3 +70,7 @@ config/setup.ini
 # release staging (tools/87) and the release check's private list
 release/
 config/release_check_private.txt
+
+# the RecompLauncher cover (uploaded on recomplauncher.com, never shipped: official art)
+Launcher.jpg
+launcher.png

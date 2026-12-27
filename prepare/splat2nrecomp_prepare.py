@@ -5,7 +5,8 @@ Run by the first-run wizard of our launcher (games/splat2/save_picker.cpp) and b
 order; each is skipped when its output is already there, so a crash, a reboot or a closed window continues where it
 stopped:
   extract  your NSP / XCI (+ update, + Octo Expansion DLC) with your keys -> dump/exefs, dump/romfs, dump/dlc_romfs
-           (or an already extracted folder with exefs/ + romfs/: linked, not copied)
+           (or a .nup: unencrypted, no keys, can hold the update and the DLC too; or an already extracted folder with
+           exefs/ + romfs/: linked, not copied)
   check    the game code is Splatoon 2 5.5.2 (build ID 592C7051...): the only version this recomp is made for
   elf      dump/exefs/main + sdk -> dump/elf/*.elf
   lift     main.elf -> C (build/splat2/gen), about a minute
@@ -15,7 +16,7 @@ stopped:
   packs    which containers each mode needs (pack_*.txt): boots the game once to read its object table (about 3 min)
 Output lines (stdout): "progress <0..1> <text>" (RecompLauncher's format), "step <name> <todo|running|done|skipped|failed>",
 "error <text>". Everything else goes to <out>/logs/prepare/prepare.log.
-  python -I prepare/splat2nrecomp_prepare.py --game=<nsp|xci|folder> [--update=<nsp>] [--dlc=<nsp>] [--prod-keys=<file>]
+  python -I prepare/splat2nrecomp_prepare.py --game=<nsp|xci|nup|folder> [--update=<nsp>] [--dlc=<nsp>] [--prod-keys=<file>]
          [--title-keys=<file>] [--out=<folder>] [--status] [--force=<step,...>] [--clang=<clang.exe>] [--jobs=N] [--dev-exe]
 --status prints each step's state and exits (the wizard uses it to know where to start). --out defaults to the folder
 this script's repo is in (the developer layout). --dev-exe also links the host exe (developer builds; a release ships it).
@@ -212,8 +213,100 @@ def junction(link, target):
     if not os.path.isdir(link): shutil.copytree(target, link)
 
 
+def nup_open(path):
+    sys.path.insert(0, os.path.join(SRC, 'recompiler', 'extract'))
+    import nup
+    try:
+        return nup.Nup(path), nup.NupError
+    except nup.NupError as e:
+        raise Fail('%s: %s' % (os.path.basename(path), e))
+
+
+def nup_dlc(n, err, quiet=False):
+    """the Octo Expansion add-on of a .nup (the biggest add-on with game data), or None"""
+    adds = [p for p in n.packages if p.kind == 'addon' and p.romfs is not None]
+    return max(adds, key=lambda p: n.size_of(p.romfs)) if adds else None
+
+
+def nup_extract_dlc(path):
+    n, err = nup_open(path)
+    try:
+        p = nup_dlc(n, err)
+        if not p: raise Fail('%s has no add-on (Octo Expansion) inside' % os.path.basename(path))
+        if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
+        n.extract(p.romfs, P('dump', 'dlc_romfs'), lambda d, t: progress('extract', 0.85 + 0.14 * d / max(1, t), 'Extracting Octo Expansion'))
+    except err as e:
+        raise Fail('%s: %s' % (os.path.basename(path), e))
+    finally:
+        n.close()
+
+
+def step_extract_nup(g):
+    """a .nup: base + the newest update (+ Octo Expansion), unencrypted: no keys, no hactool"""
+    n, err = nup_open(g)
+    try:
+        base = [p for p in n.packages if p.kind == 'base']
+        upds = sorted([p for p in n.packages if p.kind == 'update'], key=lambda p: p.version)
+        code = upds[-1] if upds and upds[-1].exefs is not None else (base[0] if base else None)
+        if code is None or code.exefs is None: raise Fail('%s has no game code (exefs) inside' % os.path.basename(g))
+        if not base and not (upds and upds[-1].flags & 1):
+            raise Fail('%s has no base game inside (only an update): make the .nup from the game and its update together' % os.path.basename(g))
+        need = sum(n.size_of(p.romfs) for p in base + upds[-1:] if p.romfs is not None) + (4 << 30)
+        free = shutil.disk_usage(OUT).free
+        if free < need: raise Fail('not enough free disk space on this drive: %.0f GB free, about %.0f GB needed' % (free / 2**30, need / 2**30))
+        for sub in ('exefs', 'romfs'):
+            if os.path.isdir(P('dump', sub)): shutil.rmtree(P('dump', sub))
+        progress('extract', 0.05, 'Extracting the game code')
+        n.extract(code.exefs, P('dump', 'exefs'))
+        # the game data: the base tree, then the update's files over it (a .nup keeps whole RomFS trees; an update's
+        # tree may hold only what it changed (?), so the base goes first either way)
+        layers = [p for p in base + upds[-1:] if p.romfs is not None]
+        for k, p in enumerate(layers):
+            lo, hi = 0.10 + 0.70 * k / len(layers), 0.10 + 0.70 * (k + 1) / len(layers)
+            what = 'the game data' if p.kind == 'base' else 'the update'
+            n.extract(p.romfs, P('dump', 'romfs'), lambda d, t, lo=lo, hi=hi, what=what: progress('extract', lo + (hi - lo) * d / max(1, t), 'Extracting %s' % what))
+        if not os.path.isfile(P('dump', 'exefs', 'main')): raise Fail('the game code (exefs/main) did not come out of the .nup')
+        if not nonempty(P('dump', 'romfs')): raise Fail('the game data (romfs) did not come out of the .nup')
+        dlc = A['dlc'] or ''
+        if dlc and dlc.lower().endswith('.nup') and os.path.abspath(dlc) != os.path.abspath(g): pass      # its own file: below
+        elif nup_dlc(n, err):
+            progress('extract', 0.85, 'Extracting Octo Expansion')
+            p = nup_dlc(n, err)
+            if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
+            n.extract(p.romfs, P('dump', 'dlc_romfs'), lambda d, t: progress('extract', 0.85 + 0.14 * d / max(1, t), 'Extracting Octo Expansion'))
+    except err as e:
+        raise Fail('%s: %s' % (os.path.basename(g), e))
+    finally:
+        n.close()
+    if A['dlc'] and A['dlc'].lower().endswith('.nup') and os.path.abspath(A['dlc']) != os.path.abspath(g):
+        nup_extract_dlc(A['dlc'])
+    log('extract (nup): done')
+
+
+def extract_dlc_only():
+    """the game is extracted already, only Octo Expansion is new (the launcher's Options > Add Octo Expansion): the game
+    code is unchanged, so nothing is compiled again; the game file itself is not needed"""
+    d = A['dlc']
+    if not os.path.isfile(d): raise Fail('the Octo Expansion file %s is not there' % d)
+    if d.lower().endswith('.nup'):
+        progress('extract', 0.5, 'Opening Octo Expansion'); nup_extract_dlc(d); return 'extract_dlc'
+    if not A['prod-keys'] or not os.path.isfile(A['prod-keys']): raise Fail('an NSP needs your prod.keys (--prod-keys=<file>)')
+    work = P('dump', 'work'); tk = title_keys_file()
+    progress('extract', 0.5, 'Opening Octo Expansion')
+    dd = unpack(d, 'dlc', work); tk.update(tickets(dd))
+    c = sorted([x for x in ncas(dd, tk, 'dlc') if x[1] in ('Data', 'PublicData')], key=lambda x: -x[3])
+    if not c: raise Fail('the DLC file has no data content')
+    if c[0][2] and c[0][2] not in tk: raise Fail('no title key for the DLC: give your title.keys')
+    if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
+    hactool((['--titlekey=' + tk[c[0][2]]] if c[0][2] else []) + ['--romfsdir=' + P('dump', 'dlc_romfs'), c[0][0]], 'dlc_romfs')
+    shutil.rmtree(work, ignore_errors=True)
+    return 'extract_dlc'
+
+
 def step_extract():
     g = A['game']
+    if A['dlc'] and os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and not os.path.isdir(g or '\\nowhere'):
+        return extract_dlc_only()
     if not g: raise Fail('no game given (--game=<your Splatoon 2 NSP, XCI or extracted folder>)')
     if os.path.isdir(g):      # an extracted folder: exefs/ + romfs/ (+ dlc_romfs/)
         if not os.path.isfile(os.path.join(g, 'exefs', 'main')) or not nonempty(os.path.join(g, 'romfs')):
@@ -223,6 +316,17 @@ def step_extract():
         if A['dlc'] and os.path.isdir(A['dlc']): junction(P('dump', 'dlc_romfs'), os.path.abspath(A['dlc']))
         return
     if not os.path.isfile(g): raise Fail('the game file %s is not there' % g)
+    have_game = os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs'))
+    if have_game and A['dlc'] and A['dlc'].lower().endswith('.nup'):      # only Octo Expansion is new, from a .nup
+        progress('extract', 0.5, 'Opening Octo Expansion')
+        nup_extract_dlc(A['dlc'])
+        return 'extract_dlc'
+    if g.lower().endswith('.nup'):
+        if have_game and A['dlc'] and os.path.abspath(A['dlc']) == os.path.abspath(g):      # the same .nup, now with its DLC
+            nup_extract_dlc(g); return 'extract_dlc'
+        if A['update'] and os.path.abspath(A['update']) != os.path.abspath(g):
+            raise Fail('a .nup game takes its update from inside the same .nup: make one .nup from the game and its 5.5.2 update')
+        return step_extract_nup(g)
     if not A['prod-keys'] or not os.path.isfile(A['prod-keys']): raise Fail('an NSP / XCI needs your prod.keys (--prod-keys=<file>)')
     work = P('dump', 'work')
     tk = title_keys_file()
