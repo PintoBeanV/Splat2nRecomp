@@ -87,10 +87,33 @@ static const char *ho_text(uint64_t hb) {
 static uint64_t fnv(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001B3ULL; return h; }
 /* Session 7: the cache folder. SSBU_VK_CACHE=<folder> (tests: a first run on a cache of one's own, without touching the
  * shared ..\cache\vk); first called on the starting thread, before the workers exist. */
+static void vkc_seed(const char *d);
 static const char *vkc_dir(void) {
     static char d[200];
-    if (!d[0]) { const char *e = getenv("SSBU_VK_CACHE"); snprintf(d, sizeof d, "%s", e && e[0] ? e : "cache/vk"); }
+    if (!d[0]) { const char *e = getenv("SSBU_VK_CACHE"); snprintf(d, sizeof d, "%s", e && e[0] ? e : "cache/vk"); vkc_seed(d); }
     return d;
+}
+/* 2026-12-27 (perf pass, E091): THE SEED LIST. A new PC has no pipes.bin, so the first visit of every place made its
+ * pipelines in play (5-7 fps on Hero level 24). The release ships the developers' list (pipeline keys + stage variant
+ * hashes only: no game code or data) in <exe folder>\assets\vk_seed\; when the cache has no list yet it is copied in, and
+ * the start-up workers make those pipelines ahead (test: 16477 in 25 s with an empty driver cache, level 24 replay 3.2 %
+ * dip frames instead of 93 %). A list entry whose stages this PC has no record of is skipped (made at the draw, as
+ * before). SSBU_VK_SEED=0: no seed (a true first run). */
+static void vkc_seed(const char *d) {
+    const char *off = getenv("SSBU_VK_SEED");
+    if (off && !atoi(off)) return;
+    char exe[MAX_PATH]; DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    char *sl = n ? strrchr(exe, '\\') : NULL; if (!sl) return; *sl = 0;
+    static const char *const files[] = {"pipes.bin", "pipes_novi.bin", "pipes_hot.bin"};
+    int copied = 0;
+    for (int i = 0; i < 3; i++) {
+        char src[MAX_PATH + 40], dst[260];
+        snprintf(src, sizeof src, "%s\\assets\\vk_seed\\%s", exe, files[i]); snprintf(dst, sizeof dst, "%s/%s", d, files[i]);
+        if (GetFileAttributesA(src) == INVALID_FILE_ATTRIBUTES || GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES) continue;
+        CreateDirectoryA("cache", NULL); CreateDirectoryA(d, NULL);
+        if (CopyFileA(src, dst, TRUE)) copied++;
+    }
+    if (copied) printf("nvn_vk: %d seed list file(s) copied into %s from assets\\vk_seed (a new PC: pipelines are made ahead from the start)\n", copied, d);
 }
 static const char *vkc_file(const char *name) { static char p[4][260]; static LONG i; char *b = p[InterlockedIncrement(&i) & 3]; snprintf(b, 260, "%s/%s", vkc_dir(), name); return b; }
 static void compute_pipe_make(VStage *v);

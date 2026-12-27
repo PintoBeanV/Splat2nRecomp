@@ -20,6 +20,10 @@ Known issues.
 - Octo Expansion can be added later: Options > GAME > Octo Expansion.
 - Works with RecompLauncher: everything the game makes stays in the launcher's data folder.
 
+### Performance
+- First visits are smooth on a new PC: the game ships the list of graphics pipelines it needs and makes them when it
+  starts (about 10-25 seconds), instead of while you play. Level 24 on a fresh PC: 2 % slow frames instead of 93 %.
+
 ### Hero Mode
 - The whole story, from the tutorial to the final boss, has been played through.
 

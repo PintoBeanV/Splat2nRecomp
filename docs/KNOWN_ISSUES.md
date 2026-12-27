@@ -5,9 +5,8 @@ here, or one of these happens a lot for you, please send a problem report (Optio
 GitHub issue.
 
 ## Performance
-- **Frame drops the first time a level loads.** Some levels (for example Hero levels 19, 24 and 26, and the World 5
-  hub) run below 60 fps for a while on the first visit. Visiting again is smooth. Building all shaders first
-  (Shaders in the main menu) helps a lot.
+- **Short stops in a few places the first time you go there** (mostly while a place loads). Building all shaders first
+  (Shaders in the main menu) removes most of them.
 - **Short stops when something new appears** if the shaders are not all built yet. Build them first (see the
   README).
 
