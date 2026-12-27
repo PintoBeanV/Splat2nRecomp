@@ -819,6 +819,7 @@ bool details_rect(int i, float *x0, float *y0, float *x1, float *y1) {
     ui_map("saves.card", cx, cy, x0, y0); ui_map("saves.card", cx, cy, x1, y1);
     return true;
 }
+const bool SHOW_PLAYER_LEVEL = false;                   // the save cards' and the Continue card's "Lv.": back with the offline battles
 void draw_card(int i) {
     Slot &s = g_slot[i];
     float x = LIST_X, y = card_y(i), h = card_h(i), sel = S.sel_anim[i];
@@ -894,11 +895,16 @@ void draw_card(int i) {
             if (co.beaten) ribbon(rx, ry + 3 * (1 - k), r, PURPLE, comp_full(co), false);
             ui_end();
         }
-        char lv[48]; snprintf(lv, sizeof lv, "Lv. %s", s.stat[ST_LEVEL][0] ? s.stat[ST_LEVEL] : "?");
-        {   UiEl *e = ui_begin("saves.card.level", tx, y + 60, UK_COL);
-            otext(lv, tx, y + 44, 200, AL_L, true, 24, ui_c4(e, D2D1::ColorF(1, 1, 1, 1))); ui_end(); }
-        {   UiEl *e = ui_begin("saves.card.date", tx + tw(lv, true, 24) + 22, y + 60, UK_COL);
-            otext(s.when, tx + tw(lv, true, 24) + 22, y + 49, 400, AL_L, false, 17, ui_c4(e, D2D1::ColorF(1, 1, 1, 0.75f))); ui_end(); }
+        /* the player level stays hidden until the offline battles come (user 2026-12-27: it is a battle level, not mapped yet) */
+        float dx0 = tx;
+        if (SHOW_PLAYER_LEVEL) {
+            char lv[48]; snprintf(lv, sizeof lv, "Lv. %s", s.stat[ST_LEVEL][0] ? s.stat[ST_LEVEL] : "?");
+            UiEl *e = ui_begin("saves.card.level", tx, y + 60, UK_COL);
+            otext(lv, tx, y + 44, 200, AL_L, true, 24, ui_c4(e, D2D1::ColorF(1, 1, 1, 1))); ui_end();
+            dx0 = tx + tw(lv, true, 24) + 22;
+        }
+        {   UiEl *e = ui_begin("saves.card.date", dx0, y + 60, UK_COL);
+            otext(s.when, dx0, y + 49, 400, AL_L, false, 17, ui_c4(e, D2D1::ColorF(1, 1, 1, 0.75f))); ui_end(); }
         bool metro_last = !_stricmp(s.stat[ST_LAST], "metro");
         ui_begin("saves.card.mode_row", tx, y + 102);
         mode_row(s, metro_last, tx, y + 102, 1);
@@ -1302,7 +1308,7 @@ void draw_main() {
             ctext(ui_text(e, "Continue"), tx, y0 + 42, true, 46, D2D1::ColorF(1, 1, 1, 1), true, true);
             ctext(s.title, tx + 2, y0 + 86, true, 26, D2D1::ColorF(1, 1, 1, 0.95f), true, true);
             float ix = tx + 2;
-            if (s.stat[ST_LEVEL][0]) { char lv[32]; snprintf(lv, sizeof lv, "Lv. %s", s.stat[ST_LEVEL]); ctext(lv, ix, y0 + 114, true, 19, D2D1::ColorF(1, 1, 1, 0.9f), true, true); ix += tw(lv, true, 19) + 18; }
+            if (SHOW_PLAYER_LEVEL && s.stat[ST_LEVEL][0]) { char lv[32]; snprintf(lv, sizeof lv, "Lv. %s", s.stat[ST_LEVEL]); ctext(lv, ix, y0 + 114, true, 19, D2D1::ColorF(1, 1, 1, 0.9f), true, true); ix += tw(lv, true, 19) + 18; }
             ctext(s.when, ix, y0 + 114, false, 17, D2D1::ColorF(1, 1, 1, 0.75f), true, true);
             {   /* progress per campaign (user 2026-12-27): its ribbon (faded until earned, star at 100 %) and what is left */
                 Comp ch = comp_hero(s), co = comp_octo(s);
