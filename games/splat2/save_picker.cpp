@@ -1154,16 +1154,16 @@ void draw_shaders() {
                 S.br->SetColor(c4(YELLOW, pulse)); S.rt->FillGeometry(tri, S.br);
             }
             rel(gs); rel(tri);
-            otext("!", ix - 20, iy - 27, 40, AL_C, true, 26, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
-        } else otext("OK", ix - 30, iy - 22, 60, AL_C, true, 22, D2D1::ColorF(0.17f, 0.85f, 0.83f, 1));
+            ctext("!", ix, iy + 4, true, 26, D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
+        } else ctext("OK", ix, iy, true, 22, D2D1::ColorF(0.17f, 0.85f, 0.83f, 1));
         const char *l1 = all ? "Every shader group is built: the best experience. Enjoy!"
                        : run ? "Building... for the best experience, let it finish ALL groups first."
                              : "For the best experience, build ALL shader groups before you play.";
         const char *l2 = all ? "New shaders made during play are added to the cache by themselves."
                        : !ticked_all ? "Tick every group below. Shaders that are not built yet compile during play: stutter and short freezes."
                                      : "Shaders that are not built yet compile during play: stutter and short freezes. Starting a save pauses it.";
-        otext(l1, SP_X + 88, SP_Y + 51, SP_W - 120, AL_L, true, 19, all ? D2D1::ColorF(1, 1, 1, 1) : c4(YELLOW));
-        text(l2, SP_X + 88, SP_Y + 79, SP_W - 120, AL_L, false, 15, D2D1::ColorF(1, 1, 1, 0.85f));
+        ctext(l1, SP_X + 88, iy - 11, true, 19, all ? D2D1::ColorF(1, 1, 1, 1) : c4(YELLOW), true, true);      // the pair centred in the box (user 2026-12-27)
+        ctext(l2, SP_X + 88, iy + 13, false, 15, D2D1::ColorF(1, 1, 1, 0.85f), false, true);
     }
     ui_end();
     ui_begin("shaders.rows", SP_X + SP_W / 2, SP_Y + SP_H / 2);
@@ -1175,7 +1175,7 @@ void draw_shaders() {
             S.br->SetColor(on ? c4(PINK) : D2D1::ColorF(1, 1, 1, 0.12f));
             S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y, x1, y + h), 12, 12), S.br);
             const char *lab = r == SH_ROW_STOP ? (G.stopping ? "SAVING..." : "STOP") : !shd_running() ? "START" : G.sb && G.sb->cmd == SB_PAUSE ? "RESUME" : "PAUSE";
-            otext(lab, x0, y - 7, x1 - x0, AL_C, true, 26, D2D1::ColorF(1, 1, 1, 1));
+            ctext(lab, (x0 + x1) / 2, y + h / 2, true, 26, D2D1::ColorF(1, 1, 1, 1), true);
             continue;
         }
         if (on) { S.br->SetColor(c4(PINK, 0.55f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, y, x1, y + h), 10, 10), S.br); }
@@ -1185,8 +1185,9 @@ void draw_shaders() {
         if (ticked) { S.br->SetColor(c4(YELLOW)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx + 5, by + 5, bx + bs - 5, by + bs - 5), 3, 3), S.br); }
         if (r < SB_NGROUP) {
             float dim = ticked ? 1.0f : 0.55f;
-            otext(SH_NAME[r], bx + 40, y - 11, 420, AL_L, true, 22, D2D1::ColorF(1, 1, 1, dim));
-            text(SH_DESC[r], bx + 40, y + 22, 330, AL_L, false, 15, D2D1::ColorF(1, 1, 1, 0.7f * dim));
+            float ns = 22; while (ns > 15 && tw(SH_NAME[r], true, ns) > SP_X + 470 - 14 - (bx + 40)) ns -= 1;      // a long name shrinks to clear its bar
+            ctext(SH_NAME[r], bx + 40, y + h / 2 - 9, true, ns, D2D1::ColorF(1, 1, 1, dim), true, true);      // name + description centred as a pair
+            ctext(SH_DESC[r], bx + 40, y + h / 2 + 13, false, 15, D2D1::ColorF(1, 1, 1, 0.7f * dim), false, true);
             bool known; float k = shd_frac(r, &known);
             float px0 = SP_X + 470, px1 = SP_X + SP_W - 140, py = y + h / 2 - 8;      // the bar
             S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px0, py, px1, py + 16), 8, 8), S.br);
@@ -1196,10 +1197,10 @@ void draw_shaders() {
             if (done) snprintf(pc, sizeof pc, "done");
             else if (!known) snprintf(pc, sizeof pc, "not yet");
             else snprintf(pc, sizeof pc, "%d%%", (int)(k * 100));
-            text(pc, px1 + 12, y + h / 2 - 25, 120, AL_L, true, 20, D2D1::ColorF(1, 1, 1, dim));
+            ctext(pc, px1 + 12, y + h / 2, true, 20, D2D1::ColorF(1, 1, 1, dim), false, true);
         } else {
             const char *lab = r == SH_ROW_AUTO ? "Start automatically when this screen opens" : "Wait screen at the first game start (off: at its loading screens)";
-            text(lab, bx + 40, y + h / 2 - 23, SP_W - 120, AL_L, true, 19, D2D1::ColorF(1, 1, 1, 0.95f));
+            ctext(lab, bx + 40, y + h / 2, true, 19, D2D1::ColorF(1, 1, 1, 0.95f), false, true);
         }
     }
     ui_end();
