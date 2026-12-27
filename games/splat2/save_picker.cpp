@@ -2025,7 +2025,10 @@ void opt_audio() {                                       // the sound device ope
     for (int i = 1; i < O.ndev; i++) if (cur && !strcmp(cur, O.devs[i])) O.dev = i;
     if (cur && cur[0] && !O.dev && O.ndev < 16) { snprintf(O.devs[O.ndev], 128, "%s", cur); O.missing = O.dev = O.ndev++; }      // the saved choice stays visible
 }
-int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : 11; }
+/* GAME tab: offline battles (rows 0..8) are not in the first release (user 2026-12-27): the release shows only Octo Expansion
+ * and Problem report. game_row maps the shown row to its case below. */
+int game_row(int i) { return ui_release_look() ? i + 9 : i; }
+int opt_rows() { return O.tab == 0 ? 10 : O.tab == 1 ? 4 : O.tab == 2 ? 10 : ui_release_look() ? 2 : 11; }
 bool dlc_added() { return dir_has_files("dump\\dlc_romfs"); }       // Octo Expansion's data is extracted
 float sens_frac(float s) { return logf(s / 0.1f) / logf(50.0f); }         // 0.1 .. 5.0, logarithmic like the Esc menu
 float frac_sens(float f) { return 0.1f * powf(50.0f, f < 0 ? 0 : f > 1 ? 1 : f); }
@@ -2064,6 +2067,7 @@ void opt_row(int i, ORow *r) {
     case 3: r->label = "Test sound"; r->kind = OK_BUTTON; snprintf(r->value, 96, "Play a beep");
         r->help = "A short beep on the chosen device at the volume above."; break;
     } else if (O.tab == 3) {
+        i = game_row(i);
         static const char *const SKN[11] = {"", "1 (beginner)", "2", "3", "4", "5 (normal)", "6", "7", "8", "9", "10 (expert)"};
         switch (i) {
         case 0: r->label = "Team size"; snprintf(r->value, 96, O.team == 3 ? "3 v 3" : "4 v 4");
@@ -2174,6 +2178,7 @@ void opt_change(int i, int d) {                          // d = -1 / +1 (a step)
         case 3: if (!d) audio_out_test_tone(); break;
         }
     } else if (O.tab == 3) {
+        i = game_row(i);
         int st = d ? d : 1;
         switch (i) {
         case 0: O.team = O.team == 4 ? 3 : 4; offbat_cfg_set("team_size", O.team); break;
@@ -2269,7 +2274,7 @@ void draw_options() {
     ui_end();
     ui_begin("options.subtitle", PN_X + 34, PN_Y + 66);
     if (O.tab == 2) { char pf[96]; snprintf(pf, sizeof pf, "Profile: %s", input_profile_name(input_profile_active())); text(pf, PN_X + 34, PN_Y + 56, 400, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f)); }
-    else if (O.tab == 3) text("Offline battles with bots. Saved at once, used from the next start.", PN_X + 34, PN_Y + 56, 520, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
+    else if (O.tab == 3) text(ui_release_look() ? "Octo Expansion and problem reports." : "Offline battles with bots. Saved at once, used from the next start.", PN_X + 34, PN_Y + 56, 520, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
     else text("Saved at once. The in-game Esc menu uses the same settings.", PN_X + 34, PN_Y + 56, 520, AL_L, false, 14, D2D1::ColorF(1, 1, 1, 0.6f));
     ui_end();
     ORow cur = {};
