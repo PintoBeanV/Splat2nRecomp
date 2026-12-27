@@ -74,3 +74,25 @@ config/release_check_private.txt
 # the RecompLauncher cover (uploaded on recomplauncher.com, never shipped: official art)
 Launcher.jpg
 launcher.png
+
+# internal project notes and dev scripts: kept on the dev PC only, never on GitHub (user 2026-12-27)
+/CLAUDE.md
+/PROGRESS.md
+/WORKLOG.md
+/ERRORS.md
+/SPLAT3_PLAYBOOK.md
+/MODDING_PLAN.md
+/PERFORMANCE.md
+/PERF_PLAN.md
+/RECORDINGS.md
+/REFERENCES.md
+/RELEASE_PLAN.md
+/EDITOR_PLAN.md
+/MODDED_FEATURES.md
+/MTREC_DESIGN.md
+/OFFLINE_BATTLES_PLAN.md
+/OVERLAP_DESIGN.md
+/OfflineBattleDebug.bat
+/Record.bat
+__pycache__/
+*.pyc
