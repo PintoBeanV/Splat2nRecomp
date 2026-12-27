@@ -2,7 +2,7 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "Splat2nRecomp",
-  "repo": "Recompster/Splat2PC",
+  "repo": "PintoBeanV/Splat2PC",
   "inputs": [
     { "id": "game", "label": "Your Splatoon 2 (.nup needs no keys; .nsp/.xci need your keys)",
       "formats": [ { "type": "file", "extensions": ["nup"] },

@@ -20,6 +20,20 @@ Your PC turns it into the PC version during setup. Never use modified code onlin
 - Free disk space for setup: about 20 GB while it runs, about 13 GB afterwards (with all shaders built).
 - Time: building the game takes about 30 minutes on a recent 8-core PC (longer on fewer cores), building all shaders about 1 to 3 hours more. Both run only once.
 
+### Tested on
+So far on one PC, a laptop:
+- AMD Ryzen 7 7735HS (8 cores, 16 threads) with its built-in Radeon 680M graphics (no separate graphics card),
+- 32 GB RAM, Windows 11 Pro, AMD graphics driver 32.0.21037.3009.
+
+The whole Hero Mode story was played through on it. Other PCs (NVIDIA or Intel graphics, less RAM, Windows 10) are not
+tested yet: if you try one, a problem report (below) helps a lot, even when it works.
+
+### Build the shaders first
+Building all shaders takes a while (about 1 to 3 hours, once) and it is tempting to skip it. Please don't: without them
+the game stops for a moment every time it shows something new (a new place, weapon or effect) while it builds that
+shader. With them built it plays smoothly from the start. The setup offers it after the game is built; later it is
+under Shaders in the main menu. You can leave the PC alone while it runs: it carries on where it stopped if you close it.
+
 ### Setup
 **With RecompLauncher:** find Splat2nRecomp, press Install and give it your files when it asks. The launcher keeps
 everything the game makes in its own data folder (`Splat2nRecomp.exe --data=<folder>`) and backs up your saves.
@@ -31,7 +45,7 @@ everything the game makes in its own data folder (`Splat2nRecomp.exe --data=<fol
    - **Build the game**: your PC unpacks your game, checks it is version 5.5.2, translates the game code to C and
      compiles it. You can use your PC meanwhile. If you close the window, the next start continues where it stopped.
    - **Shaders**: builds the graphics shaders ahead of time, so the game does not stutter the first time it shows
-     something. Recommended; you can also play right away and let it build in the background.
+     something. Strongly recommended (see above); you can also play right away and let it build in the background.
 3. Then the main menu opens: Continue, Save Files, Shaders, Options.
 
 Everything made from your game stays inside the Splat2nRecomp folder (or RecompLauncher's data folder).
@@ -65,7 +79,7 @@ happened and attach the zip. It is plain text inside if you want to read it firs
   LLVM / clang (Apache-2.0 with LLVM exception), hactool by SciresM (ISC), Python (PSF licence),
   oead by leoetlino (GPL-2.0-or-later), python-lz4 (BSD), python-zstandard (BSD), SDL3 (zlib), glslang (BSD/Apache-2.0),
   Dear ImGui (MIT).
-- Splat2nRecomp by Splat_Prodder ([Recompster](https://github.com/Recompster) on GitHub).
+- Splat2nRecomp by Splat_Prodder (Recompster on GitHub).
 - Written together with **Claude** (Anthropic's AI, via Claude Code): much of the recompiler, runtime, launcher and
   tools code was written by Claude under Splat_Prodder's direction and testing. Commits it helped with carry a
   `Co-Authored-By: Claude` line.
