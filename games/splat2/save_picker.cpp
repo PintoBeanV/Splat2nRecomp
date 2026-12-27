@@ -607,6 +607,19 @@ float card_h(int i) {
 float card_y0(int i) { float y = LIST_TOP; for (int k = 0; k < i; k++) y += card_h(k) + GAP; return y; }     // unscrolled
 float card_y(int i) { return card_y0(i) - S.scroll; }
 void ui_unmap(const char *id, float ax, float ay, float *x, float *y);
+/* where a splat picture's ink is centred, from the picture's middle, drawn w x h and turned deg degrees (cached per picture) */
+void ink_centre(const Pix &p, float w, float h, float deg, float *ox, float *oy) {
+    static const uint8_t *seen[16]; static float fx[16], fy[16]; int k = 0;
+    while (k < 16 && seen[k] && seen[k] != p.p) k++;
+    if (k == 16) { *ox = *oy = 0; return; }
+    if (!seen[k]) {
+        double sx = 0, sy = 0, sa = 0;
+        for (int yy = 0; yy < p.h; yy++) for (int xx = 0; xx < p.w; xx++) { const uint8_t *q = p.p + 4 * ((size_t)yy * p.w + xx); double a = p.mask ? q[0] : q[3]; sx += a * xx; sy += a * yy; sa += a; }
+        fx[k] = sa > 0 ? (float)(sx / sa / p.w - 0.5) : 0; fy[k] = sa > 0 ? (float)(sy / sa / p.h - 0.5) : 0; seen[k] = p.p;
+    }
+    float dx = fx[k] * w, dy = fy[k] * h, r = deg * 3.14159265f / 180, cs = cosf(r), sn = sinf(r);
+    *ox = dx * cs - dy * sn; *oy = dx * sn + dy * cs;
+}
 int card_at(float x, float y) {
     for (int i = 0; i < g_nslot; i++) {
         float cy = card_y(i), ux = x, uy = y;            // the card as the layout moved it (layout.ini saves.card / saves.new)
@@ -843,7 +856,9 @@ void draw_card(int i) {
             ID2D1Bitmap *ub = ui_user_bmp(e);
             if (ub) { float pw = 110, ph = 110; ui_aspect(e, ub, pw, &ph); bitmap(ub, x - 4, y + H_NEW / 2 + bob, pw, ph); }
             else {
-                bitmap(i < 64 ? S.splash[i] : NULL, x - 4, y + H_NEW / 2, 130, 130, s.tilt * 8);
+                /* the plus sits on the splat's ink, not its picture's middle (user 2026-12-27: it was off); both bob together */
+                float ox = 0, oy = 0; if (g_art.nsplash) ink_centre(g_art.splash[s.splash], 130, 130, s.tilt * 8, &ox, &oy);
+                bitmap(i < 64 ? S.splash[i] : NULL, x - 4 - ox, y + H_NEW / 2 - oy + bob, 130, 130, s.tilt * 8);
                 float px = x - 4, py = y + H_NEW / 2 + bob;              /* a plus, drawn (the font's "+" sits oddly) */
                 S.br->SetColor(D2D1::ColorF(0.10f, 0.05f, 0.15f, 1));
                 S.rt->FillRoundedRectangle({D2D1::RectF(px - 26, py - 8, px + 26, py + 8), 4, 4}, S.br);
@@ -858,7 +873,7 @@ void draw_card(int i) {
             S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.5f)); S.rt->FillRoundedRectangle(box, S.br);
             S.br->SetColor(D2D1::ColorF(1, 1, 1, 1)); S.rt->DrawRoundedRectangle(box, S.br, 2);
             char shown[64]; snprintf(shown, sizeof shown, "%s%s", S.newname, fmodf((float)S.t, 1.0f) < 0.55f ? "_" : " ");
-            text(shown, x + 84, y + 58, 380, AL_L, true, 24, D2D1::ColorF(1, 1, 1, 1));
+            text(shown, x + 84, y + 52, 380, AL_L, true, 24, D2D1::ColorF(1, 1, 1, 1));      // centred in the box (was 7 px low)
             otext(ui_text(e, "Letters, digits, - and _"), x + 486, y + 70, 260, AL_L, false, 16, D2D1::ColorF(1, 1, 1, 0.9f));
             ui_end();
         } else { UiEl *e = ui_begin("saves.new.hint", x + 70, y + 58, UK_TEXT | UK_COL);
