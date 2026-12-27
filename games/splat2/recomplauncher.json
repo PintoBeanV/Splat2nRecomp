@@ -22,6 +22,6 @@
                "done": ["{data}/game/build/splat2/bin/splat2_game.dll"] },
   "start": { "program": ["Splat2nRecomp.exe"], "args": ["--data={data}"] },
   "saves": ["{data}/game/saves"],
-  "system": { "windows": { "version": "10", "graphics": "vulkan" } },
+  "system": { "windows": { "version": "10", "graphics": { "vulkan": "1.3" } } },
   "exit_codes": { "0": "ok" }
 }

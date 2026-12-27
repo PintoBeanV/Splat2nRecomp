@@ -12,7 +12,7 @@ Your PC turns it into the PC version during setup. Never use modified code onlin
 ## Playing it
 
 ### What you need
-- A Windows 10 or 11 PC (64-bit) with a graphics card (or built-in graphics) that supports Vulkan, and 16 GB of RAM
+- A Windows 10 or 11 PC (64-bit) with a graphics card (or built-in graphics) that supports Vulkan 1.3, and 16 GB of RAM
   (less is not tested yet). See "Tested on" below for the PC it is played on.
 - Your own Switch dumps, made on your own console (step by step: [docs/DUMPING.md](docs/DUMPING.md)):
   - Splatoon 2 (the game), as an `.nsp` or `.xci` file (nxdumptool),
