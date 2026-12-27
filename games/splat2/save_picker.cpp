@@ -1207,9 +1207,9 @@ const char *const MM_LAB[MM_N] = {"Continue", "Save Files", "Shaders", "Options"
 const float MM_W = 470, MM_X = (W - 470) / 2, MM_Y0 = 262, MM_ROW = 56, MM_H = 46;
 int latest_slot() { for (int i = 0; i < g_nslot; i++) if (g_slot[i].has_save && !g_slot[i].is_new) return i; return -1; }      // slots are sorted newest first
 #ifdef RECOMP_RELEASE      /* release build (RELEASE_PLAN.md): the first release is the main game: no Mods row, no Campaign Kettle */
-enum { V_NBTN = 2 };
+enum { V_NBTN = 0 };      /* the visualizer's start buttons: removed (user 2026-12-27); the start code stays for later */
 #else
-enum { V_NBTN = 3 };
+enum { V_NBTN = 0 };
 #endif
 #define MM_HIDE_MODS ui_release_look()                  /* the release; or SPLAT_UI_RELEASE=1: the editor's look of it */
 bool mm_hidden(int i) { return i == MM_MODS && MM_HIDE_MODS; }
@@ -2571,20 +2571,20 @@ void v_tab(int t) {                                      // switch tab; the sele
     const Slot &s = g_slot[S.sel];
     S.vtab = t;
     if (t == 2) { void load_playtime(const Slot &); extern int g_ptwk; load_playtime(s); g_ptwk = 0; }
-    if (S.menu_sel >= V_BTN0) return;
+    if (V_NBTN && S.menu_sel >= V_BTN0) return;
     if (t == 0) S.menu_sel = S.hsec;
     else if (t == 2) S.menu_sel = 0;
     else {
         load_octmap(); S.menu_sel = 84;
         for (int r = 0; r < 84; r++) if (g_ost[r].ok && oc_open(s, r) && !s.oc_clear[r]) { S.menu_sel = r; break; }
-        if (!v_valid(S.menu_sel)) S.menu_sel = V_BTN0;
+        if (!v_valid(S.menu_sel) && V_NBTN) S.menu_sel = V_BTN0;
     }
 }
 void kettle_start() {                                    // right-click / K / X: open the visualizer on the selected save
     if (S.chosen_at >= 0 || S.naming) return;
     if (g_slot[S.sel].is_new) { say("Pick an existing save to see its details"); return; }
     const Slot &s = g_slot[S.sel];
-    S.menu = 1; S.menu_sel = V_BTN0;
+    S.menu = 1; S.menu_sel = V_NBTN ? V_BTN0 : 0;
     for (int i = 0; i < V_NBTN; i++) if (!start_block(s, i)) { S.menu_sel = V_BTN0 + i; break; }
     S.hsec = 0; for (int sc = 0; sc < 5; sc++) if (sec_reached(s, sc)) S.hsec = sc;
     v_tab(!_stricmp(s.stat[ST_LAST], "metro") ? 1 : 0);
@@ -2927,8 +2927,8 @@ void draw_menu() {
     if (S.vtab == 2) draw_time_tab(s);
     else if (!s.prog) otext("No game data in this save yet (progress.bin): play it once.", 80, 300, 800, AL_L, true, 22, c4(YELLOW));
     else if (S.vtab == 0) draw_hero_tab(s); else draw_octo_tab(s);
-    /* the start buttons */
-    S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->DrawLine(D2D1::Point2F(VX + 30, BT_Y - 12), D2D1::Point2F(VX + VW - 30, BT_Y - 12), S.br, 2);
+    /* the start buttons (none since 2026-12-27: V_NBTN = 0) */
+    if (V_NBTN) { S.br->SetColor(D2D1::ColorF(1, 1, 1, 0.15f)); S.rt->DrawLine(D2D1::Point2F(VX + 30, BT_Y - 12), D2D1::Point2F(VX + VW - 30, BT_Y - 12), S.br, 2); }
     for (int i = 0; i < V_NBTN; i++) {
         float x0, y0, x1, y1; v_rect(V_BTN0 + i, &x0, &y0, &x1, &y1);
         bool on = S.menu_sel == V_BTN0 + i, ok = !start_block(s, i);
@@ -2939,7 +2939,7 @@ void draw_menu() {
     }
     const char *why = S.menu_sel >= V_BTN0 ? start_block(s, S.menu_sel - V_BTN0) : NULL;
     if (why) text(why, 0, BT_Y + BT_H + 4, W, AL_C, false, 16, c4(YELLOW));
-    else { float hx = W / 2 - 170; hx = prompt("keyboard_enter,mouse_left", "xbox_button_color_a", "Start", hx, BT_Y + BT_H + 18, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
+    else { float hx = W / 2 - (V_NBTN ? 170 : 50); if (V_NBTN) hx = prompt("keyboard_enter,mouse_left", "xbox_button_color_a", "Start", hx, BT_Y + BT_H + 18, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f));
            prompt("keyboard_escape,mouse_right", "xbox_button_color_b", "Close", hx, BT_Y + BT_H + 18, 30, 17, D2D1::ColorF(1, 1, 1, 0.8f)); }
 }
 void back() {
