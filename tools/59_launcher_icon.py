@@ -95,6 +95,8 @@ def main(out):
     sizes = [256, 64, 48, 32, 16]
     img.save(out, sizes=[(s, s) for s in sizes])
     img.resize((256, 256), Image.LANCZOS).save(out.replace('.ico', '.png'))
+    for s in (128, 512):                                # RecompLauncher listing icon sizes
+        img.resize((s, s), Image.LANCZOS).save(out.replace('.ico', '_%d.png' % s))
     print('icon:', out)
 
 
