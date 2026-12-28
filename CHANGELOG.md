@@ -20,7 +20,11 @@ Known issues.
 - Octo Expansion can be added later: Options > GAME > Octo Expansion.
 - Works with RecompLauncher: everything the game makes stays in the launcher's data folder.
 - RecompLauncher shows Game Settings on the game's page (display, render resolution, VSync, input delay, texture
-  filtering, console mode, language); they are the same settings as the in-game Options menu.
+  filtering, console mode); they are the same settings as the in-game Options menu.
+- RecompLauncher setup fixed: the setup step no longer stops at once with "unknown option --game=" (beta 1 and 2),
+  and Play works when the game's folder has a space in its path.
+- RecompLauncher's setup takes you back to the file that is wrong (game, update, Octo Expansion or keys) and says why.
+- RecompLauncher's setup steps now say to build the shaders from the game's menu.
 
 ### Performance
 - First visits are smooth on a new PC: the game ships the list of graphics pipelines it needs and makes them when it

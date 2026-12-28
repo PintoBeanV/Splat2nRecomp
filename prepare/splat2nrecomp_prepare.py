@@ -74,7 +74,10 @@ def progress(step, frac, text):
 
 
 class Fail(Exception):
-    pass
+    """input = the id of the file the player picked that is wrong (recomplauncher.json inputs): RecompLauncher then goes back to
+    that row ('wrong-input <id> <reason>', 2026-12-28) and lets them choose again."""
+    def __init__(self, msg, input=None):
+        Exception.__init__(self, msg); self.input = input
 
 
 def run(argv, name, env=None, cwd=None, on_line=None):
@@ -232,7 +235,7 @@ def nup_extract_dlc(path):
     n, err = nup_open(path)
     try:
         p = nup_dlc(n, err)
-        if not p: raise Fail('%s has no add-on (Octo Expansion) inside' % os.path.basename(path))
+        if not p: raise Fail('%s has no add-on (Octo Expansion) inside' % os.path.basename(path), input='dlc')
         if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
         n.extract(p.romfs, P('dump', 'dlc_romfs'), lambda d, t: progress('extract', 0.85 + 0.14 * d / max(1, t), 'Extracting Octo Expansion'))
     except err as e:
@@ -248,9 +251,9 @@ def step_extract_nup(g):
         base = [p for p in n.packages if p.kind == 'base']
         upds = sorted([p for p in n.packages if p.kind == 'update'], key=lambda p: p.version)
         code = upds[-1] if upds and upds[-1].exefs is not None else (base[0] if base else None)
-        if code is None or code.exefs is None: raise Fail('%s has no game code (exefs) inside' % os.path.basename(g))
+        if code is None or code.exefs is None: raise Fail('%s has no game code (exefs) inside' % os.path.basename(g), input='game')
         if not base and not (upds and upds[-1].flags & 1):
-            raise Fail('%s has no base game inside (only an update): make the .nup from the game and its update together' % os.path.basename(g))
+            raise Fail('%s has no base game inside (only an update): make the .nup from the game and its update together' % os.path.basename(g), input='game')
         need = sum(n.size_of(p.romfs) for p in base + upds[-1:] if p.romfs is not None) + (4 << 30)
         free = shutil.disk_usage(OUT).free
         if free < need: raise Fail('not enough free disk space on this drive: %.0f GB free, about %.0f GB needed' % (free / 2**30, need / 2**30))
@@ -287,16 +290,16 @@ def extract_dlc_only():
     """the game is extracted already, only Octo Expansion is new (the launcher's Options > Add Octo Expansion): the game
     code is unchanged, so nothing is compiled again; the game file itself is not needed"""
     d = A['dlc']
-    if not os.path.isfile(d): raise Fail('the Octo Expansion file %s is not there' % d)
+    if not os.path.isfile(d): raise Fail('the Octo Expansion file %s is not there' % d, input='dlc')
     if d.lower().endswith('.nup'):
         progress('extract', 0.5, 'Opening Octo Expansion'); nup_extract_dlc(d); return 'extract_dlc'
-    if not A['prod-keys'] or not os.path.isfile(A['prod-keys']): raise Fail('an NSP needs your prod.keys (--prod-keys=<file>)')
+    if not A['prod-keys'] or not os.path.isfile(A['prod-keys']): raise Fail('an NSP needs your prod.keys (--prod-keys=<file>)', input='prod')
     work = P('dump', 'work'); tk = title_keys_file()
     progress('extract', 0.5, 'Opening Octo Expansion')
     dd = unpack(d, 'dlc', work); tk.update(tickets(dd))
     c = sorted([x for x in ncas(dd, tk, 'dlc') if x[1] in ('Data', 'PublicData')], key=lambda x: -x[3])
-    if not c: raise Fail('the DLC file has no data content')
-    if c[0][2] and c[0][2] not in tk: raise Fail('no title key for the DLC: give your title.keys')
+    if not c: raise Fail('the DLC file has no data content', input='dlc')
+    if c[0][2] and c[0][2] not in tk: raise Fail('no title key for the DLC: give your title.keys', input='title')
     if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
     hactool((['--titlekey=' + tk[c[0][2]]] if c[0][2] else []) + ['--romfsdir=' + P('dump', 'dlc_romfs'), c[0][0]], 'dlc_romfs')
     shutil.rmtree(work, ignore_errors=True)
@@ -307,15 +310,15 @@ def step_extract():
     g = A['game']
     if A['dlc'] and os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and not os.path.isdir(g or '\\nowhere'):
         return extract_dlc_only()
-    if not g: raise Fail('no game given (--game=<your Splatoon 2 NSP, XCI or extracted folder>)')
+    if not g: raise Fail('no game given (--game=<your Splatoon 2 NSP, XCI or extracted folder>)', input='game')
     if os.path.isdir(g):      # an extracted folder: exefs/ + romfs/ (+ dlc_romfs/)
         if not os.path.isfile(os.path.join(g, 'exefs', 'main')) or not nonempty(os.path.join(g, 'romfs')):
-            raise Fail('the folder %s has no exefs\\main and romfs\\ (an extracted game, with the 5.5.2 update applied)' % g)
+            raise Fail('the folder %s has no exefs\\main and romfs\\ (an extracted game, with the 5.5.2 update applied)' % g, input='game')
         for sub in ('exefs', 'romfs', 'dlc_romfs'):
             if os.path.isdir(os.path.join(g, sub)): junction(P('dump', sub), os.path.abspath(os.path.join(g, sub)))
         if A['dlc'] and os.path.isdir(A['dlc']): junction(P('dump', 'dlc_romfs'), os.path.abspath(A['dlc']))
         return
-    if not os.path.isfile(g): raise Fail('the game file %s is not there' % g)
+    if not os.path.isfile(g): raise Fail('the game file %s is not there' % g, input='game')
     have_game = os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs'))
     if have_game and A['dlc'] and A['dlc'].lower().endswith('.nup'):      # only Octo Expansion is new, from a .nup
         progress('extract', 0.5, 'Opening Octo Expansion')
@@ -325,9 +328,9 @@ def step_extract():
         if have_game and A['dlc'] and os.path.abspath(A['dlc']) == os.path.abspath(g):      # the same .nup, now with its DLC
             nup_extract_dlc(g); return 'extract_dlc'
         if A['update'] and os.path.abspath(A['update']) != os.path.abspath(g):
-            raise Fail('a .nup game takes its update from inside the same .nup: make one .nup from the game and its 5.5.2 update')
+            raise Fail('a .nup game takes its update from inside the same .nup: make one .nup from the game and its 5.5.2 update', input='update')
         return step_extract_nup(g)
-    if not A['prod-keys'] or not os.path.isfile(A['prod-keys']): raise Fail('an NSP / XCI needs your prod.keys (--prod-keys=<file>)')
+    if not A['prod-keys'] or not os.path.isfile(A['prod-keys']): raise Fail('an NSP / XCI needs your prod.keys (--prod-keys=<file>)', input='prod')
     work = P('dump', 'work')
     tk = title_keys_file()
     if os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and A['dlc']:
@@ -335,14 +338,14 @@ def step_extract():
         progress('extract', 0.5, 'Opening Octo Expansion')
         d = unpack(A['dlc'], 'dlc', work); tk.update(tickets(d))
         c = sorted([x for x in ncas(d, tk, 'dlc') if x[1] in ('Data', 'PublicData')], key=lambda x: -x[3])
-        if not c: raise Fail('the DLC file has no data content')
-        if c[0][2] and c[0][2] not in tk: raise Fail('no title key for the DLC: give your title.keys')
+        if not c: raise Fail('the DLC file has no data content', input='dlc')
+        if c[0][2] and c[0][2] not in tk: raise Fail('no title key for the DLC: give your title.keys', input='title')
         if os.path.isdir(P('dump', 'dlc_romfs')): shutil.rmtree(P('dump', 'dlc_romfs'))
         hactool((['--titlekey=' + tk[c[0][2]]] if c[0][2] else []) + ['--romfsdir=' + P('dump', 'dlc_romfs'), c[0][0]], 'dlc_romfs')
         shutil.rmtree(work, ignore_errors=True)
         return 'extract_dlc'
-    if not os.path.isfile(g): raise Fail('the game file %s is not there' % g)
-    if not A['update'] or not os.path.isfile(A['update']): raise Fail('the 5.5.2 update NSP is needed (--update=<file>)')
+    if not os.path.isfile(g): raise Fail('the game file %s is not there' % g, input='game')
+    if not A['update'] or not os.path.isfile(A['update']): raise Fail('the 5.5.2 update NSP is needed (--update=<file>)', input='update')
     need = sum(os.path.getsize(x) for x in (g, A['update'], A['dlc']) if x and os.path.isfile(x)) * 2 + (4 << 30)      # the unpacked files + the extracted game, then the build
     free = shutil.disk_usage(OUT).free
     if free < need:
@@ -366,7 +369,7 @@ def step_extract():
 
     def tkarg(n):
         if not n[2]: return []
-        if n[2] not in tk: raise Fail('no title key for %s (rights ID %s): give your title.keys' % (os.path.basename(n[0]), n[2]))
+        if n[2] not in tk: raise Fail('no title key for %s (rights ID %s): give your title.keys' % (os.path.basename(n[0]), n[2]), input='title')
         return ['--titlekey=' + tk[n[2]]]
 
     base, upd = pick('base', ('Program',)), pick('update', ('Program',))
@@ -376,7 +379,7 @@ def step_extract():
     hactool(tkarg(upd) + ['--exefsdir=' + P('dump', 'exefs'), upd[0]], 'exefs')
     progress('extract', 0.30, 'Extracting the game data with the update (takes a while)')
     hactool(tkarg(upd) + ['--basenca=' + base[0], '--romfsdir=' + P('dump', 'romfs'), upd[0]], 'romfs')
-    if not os.path.isfile(P('dump', 'exefs', 'main')): raise Fail('the game code (exefs/main) did not come out: is the update the right file?')
+    if not os.path.isfile(P('dump', 'exefs', 'main')): raise Fail('the game code (exefs/main) did not come out: is the update the right file?', input='update')
     if not nonempty(P('dump', 'romfs')): raise Fail('the game data (romfs) did not come out')
     if dlc_nup:
         progress('extract', 0.85, 'Extracting Octo Expansion'); nup_extract_dlc(A['dlc'])
@@ -392,7 +395,7 @@ def step_extract():
 def step_check():
     bid = build_id(P('dump', 'exefs', 'main'))
     if bid != BUILD_ID:
-        raise Fail('this game code is not Splatoon 2 5.5.2 (build ID %s, expected %s): give the 5.5.2 update' % (bid or 'unreadable', BUILD_ID))
+        raise Fail('this game code is not Splatoon 2 5.5.2 (build ID %s, expected %s): give the 5.5.2 update' % (bid or 'unreadable', BUILD_ID), input='update')
     open(P('dump', '.checked'), 'w').write(bid + '\n')
 
 
@@ -521,6 +524,7 @@ def main():
             except Fail as e:
                 print('step %s failed' % s, flush=True)
                 say('error %s' % e)
+                if e.input: say('wrong-input %s %s' % (e.input, e))      # RecompLauncher: back to that file's row
                 return 1
         log('%s: %.0f s' % (s, time.time() - t0))
         print('step %s done' % s, flush=True)

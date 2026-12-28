@@ -64,19 +64,28 @@ static HANDLE out_file(const wchar_t *path) {
 }
 
 /* --data=<dir> / --data <dir> taken out of the command line (into data); the rest stays in args */
+/* E093 (2026-12-28): a path with a space comes as one quoted word, "--data=C:\Recomp Library\...\recompdata"; that
+ * word was left in args and the game stopped on it ("unknown argument"). Forms read: --data=X, --data X, --data="X",
+ * --data "X" and "--data=X". */
 static void take_data_arg(PWSTR args, wchar_t *data) {
     if (!args) return;
-    wchar_t *a = wcsstr(args, L"--data");
-    if (!a || (a != args && a[-1] != L' ')) return;
-    wchar_t *v = a + 6, *end;
-    if (*v != L'=' && *v != L' ') return;
-    v++; while (*v == L' ') v++;
-    if (*v == L'"') { v++; end = wcschr(v, L'"'); if (!end) end = v + wcslen(v); }
-    else { end = wcschr(v, L' '); if (!end) end = v + wcslen(v); }
-    size_t L = (size_t)(end - v); if (L >= MAX_PATH) L = MAX_PATH - 1;
-    wmemcpy(data, v, L); data[L] = 0;
-    if (*end == L'"') end++;
-    wmemmove(a, end, wcslen(end) + 1);
+    for (wchar_t *a = wcsstr(args, L"--data"); a; a = wcsstr(a + 1, L"--data")) {
+        int q = a > args && a[-1] == L'"';                  /* the whole word quoted */
+        wchar_t *start = q ? a - 1 : a, *v = a + 6, *end;
+        if (start != args && start[-1] != L' ') continue;
+        if (*v != L'=' && *v != L' ') continue;
+        v++; while (*v == L' ') v++;
+        if (q) { end = wcschr(v, L'"'); if (!end) end = v + wcslen(v); }
+        else if (*v == L'"') { v++; end = wcschr(v, L'"'); if (!end) end = v + wcslen(v); }
+        else { end = wcschr(v, L' '); if (!end) end = v + wcslen(v); }
+        size_t L = (size_t)(end - v); if (L >= MAX_PATH) L = MAX_PATH - 1;
+        wmemcpy(data, v, L); data[L] = 0;
+        while (L && (data[L - 1] == L'\\' || data[L - 1] == L'/')) data[--L] = 0;
+        if (*end == L'"') end++;
+        while (*end == L' ') end++;
+        wmemmove(start, end, wcslen(end) + 1);
+        return;
+    }
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
