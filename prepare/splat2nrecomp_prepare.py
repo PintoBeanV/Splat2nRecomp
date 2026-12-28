@@ -457,6 +457,9 @@ def actordb():
     if not os.path.isfile(exe): raise Fail('the game program is missing (%s): the install is incomplete' % exe)
     dec = P('cache', 'decrypted'); shutil.rmtree(dec, ignore_errors=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('SPLAT_', 'SSBU_', 'RT_'))}      # not the launcher's menu, nothing of the wizard's own
+    # E094 (2026-12-28): with --out = RecompLauncher's data folder the game runs there, and without RT_INSTALL_DIR it found
+    # no runtime\fonts_open (shared font 0 NOT FOUND -> exit 7 after ~6 s). Splat2nRecomp.exe sets it for Play; set it here too.
+    env['RT_INSTALL_DIR'] = SRC
     env.update(RT_DUMP_DECRYPT='1', SPLAT_SCENE='Mission', SPLAT_SCENE_MAP='Fld_EasyHide00_Msn', SPLAT_HIDE='1', SPLAT_AUDIO='0', SPLAT_WATCHDOG='230', SPLAT_SAVE='_prepare')
     os.makedirs(P('logs', 'prepare', 'actordb_run'), exist_ok=True)
     out = open(os.path.join(LOGDIR, 'actordb_run.log'), 'w', encoding='utf-8', errors='replace')
