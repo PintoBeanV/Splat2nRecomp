@@ -18,7 +18,7 @@
   "prepare": { "program": ["python/python.exe", "-I", "prepare/splat2nrecomp_prepare.py"],
                "args": ["--game={input:game}", "--update={input:update}", "--dlc={input:dlc}",
                         "--prod-keys={input:prod}", "--title-keys={input:title}", "--out={data}/game"],
-               "label": "Building Splat2nRecomp from your copy (about 30-60 min, once)",
+               "label": "Building Splat2nRecomp from your copy (about 30-60 min, once). Then press Play and build the shaders once from the game's menu (Shaders) for smooth play.",
                "done": ["{data}/game/build/splat2/bin/splat2_game.dll"] },
   "start": { "program": ["Splat2nRecomp.exe"], "args": ["--data={data}"] },
   "saves": ["{data}/game/saves"],
