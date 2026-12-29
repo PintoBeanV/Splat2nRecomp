@@ -30,6 +30,7 @@ def main():
     ap.add_argument('--log', default=None)
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--o0', default='', help='comma-separated files compiled at -O0 whatever --opt says')
+    ap.add_argument('--o1', default='', help='comma-separated files compiled at -O1 whatever --opt says (a fixed list: the same code on every PC)')
     ap.add_argument('--timeout', type=int, default=0, help='seconds; a file that takes longer at --opt is compiled again at --fallback')
     ap.add_argument('--fallback', default='-O1', help='optimisation level for a file that hit --timeout')
     ap.add_argument('--nocrt', action='store_true', help='no Visual Studio / Windows SDK headers: runtime/nocrt/include (a player PC; same code)')
@@ -37,6 +38,7 @@ def main():
     os.makedirs(a.obj, exist_ok=True)
     logf = open(a.log, 'w', encoding='utf-8') if a.log else sys.stdout
     keep_o0 = set(x.strip() for x in a.o0.split(',') if x.strip())
+    keep_o1 = set(x.strip() for x in a.o1.split(',') if x.strip()) - keep_o0
     flags = ['-c', a.opt, '-w', '-fno-strict-aliasing', '-I', RUNTIME, '-I', a.gen]
     if a.nocrt: flags[2:2] = ['-nostdlibinc', '-I', os.path.join(RUNTIME, 'nocrt', 'include')]      # after the -O (keep_o0 swaps it)
     newest_header = max(os.path.getmtime(os.path.join(RUNTIME, h)) for h in HEADERS)
@@ -55,7 +57,7 @@ def main():
     def one(name):
         t = time.time()
         obj = os.path.join(a.obj, name[:-2] + '.obj')
-        f = ['-O0' if (x == a.opt and name in keep_o0) else x for x in flags]
+        f = [('-O0' if name in keep_o0 else '-O1' if name in keep_o1 else x) if x == a.opt else x for x in flags]
         cmd = [a.clang] + f + [os.path.join(a.gen, name), '-o', obj]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout if a.timeout > 0 and a.opt in f else None)

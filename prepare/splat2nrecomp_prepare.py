@@ -123,6 +123,37 @@ def jobs():
 
 
 # --------------------------------------------------------------------------- the state of each step
+# E095 (2026-12-29): the files compiled below -O2. They used to fall back to -O1 after a 300 s time-out, so a slower PC got
+# a different mix (an i7-8700: 3 files at -O1, and its game crashed at start; the tested builds have these 7). A fixed list
+# gives every PC the same code as the tested build.
+KEEP_O1 = 'c_0067.c,c_006f.c,c_0154.c,c_0165.c,c_016b.c,c_01a2.c,c_01a3.c'
+
+
+def want_levels():
+    w = {n: '-O1' for n in KEEP_O1.split(',')}
+    w.update({n: '-O0' for n in KEEP_O0.split(',')})
+    return w
+
+
+def built_levels():
+    """the levels of the files below -O2 in the current objects: levels.txt (written since E095), or for an older setup's build
+    its compile log's 'fallbacks:' line (-O1) and KEEP_O0"""
+    f = P('build', 'splat2', 'obj_O2', 'levels.txt')
+    if os.path.isfile(f):
+        return dict(l.split() for l in open(f, encoding='utf-8') if len(l.split()) == 2)
+    got = {n: '-O0' for n in KEEP_O0.split(',')}
+    try:
+        for l in open(os.path.join(LOGDIR, 'compile_errors.log'), encoding='utf-8', errors='replace'):
+            if l.startswith('fallbacks:'): got.update({x.strip(): '-O1' for x in l.split(':', 1)[1].split(',') if x.strip()})
+    except OSError: pass
+    return got
+
+
+def wrong_level():
+    w, b = want_levels(), built_levels()
+    return sorted(n for n in set(w) | set(b) if w.get(n, '-O2') != b.get(n, '-O2'))
+
+
 def done(step):
     if step == 'extract':
         ok = os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs'))
@@ -134,7 +165,7 @@ def done(step):
     if step == 'lift':
         return os.path.isfile(P('build', 'splat2', 'gen', 'table.c'))
     if step == 'compile':
-        return os.path.isfile(P('build', 'splat2', 'obj_O2', 'complete.txt'))
+        return os.path.isfile(P('build', 'splat2', 'obj_O2', 'complete.txt')) and not wrong_level()
     if step == 'link':
         dll, ok = P('build', 'splat2', 'bin', 'splat2_game.dll'), P('build', 'splat2', 'obj_O2', 'complete.txt')
         return os.path.isfile(dll) and os.path.isfile(ok) and os.path.getmtime(dll) >= os.path.getmtime(ok)
@@ -428,9 +459,13 @@ def step_compile():
             left = (time.time() - t0) * (1 - f) / f if f > 0.02 else -1
             eta = ' - about %d min left' % max(1, round(left / 60)) if left >= 0 else ''
             progress('compile', f, 'Compiling the game (%d of %d files)%s' % (i, n, eta))
+    for n in wrong_level():      # E095: an older setup's build: only the files at another level are compiled again
+        o = os.path.join(obj, n[:-2] + '.obj')
+        if os.path.isfile(o): os.remove(o); log('compile: %s was built at another level than %s: compiled again' % (n, want_levels().get(n, '-O2')))
     progress('compile', 0.0, 'Compiling the game (the long part: about 30-60 min)')
     run([sys.executable, '-I', os.path.join(SRC, 'recompiler', 'build', 'compile.py'), '--gen', gen, '--obj', obj, '--clang', find_clang(),
-         '--jobs', str(jobs()), '--opt=-O2', '--o0=' + KEEP_O0, '--timeout=300', '--nocrt', '--log', os.path.join(LOGDIR, 'compile_errors.log')], 'compile', on_line=on)
+         '--jobs', str(jobs()), '--opt=-O2', '--o0=' + KEEP_O0, '--o1=' + KEEP_O1, '--nocrt', '--log', os.path.join(LOGDIR, 'compile_errors.log')], 'compile', on_line=on)
+    with open(os.path.join(obj, 'levels.txt'), 'w', encoding='utf-8') as f: f.write(''.join('%s %s\n' % kv for kv in sorted(want_levels().items())))
     with open(os.path.join(obj, 'complete.txt'), 'w') as f: f.write('complete %s -O2\n' % time.strftime('%Y-%m-%dT%H:%M:%S'))
 
 
@@ -480,7 +515,15 @@ def actordb():
         out.close()
         shutil.rmtree(dec, ignore_errors=True)      # only the table is kept
         shutil.rmtree(P('saves', '_prepare'), ignore_errors=True)      # the throwaway save of that start
-    if not got: raise Fail('the game did not show its object table (full log: logs/prepare/actordb_run.log)')
+    if not got:      # 2026-12-29: say why (the game's own summary: a crash, a missing file), so the player's error box shows it
+        why = ''
+        try:
+            for l in open(P('logs', 'prepare', 'actordb_run', 'summary.log'), encoding='utf-8', errors='replace'):
+                if l.startswith(('CRASH', 'exit code')) or 'NOT FOUND' in l: why += ' | ' + l.strip()[:160]
+        except OSError: pass
+        for l in open(os.path.join(LOGDIR, 'actordb_run.log'), encoding='utf-8', errors='replace'):
+            if 'NOT FOUND' in l and 'NOT FOUND' not in why: why += ' | ' + l.strip()[:160]
+        raise Fail('the game did not show its object table%s (full log: logs/prepare/actordb_run.log)' % why)
     log('actordb: done in %.0f s' % (time.time() - t0))
 
 
