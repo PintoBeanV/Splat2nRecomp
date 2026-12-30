@@ -154,9 +154,26 @@ def wrong_level():
     return sorted(n for n in set(w) | set(b) if w.get(n, '-O2') != b.get(n, '-O2'))
 
 
+# E097 (2026-12-29): a file the 5.5.2 update patches, as it must come out (SHA-256 of the file, no game data). An older setup
+# extracted it with the base game's parts still encrypted on PCs without ~/.switch/title.keys: that extract is done again.
+ROMFS_SHA256 = {('Pack', 'Map.pack'): '07336bdc092696f231b7f384bf0ea6a03e250931ed0e617c65e3ee0350e200e8'}
+
+
+def romfs_ok():
+    import hashlib
+    for parts, want in ROMFS_SHA256.items():
+        f = P('dump', 'romfs', *parts)
+        if os.path.isfile(f):
+            with open(f, 'rb') as fh: got = hashlib.sha256(fh.read()).hexdigest()
+            if got != want:
+                log('romfs check: %s is not the 5.5.2 file (sha256 %s...): extracted again' % ('/'.join(parts), got[:16]))
+                return False
+    return True
+
+
 def done(step):
     if step == 'extract':
-        ok = os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs'))
+        ok = os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and romfs_ok()
         return ok and (not A['dlc'] or nonempty(P('dump', 'dlc_romfs')))
     if step == 'check':
         return os.path.isfile(P('dump', 'exefs', 'main')) and build_id(P('dump', 'exefs', 'main')) == BUILD_ID and os.path.isfile(P('dump', '.checked'))
@@ -185,8 +202,22 @@ def build_id(nso):
 
 
 # --------------------------------------------------------------------------- extract
+def hactool_home():
+    """E097 (2026-12-29): hactool has no option for the BASE game's title key with --basenca: it reads <home>/.switch/title.keys.
+    A PC without that file (every player PC) got the base parts of patched files undecrypted (Map.pack -> the game crashed at
+    start). The player's own title.keys goes into a private home folder in the data folder, removed when setup ends."""
+    h = P('dump', 'work', 'keyhome')
+    if A['title-keys'] and os.path.isfile(A['title-keys']):
+        os.makedirs(os.path.join(h, '.switch'), exist_ok=True)
+        shutil.copyfile(A['title-keys'], os.path.join(h, '.switch', 'title.keys'))
+    return h
+
+
 def hactool(argv, name):
-    run([find_hactool(), '-k', A['prod-keys']] + argv, name)
+    # --disablekeywarns / --suppresskeys: no key values in the logs (hactool prints unknown keys' values and NCA keys)
+    h = hactool_home()
+    env = dict(os.environ, HOME=h, USERPROFILE=h)
+    run([find_hactool(), '-k', A['prod-keys'], '--disablekeywarns', '--suppresskeys'] + argv, name, env=env)
 
 
 def tickets(d):
@@ -339,7 +370,7 @@ def extract_dlc_only():
 
 def step_extract():
     g = A['game']
-    if A['dlc'] and os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and not os.path.isdir(g or '\\nowhere'):
+    if A['dlc'] and os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and romfs_ok() and not os.path.isdir(g or '\\nowhere'):
         return extract_dlc_only()
     if not g: raise Fail('no game given (--game=<your Splatoon 2 NSP, XCI or extracted folder>)', input='game')
     if os.path.isdir(g):      # an extracted folder: exefs/ + romfs/ (+ dlc_romfs/)
@@ -350,7 +381,7 @@ def step_extract():
         if A['dlc'] and os.path.isdir(A['dlc']): junction(P('dump', 'dlc_romfs'), os.path.abspath(A['dlc']))
         return
     if not os.path.isfile(g): raise Fail('the game file %s is not there' % g, input='game')
-    have_game = os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs'))
+    have_game = os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and romfs_ok()
     if have_game and A['dlc'] and A['dlc'].lower().endswith('.nup'):      # only Octo Expansion is new, from a .nup
         progress('extract', 0.5, 'Opening Octo Expansion')
         nup_extract_dlc(A['dlc'])
@@ -364,7 +395,7 @@ def step_extract():
     if not A['prod-keys'] or not os.path.isfile(A['prod-keys']): raise Fail('an NSP / XCI needs your prod.keys (--prod-keys=<file>)', input='prod')
     work = P('dump', 'work')
     tk = title_keys_file()
-    if os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and A['dlc']:
+    if os.path.isfile(P('dump', 'exefs', 'main')) and nonempty(P('dump', 'romfs')) and romfs_ok() and A['dlc']:
         # the game is there already, only Octo Expansion is new: the game code is unchanged (no new compile)
         progress('extract', 0.5, 'Opening Octo Expansion')
         d = unpack(A['dlc'], 'dlc', work); tk.update(tickets(d))
@@ -545,8 +576,20 @@ def step_packs():
 
 RAN = set()      # steps run in this call ('extract_dlc' = only the DLC was extracted: the game code is unchanged)
 DEPS = {'extract': [], 'check': ['extract'], 'elf': ['extract'], 'lift': ['elf'], 'compile': ['lift'], 'link': ['compile'],
-        'shaders': ['extract', 'extract_dlc'], 'packs': ['shaders', 'link']}
-RUN = {'extract': step_extract, 'check': step_check, 'elf': step_elf, 'lift': step_lift, 'compile': step_compile, 'link': step_link,
+        'shaders': ['extract', 'extract_dlc', 'extract_romfs'], 'packs': ['shaders', 'link']}
+def step_extract_kept_code():
+    """E097: when the game code comes out the same as before (only the game data was bad), the code steps are not stale"""
+    import hashlib
+    def h():
+        f = P('dump', 'exefs', 'main')
+        return hashlib.sha256(open(f, 'rb').read()).hexdigest() if os.path.isfile(f) else ''
+    before = h()
+    r = step_extract()
+    if r is None and before and h() == before and done('check') and done('elf'): return 'extract_romfs'
+    return r
+
+
+RUN = {'extract': step_extract_kept_code, 'check': step_check, 'elf': step_elf, 'lift': step_lift, 'compile': step_compile, 'link': step_link,
        'shaders': step_shaders, 'packs': step_packs}
 
 
@@ -589,4 +632,8 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        rc = main()
+    finally:
+        shutil.rmtree(P('dump', 'work', 'keyhome'), ignore_errors=True)      # E097: the copy of the player's title keys
+    sys.exit(rc)
