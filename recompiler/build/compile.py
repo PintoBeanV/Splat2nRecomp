@@ -7,8 +7,11 @@
 #   python compile.py --gen <dir> --obj <dir> --clang <clang.exe> [--jobs 16] [--opt=-O1] [--log <file>]
 #                     [--o0 c_01b2.c,c_01a2.c]   files kept at -O0 (huge functions clang optimises very slowly)
 #
-# Incremental: a file is recompiled when its .c or a runtime header is newer than its .obj.
+# Incremental: a file is recompiled when its .c is newer than its .obj, or when the runtime headers' CONTENT changed
+# (2026-12-29: <obj>/headers.sha1; their dates change with every install of a new release, so dates made a player's
+# update recompile all 571 files). An obj folder without headers.sha1 keeps its objects (they are newer than their .c).
 import argparse
+import hashlib
 import concurrent.futures
 import os
 import subprocess
@@ -41,12 +44,27 @@ def main():
     keep_o1 = set(x.strip() for x in a.o1.split(',') if x.strip()) - keep_o0
     flags = ['-c', a.opt, '-w', '-fno-strict-aliasing', '-I', RUNTIME, '-I', a.gen]
     if a.nocrt: flags[2:2] = ['-nostdlibinc', '-I', os.path.join(RUNTIME, 'nocrt', 'include')]      # after the -O (keep_o0 swaps it)
-    newest_header = max(os.path.getmtime(os.path.join(RUNTIME, h)) for h in HEADERS)
+    hk = hashlib.sha1()
+    hdirs = [(RUNTIME, HEADERS)]
+    if a.nocrt:
+        inc = os.path.join(RUNTIME, 'nocrt', 'include')
+        hdirs.append((inc, sorted(n for n in os.listdir(inc) if n.endswith('.h'))))
+    for d, names in hdirs:
+        for h in names:
+            hk.update(h.encode() + b'\0'); hk.update(open(os.path.join(d, h), 'rb').read())
+    hkey = hk.hexdigest()
+    stamp = os.path.join(a.obj, 'headers.sha1')
+    old_key = open(stamp).read().strip() if os.path.isfile(stamp) else ''
+    headers_changed = bool(old_key) and old_key != hkey
+    if headers_changed: print('runtime headers changed: every file is compiled again', flush=True)
+    if headers_changed:      # no old object may survive a failed compile (it would be trusted later)
+        for n in os.listdir(a.obj):
+            if n.endswith('.obj'): os.remove(os.path.join(a.obj, n))
     sources = sorted(n for n in os.listdir(a.gen) if n.endswith('.c'))
     todo = []
     for n in sources:
         obj = os.path.join(a.obj, n[:-2] + '.obj')
-        if a.force or not os.path.exists(obj) or os.path.getmtime(obj) < max(os.path.getmtime(os.path.join(a.gen, n)), newest_header):
+        if a.force or headers_changed or not os.path.exists(obj) or os.path.getmtime(obj) < os.path.getmtime(os.path.join(a.gen, n)):
             todo.append(n)
     todo.sort(key=lambda n: -os.path.getsize(os.path.join(a.gen, n)))
     print('sources: %d   to compile: %d   jobs: %d   %s' % (len(sources), len(todo), a.jobs, a.opt), flush=True)
@@ -98,6 +116,7 @@ def main():
         logf.write('fallbacks: %s\n' % ', '.join(sorted(fallbacks)))
     if failed:
         print('failed: %s' % ', '.join(failed[:10]))
+    with open(stamp, 'w') as f: f.write(hkey + '\n')      # failed files have no object: the next run compiles them
     return 1 if failed else 0
 
 

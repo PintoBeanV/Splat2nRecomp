@@ -25,6 +25,8 @@ Known issues.
   setup no longer stops at "Reading the game's object table" (beta 3), and Play works when the game's folder has a
   space in its path.
 - The game is now built the same way on every PC. On slower PCs, setup made a slightly different build that could crash at start (beta 4).
+- An update no longer compiles the whole game again (30-60 min) when the game code did not change.
+- If setup can't read the game's object table, it now finishes anyway: the shaders just aren't sorted by game mode.
 - RecompLauncher's setup takes you back to the file that is wrong (game, update, Octo Expansion or keys) and says why.
 - RecompLauncher's setup steps now say to build the shaders from the game's menu.
 

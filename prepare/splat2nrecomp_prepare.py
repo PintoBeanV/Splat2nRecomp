@@ -530,7 +530,16 @@ def actordb():
 def step_packs():
     if not os.path.isfile(P('cache', 'editor', 'ActorDb.byml')):
         progress('packs', 0.1, 'Reading the game\'s object table (the game starts once, hidden: up to 4 min)')
-        actordb()
+        try:
+            actordb()
+        except Fail as e:
+            # E096 (2026-12-29): on one PC (i7-8700) that hidden start crashes early. The game plays without the packs: the
+            # first start uses common.txt (step shaders) and Hero / Octo shaders are made at their levels or by the "all"
+            # shader build. So setup finishes; the next setup tries again (packs stays not done).
+            say('warning %s' % e)
+            say('warning the shaders are not sorted by game mode; the game still plays (Shaders > build all)')
+            progress('packs', 1.0, 'Skipped: sorting the shaders by game mode (the game still plays)')
+            return 'packs_skipped'
     progress('packs', 0.7, 'Sorting the shaders by game mode')
     run([sys.executable, '-I', os.path.join(SRC, 'tools', '52_mode_packs.py')], 'packs', env=dict(os.environ, SPLAT_DATA_ROOT=OUT))
 
