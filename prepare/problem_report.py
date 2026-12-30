@@ -37,9 +37,10 @@ def scrubber(work):
     for v, tag in ((user, '<user>'), (pc, '<pc>')):
         if v and len(v) >= 2: subs.append((re.compile(r'(?<![A-Za-z0-9])' + re.escape(v) + r'(?![A-Za-z0-9])', re.I), tag))
     mail = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
+    keyish = re.compile(r'(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])')      # 2026-12-30: keys (hactool printed them in older setups' logs)
     def run(s):
         for rx, t in subs: s = rx.sub(t, s)
-        return mail.sub('<e-mail>', s)
+        return keyish.sub('<hex>', mail.sub('<e-mail>', s))
     return run
 
 
@@ -75,7 +76,10 @@ def main():
     scrub = scrubber(work)
     files = []
     files += glob.glob(os.path.join(work, 'logs', 'play', '*'))
-    files += glob.glob(os.path.join(work, 'logs', 'prepare', '*.log'))
+    # the setup's own logs only: not hactool's (unpack_*, info_*, exefs, romfs, ...), which printed key values in older setups
+    files += [f for f in glob.glob(os.path.join(work, 'logs', 'prepare', '*.log'))
+              if os.path.basename(f).lower() in ('prepare.log', 'compile.log', 'compile_errors.log', 'actordb_run.log', 'link.log', 'lift.log', 'shaders.log', 'packs.log')]
+    files += glob.glob(os.path.join(work, 'logs', 'prepare', 'actordb_run', '*.log'))
     for slot in glob.glob(os.path.join(work, 'logs', 'saves', '*')):
         files += [f for r in sorted(glob.glob(os.path.join(slot, '*')))[-3:] for f in glob.glob(os.path.join(r, '*'))]
     files += glob.glob(os.path.join(work, 'config', '*.ini')) + glob.glob(os.path.join(work, 'config', '*.txt'))
