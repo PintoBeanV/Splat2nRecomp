@@ -1021,7 +1021,8 @@ void shd_save_settings() {
 }
 bool shd_running() { return G.proc != NULL; }
 bool shd_group_done(int g) { return (G.ftot[g] > 0 && G.fdone[g] >= G.ftot[g]) || (G.wtot[g] > 0 && G.wleft[g] == 0); }
-bool shd_all_built() { if (shd_running()) return false; for (int g = 0; g < SB_NGROUP; g++) if (!shd_group_done(g)) return false; return true; }
+bool dlc_added();
+bool shd_all_built() { if (shd_running()) return false; for (int g = 0; g < SB_NGROUP; g++) if (!shd_group_done(g) && !(g == 3 && !dlc_added())) return false; return true; }      // no Octo Expansion: nothing to build there
 void shd_start() {
     if (shd_running()) return;
     if (!(G.groups & 31)) { say("Tick at least one shader group first"); return; }
@@ -1196,7 +1197,8 @@ void draw_shaders() {
             if (known && k > 0) { S.br->SetColor(c4(k >= 1 ? YELLOW : INKS[1], dim)); S.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px0, py, px0 + (px1 - px0) * k, py + 16), 8, 8), S.br); }
             char pc[32];
             bool done = shd_running() ? (G.sb->wt_total[r] > 0 && G.sb->wt_done[r] >= G.sb->wt_total[r]) || (G.sb->files_total[r] > 0 && G.sb->files_done[r] >= G.sb->files_total[r]) : shd_group_done(r);
-            if (done) snprintf(pc, sizeof pc, "done");
+            if (r == 3 && !dlc_added()) snprintf(pc, sizeof pc, "not installed");      // 2026-12-30: no Octo Expansion data: nothing to make
+            else if (done) snprintf(pc, sizeof pc, "done");
             else if (!known) snprintf(pc, sizeof pc, "not yet");
             else snprintf(pc, sizeof pc, "%d%%", (int)(k * 100));
             ctext(pc, px1 + 12, y + h / 2, true, 20, D2D1::ColorF(1, 1, 1, dim), false, true);
@@ -1316,6 +1318,41 @@ void draw_logo() {
 }
 /* The main menu (UI rework v2, user 2026-12-27: "I love it!"): Continue as
  * a big card of the latest save (its ink, its book, name, level, last played), the other buttons as a row of ink buttons. */
+/* 2026-12-30 (user): a BIG note on the main menu while the shaders are not all built: without them the game stutters
+ * and stops for a moment the first time it shows something. Click (or A on the Shaders button) opens the Shaders screen. */
+const float SB_X0 = 214, SB_X1 = 1066, SB_Y0 = 212, SB_Y1 = 280;      // between the logo and the Continue card, as wide as the card
+bool shader_banner_live() { return !shd_all_built() || getenv("SPLAT_PICKER_BANNER"); }      // (the env: a test shot on a PC with every shader built)
+bool shader_banner_at(float x, float y) {
+    if (!shader_banner_live()) return false;
+    float ux = x, uy = y; ui_unmap("main.shader_banner", (SB_X0 + SB_X1) / 2, (SB_Y0 + SB_Y1) / 2, &ux, &uy);
+    return ux >= SB_X0 && ux <= SB_X1 && uy >= SB_Y0 && uy <= SB_Y1;
+}
+void draw_shader_banner() {
+    if (!shader_banner_live()) return;
+    float cx = (SB_X0 + SB_X1) / 2, cy = (SB_Y0 + SB_Y1) / 2;
+    UiEl *e = ui_begin("main.shader_banner", cx, cy, UK_TEXT | UK_COL);
+    bool run = shd_running();
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(SB_X0, SB_Y0, SB_X1, SB_Y1), 18, 18);
+    D2D1_ROUNDED_RECT sh = rr; sh.rect.left += 5; sh.rect.top += 6; sh.rect.right += 5; sh.rect.bottom += 6;
+    S.br->SetColor(D2D1::ColorF(0, 0, 0, 0.45f)); S.rt->FillRoundedRectangle(sh, S.br);
+    Col bg = ui_col(e, run ? Col{0.17f, 0.13f, 0.23f} : YELLOW);
+    S.br->SetColor(c4(bg)); S.rt->FillRoundedRectangle(rr, S.br);
+    D2D1_COLOR_F fg = run ? D2D1::ColorF(1, 1, 1, 1) : D2D1::ColorF(0.10f, 0.05f, 0.15f, 1);
+    if (run) {
+        char f[160]; shd_footer_text(f, sizeof f);
+        const char *p = strchr(f, ':'); p = p ? p + 2 : f;
+        ctext(ui_text(e, "Building the shaders"), cx, cy - 13, true, 24, fg, false);
+        char l2[200]; snprintf(l2, sizeof l2, "%s. You can play now, but expect stutters until it is done.", p);
+        float ts = 17; while (ts > 12 && tw(l2, false, ts) > SB_X1 - SB_X0 - 40) ts -= 0.5f;
+        ctext(l2, cx, cy + 15, false, ts, D2D1::ColorF(1, 1, 1, 0.8f), false);
+    } else {
+        ctext(ui_text(e, "Build the shaders before you play!"), cx, cy - 13, true, 26, fg, false);
+        const char *l2 = "Without them the game stutters and freezes the first time it shows something new. Open Shaders and press START.";
+        float ts = 17; while (ts > 12 && tw(l2, false, ts) > SB_X1 - SB_X0 - 40) ts -= 0.5f;
+        ctext(l2, cx, cy + 16, false, ts, D2D1::ColorF(0.10f, 0.05f, 0.15f, 0.85f), false);
+    }
+    ui_end();
+}
 void draw_main() {
     {   D2D1_MATRIX_3X2_F old; S.rt->GetTransform(&old);      // the logo a little smaller and higher: the card is the star
         S.rt->SetTransform(D2D1::Matrix3x2F::Scale(0.86f, 0.86f, D2D1::Point2F(W / 2, 128)) * D2D1::Matrix3x2F::Translation(0, -14) * old);
@@ -1405,6 +1442,7 @@ void draw_main() {
         }
         ui_end();
     }
+    draw_shader_banner();
 }
 void say(const char *m);
 void activate();
@@ -3363,6 +3401,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (S.panel == 1) { opt_click(x, y); return 0; }
         if (S.panel == 2) { m_click(x, y); return 0; }
         if (S.panel) { S.panel = 0; return 0; }
+        if (S.screen == 0 && S.chosen_at < 0 && shader_banner_at(x, y)) { G.open = 1; if (!shd_row_live(G.sel)) G.sel = 0; return 0; }
         if (S.screen == 0) { int r = mm_at(x, y); if (r >= 0 && S.chosen_at < 0) mm_choose(r); return 0; }
         { float a, b2, c, d; if (S.screen == 1 && !S.menu && S.chosen_at < 0 && details_rect(S.sel, &a, &b2, &c, &d) && x >= a && x < c && y >= b2 && y < d) { kettle_start(); return 0; } }      // the card's Details button
         if (S.menu) { int r = v_at(x, y), tb = tab_at(x, y); if (tb >= 0) v_tab(tb); else if (r >= V_BTN0) menu_choose(r - V_BTN0); else if (r >= 0) { S.menu_sel = r; if (!S.vtab) S.hsec = r; if (S.vtab == 2) v_activate(); } else if (x < VX || x > VX + VW || y < VY || y > VY + VH) S.menu = 0; return 0; }

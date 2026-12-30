@@ -533,13 +533,12 @@ def step_packs():
         try:
             actordb()
         except Fail as e:
-            # E096 (2026-12-29): on one PC (i7-8700) that hidden start crashes early. The game plays without the packs: the
-            # first start uses common.txt (step shaders) and Hero / Octo shaders are made at their levels or by the "all"
-            # shader build. So setup finishes; the next setup tries again (packs stays not done).
+            # E096 (2026-12-29): on one PC (i7-8700) that hidden start crashes early. The table is only for sorting the shaders
+            # by mode, so setup goes on without it.
+            # 2026-12-30: tools/52 then sorts by the object names alone (Hero Mode ~80 % of its containers, the rest stays
+            # in "Multiplayer & other"), so the Shaders screen's Hero / Octo rows are not empty
             say('warning %s' % e)
-            say('warning the shaders are not sorted by game mode; the game still plays (Shaders > build all)')
-            progress('packs', 1.0, 'Skipped: sorting the shaders by game mode (the game still plays)')
-            return 'packs_skipped'
+            say('warning the shaders are sorted by game mode without the object table (a little less complete)')
     progress('packs', 0.7, 'Sorting the shaders by game mode')
     run([sys.executable, '-I', os.path.join(SRC, 'tools', '52_mode_packs.py')], 'packs', env=dict(os.environ, SPLAT_DATA_ROOT=OUT))
 

@@ -63,9 +63,13 @@ for l in open(os.path.join(ROOT, 'logs', '51_bnsh_extract.txt'), encoding='utf-8
     m = re.match(r'([0-9a-f]{16})\s+\d+\s+(\S+)', l)
     if m and 'dlc_romfs' in m.group(2): dlc_conts.add(m.group(1) + '.bnsh')
 actor = {}
-for e in oead.byml.from_binary(open(os.path.join(ROOT, 'cache', 'editor', 'ActorDb.byml'), 'rb').read()):
-    n, r = str(e.get('Name', '')), str(e.get('ResName', ''))
-    if n: actor[n] = r
+ADB = os.path.join(ROOT, 'cache', 'editor', 'ActorDb.byml')
+if os.path.isfile(ADB):
+    for e in oead.byml.from_binary(open(ADB, 'rb').read()):
+        n, r = str(e.get('Name', '')), str(e.get('ResName', ''))
+        if n: actor[n] = r
+else:      # E096 (2026-12-29): the object table could not be read on this PC: objects whose name is their model still count
+    print('  no object table (cache/editor/ActorDb.byml): packs from the object names alone (less complete)')
 
 def conts_of(models):
     out = set()

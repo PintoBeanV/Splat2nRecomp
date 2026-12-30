@@ -9,6 +9,8 @@ Known issues.
 
 ### Launcher
 - Main menu with Continue (or Start a New Save), Save Files, Shaders and Options.
+- A big note on the main menu until the shaders are built (click it to open Shaders).
+- Shaders: Octo Expansion shows "not installed" without the DLC, and then counts as built.
 - Save Files: every save with its Hero Mode progress, Octo Expansion map and play time.
 - Options: Video, Audio, Controls and Game tabs. Settings save at once.
 - Options > GAME > Problem report: one zip with the logs and settings for a bug report (no saves, game files or
@@ -26,7 +28,7 @@ Known issues.
   space in its path.
 - The game is now built the same way on every PC. On slower PCs, setup made a slightly different build that could crash at start (beta 4).
 - An update no longer compiles the whole game again (30-60 min) when the game code did not change.
-- If setup can't read the game's object table, it now finishes anyway: the shaders just aren't sorted by game mode.
+- If setup can't read the game's object table, it now finishes anyway and still sorts the shaders by game mode (a little less completely).
 - RecompLauncher's setup takes you back to the file that is wrong (game, update, Octo Expansion or keys) and says why.
 - RecompLauncher's setup steps now say to build the shaders from the game's menu.
 
