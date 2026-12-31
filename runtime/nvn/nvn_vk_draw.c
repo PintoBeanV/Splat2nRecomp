@@ -926,7 +926,7 @@ struct VTex {
     VView *views; VTex *next, *prev;
     VTex *shadow; int shadow_ok;                   /* 2026-10-21 (AMD render bugs): a copy of this depth target for the shaders that sample it while it is bound (depth_copy_on) */
     int refs; VTex *hnext; const uint8_t *kmem;    /* Splat2nRecomp (E016): texture records sharing this image (same memory + layout), share-table chain, key memory */
-    VkImage blk; VMem blk_mem; VkImageView *blk_views; VkFormat blk_fmt; int blk_nlay, blk_nlvl;      /* Splat2nRecomp (E022/E024): block image for rendering INTO a compressed texture (blk_target), a view per layer x level */
+    VkImage *blk_imgs; VMem *blk_mems; VkImageView *blk_views; VkFormat blk_fmt; int blk_nlay, blk_nlvl;      /* Splat2nRecomp (E022/E024): per-mip block images for rendering INTO a compressed texture (blk_target), a view per layer x level */
 };
 /* ---- Track O: internal resolution scale (graphics.ini resolution_scale; SSBU_VK_SCALE wins; plan\phases\O1_options.md, session 7).
  * A texture of the screen class (2D, one layer, attachable, the game's size exactly 1920x1080 >> k, k = 0..6) gets an image
@@ -1053,10 +1053,12 @@ static VTex *vsh_find(Tex *t) {      /* a live image with this texture's memory 
     return NULL;
 }
 static void vsh_add(VTex *vt, Tex *t) { if (!vsh_on() || !t->mem) return; vt->kmem = t->mem; unsigned k = vsh_slot(t->mem); vt->hnext = g_vsh[k]; g_vsh[k] = vt; }
-static void blk_free(VTex *vt) {      /* E022/E024: the block image and its views */
-    if (!vt->blk) return;
+static void blk_free(VTex *vt) {      /* E022/E024: the per-mip block images and their views */
+    if (!vt->blk_imgs) return;
     for (int i = 0; i < vt->blk_nlay * vt->blk_nlvl; i++) if (vt->blk_views[i]) vkDestroyImageView(V.device, vt->blk_views[i], NULL);
-    free(vt->blk_views); vt->blk_views = NULL; vkDestroyImage(V.device, vt->blk, NULL); vmem_free(vt->blk_mem); vt->blk = VK_NULL_HANDLE;
+    for (int l = 0; l < vt->blk_nlvl; l++) if (vt->blk_imgs[l]) { vkDestroyImage(V.device, vt->blk_imgs[l], NULL); vmem_free(vt->blk_mems[l]); }
+    free(vt->blk_views); vt->blk_views = NULL; free(vt->blk_imgs); vt->blk_imgs = NULL; free(vt->blk_mems); vt->blk_mems = NULL;
+    vt->blk_nlay = vt->blk_nlvl = 0; vt->blk_fmt = VK_FORMAT_UNDEFINED;
 }
 /* E037: the last 4096 destroyed images that held GPU-written content (memory, layout, frame) */
 typedef struct { const uint8_t *mem; size_t size; int w, h, fmt, levels, target; long long frame; } Gone;
@@ -2211,7 +2213,6 @@ typedef struct { VTex *vt; int lay, lvl; } BlkPend;
 static BlkPend g_blk_pend[8]; static int g_nblkp;
 static LONG64 g_blk_copies;
 static uint32_t blk_dim(int texels, int lvl) { int v = texels >> lvl; if (v < 1) v = 1; return (uint32_t)(v + 3) / 4; }      /* blocks of a level */
-static uint32_t blk_chain(int texels, int lvl) { int v = (int)blk_dim(texels, 0) >> lvl; return (uint32_t)(v < 1 ? 1 : v); }      /* level size of the block image */
 /* Texture health (2026-12-21, after E081): the known ways a texture can end up showing garbage, counted all run long and
  * reported at exit (splat_texhealth lines; tools/75_texture_audit.ps1 collects them over every recording). */
 enum { TH_CTARGET, TH_BLKLEVEL, TH_N };      /* never-uploaded textures: nvn_gl.c splat_texskip lines */
@@ -2243,39 +2244,45 @@ static VkImageView blk_target(const TargetRef *r, VTex *vt) {
     if (vt->bpb == 8 && f != VK_FORMAT_R32G32_UINT && f != VK_FORMAT_R32G32_SINT && f != VK_FORMAT_R32G32_SFLOAT && f != VK_FORMAT_R16G16B16A16_UINT && f != VK_FORMAT_R16G16B16A16_SINT) return VK_NULL_HANDLE;      /* the game uses RGBA16UI (NVN 0x2c) */
     int lvl = target_level(r), lay = (r->view.set & 2) ? r->view.lay0 : 0;
     int nlvl = vt->levels < 1 ? 1 : vt->levels, nlay = vt->layers < 1 ? 1 : vt->layers;
-    /* a level whose block count differs from the block image's own chain is left out (non-power-of-two sizes: level 0 only) */
-    while (nlvl > 1 && (blk_dim(vt->w, nlvl - 1) != blk_chain(vt->w, nlvl - 1) || blk_dim(vt->h, nlvl - 1) != blk_chain(vt->h, nlvl - 1))) nlvl--;
     if (lvl < 0 || lvl >= nlvl || lay < 0 || lay >= nlay) {
         static int nl; if (nl++ < 6) printf("nvn_vk: block target layer %d level %d outside the block image (%d layers, %d levels): not drawn (E024)\n", lay, lvl, nlay, nlvl);
         th_bad(TH_BLKLEVEL, vt->t, "a block-image level outside its chain: not drawn");
         return VK_NULL_HANDLE;
     }
-    if (vt->blk && (vt->blk_fmt != f || vt->blk_nlay != nlay || vt->blk_nlvl != nlvl)) blk_free(vt);
-    if (!vt->blk) {
+    if (vt->blk_imgs && (vt->blk_fmt != f || vt->blk_nlay != nlay || vt->blk_nlvl != nlvl)) blk_free(vt);
+    if (!vt->blk_imgs) {
+        vt->blk_imgs = calloc((size_t)nlvl, sizeof *vt->blk_imgs);
+        vt->blk_mems = calloc((size_t)nlvl, sizeof *vt->blk_mems);
+        vt->blk_views = calloc((size_t)(nlay * nlvl), sizeof *vt->blk_views);
+        vt->blk_fmt = f; vt->blk_nlay = nlay; vt->blk_nlvl = nlvl;
+    }
+    /* Each mip level gets its own 1-mip block image of exact size blk_dim(w, lvl) x blk_dim(h, lvl): for non-power-of-two
+     * compressed textures (e.g. 511x171, 9 levels) a single mip-chained block image has smaller mip extents than ceil(mip/4)
+     * (and fewer legal mip levels), which caused out-of-bounds rendering/copies and VK_ERROR_DEVICE_LOST on NVIDIA. */
+    if (!vt->blk_imgs[lvl]) {
         VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         VkMemoryRequirements rq;
-        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = f; ci.extent.width = blk_dim(vt->w, 0); ci.extent.height = blk_dim(vt->h, 0); ci.extent.depth = 1;
-        ci.mipLevels = (uint32_t)nlvl; ci.arrayLayers = (uint32_t)nlay; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = f; ci.extent.width = blk_dim(vt->w, lvl); ci.extent.height = blk_dim(vt->h, lvl); ci.extent.depth = 1;
+        ci.mipLevels = 1; ci.arrayLayers = (uint32_t)nlay; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
         ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT; ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VkResult res = vkCreateImage(V.device, &ci, NULL, &vt->blk);
-        if (res != VK_SUCCESS) { vt->blk = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
-        vkGetImageMemoryRequirements(V.device, vt->blk, &rq);
-        vt->blk_mem = vmem_alloc(rq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-        VKC(vkBindImageMemory(V.device, vt->blk, vt->blk_mem.mem, vt->blk_mem.off));
-        vt->blk_fmt = f; vt->blk_nlay = nlay; vt->blk_nlvl = nlvl; vt->blk_views = calloc((size_t)(nlay * nlvl), sizeof *vt->blk_views);
+        VkResult res = vkCreateImage(V.device, &ci, NULL, &vt->blk_imgs[lvl]);
+        if (res != VK_SUCCESS) { vt->blk_imgs[lvl] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        vkGetImageMemoryRequirements(V.device, vt->blk_imgs[lvl], &rq);
+        vt->blk_mems[lvl] = vmem_alloc(rq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        VKC(vkBindImageMemory(V.device, vt->blk_imgs[lvl], vt->blk_mems[lvl].mem, vt->blk_mems[lvl].off));
         VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};      /* kept in GENERAL: attachment and copy source */
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = vt->blk; b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.subresourceRange.levelCount = (uint32_t)nlvl; b.subresourceRange.layerCount = (uint32_t)nlay;
+        b.image = vt->blk_imgs[lvl]; b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.subresourceRange.levelCount = 1; b.subresourceRange.layerCount = (uint32_t)nlay;
         b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
         vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-        static int nl; if (nl++ < 6) printf("nvn_vk: rendering into a %dx%d compressed texture (format %d, %d layers, %d levels) through a format-%d view: block image %ux%u (E022/E024)\n",
-                                            vt->w, vt->h, (int)vt->fmt, nlay, nlvl, (int)f, ci.extent.width, ci.extent.height);
+        static int nl; if (nl++ < 6) printf("nvn_vk: rendering into a %dx%d compressed texture (format %d, %d layers, level %d/%d) through a format-%d view: block image %ux%u (E022/E024)\n",
+                                            vt->w, vt->h, (int)vt->fmt, nlay, lvl, nlvl, (int)f, ci.extent.width, ci.extent.height);
     }
     VkImageView *pv = &vt->blk_views[lay * vt->blk_nlvl + lvl];
     if (!*pv) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = vt->blk; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = f;
-        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; vi.subresourceRange.baseMipLevel = (uint32_t)lvl; vi.subresourceRange.levelCount = 1;
+        vi.image = vt->blk_imgs[lvl]; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = f;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; vi.subresourceRange.baseMipLevel = 0; vi.subresourceRange.levelCount = 1;
         vi.subresourceRange.baseArrayLayer = (uint32_t)lay; vi.subresourceRange.layerCount = 1;
         VKC(vkCreateImageView(V.device, &vi, NULL, pv));
     }
@@ -2286,19 +2293,20 @@ static VkImageView blk_target(const TargetRef *r, VTex *vt) {
 static void blk_flush(void) {
     for (int i = 0; i < g_nblkp; i++) {
         VTex *vt = g_blk_pend[i].vt; int lay = g_blk_pend[i].lay, lvl = g_blk_pend[i].lvl;
-        if (vt->magic != 0x56544558 || !vt->blk) continue;
+        if (vt->magic != 0x56544558 || !vt->blk_imgs || lvl < 0 || lvl >= vt->blk_nlvl || !vt->blk_imgs[lvl]) continue;
+        VkImage bimg = vt->blk_imgs[lvl];
         VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = vt->blk;
-        b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.subresourceRange.baseMipLevel = (uint32_t)lvl; b.subresourceRange.levelCount = 1;
+        b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = bimg;
+        b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; b.subresourceRange.baseMipLevel = 0; b.subresourceRange.levelCount = 1;
         b.subresourceRange.baseArrayLayer = (uint32_t)lay; b.subresourceRange.layerCount = 1;
         b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageCopy rg; memset(&rg, 0, sizeof rg);
         rg.srcSubresource.aspectMask = rg.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; rg.srcSubresource.layerCount = rg.dstSubresource.layerCount = 1;
-        rg.srcSubresource.mipLevel = rg.dstSubresource.mipLevel = (uint32_t)lvl; rg.srcSubresource.baseArrayLayer = rg.dstSubresource.baseArrayLayer = (uint32_t)lay;
+        rg.srcSubresource.mipLevel = 0; rg.dstSubresource.mipLevel = (uint32_t)lvl; rg.srcSubresource.baseArrayLayer = rg.dstSubresource.baseArrayLayer = (uint32_t)lay;
         rg.extent.width = blk_dim(vt->w, lvl); rg.extent.height = blk_dim(vt->h, lvl); rg.extent.depth = 1;      /* in texels of the source (blocks of the destination) */
-        vkCmdCopyImage(R.cmd, vt->blk, VK_IMAGE_LAYOUT_GENERAL, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+        vkCmdCopyImage(R.cmd, bimg, VK_IMAGE_LAYOUT_GENERAL, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
         b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
         vkCmdPipelineBarrier(cmd_live(__LINE__), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         g_blk_copies++;
@@ -5861,7 +5869,7 @@ static void tex_cmp_all(void) {
     for (Tex *t = nvn_front_tex_first(); t; t = t->all_next) {
         VTex *vt = (VTex *)t->vk;
         if (!vt || t->dead || t->zombie || !t->uploaded || !t->mem) continue;
-        if (t->gpu_written || t->dirty || vt->blk) { n_skip_gpu++; continue; }      /* GPU-made: the health checks + validation cover those */
+        if (t->gpu_written || t->dirty || vt->blk_imgs) { n_skip_gpu++; continue; }      /* GPU-made: the health checks + validation cover those */
         {   int ok_other = g_tc_other && !vt->rs && vt->samples == 1 && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && t->b.target != TEX_TARGET_BUFFER && (vt->decode ? !vt->is3d : 1);
             int other = vt->decode || vt->expand || vt->rs || vt->samples > 1 || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || t->b.target == TEX_TARGET_BUFFER;
             if (g_tc_other == 2 && !other) continue;      /* SPLAT_TEXCMP_OTHER=2: only the kinds the normal pass leaves out */
